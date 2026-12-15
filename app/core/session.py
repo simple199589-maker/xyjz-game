@@ -774,20 +774,24 @@ class FeatureSession:
         line_worker = self._line_worker
         if line_worker is not None and line_worker.is_alive() and line_worker is not threading.current_thread():
             line_worker.join()
+        failures: list[str] = []
         worker = self._worker
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=6.0)
+            if worker.is_alive():
+                failures.append(f"PID {self.pid} 会话停止超时")
         trading_worker = self._trading_worker
         if trading_worker is not None and trading_worker.is_alive() and trading_worker is not threading.current_thread():
             trading_worker.join()
         sweep_thread = self._sweep_thread
         if sweep_thread is not None and sweep_thread.is_alive() and sweep_thread is not threading.current_thread():
             sweep_thread.join(timeout=8.0)
+            if sweep_thread.is_alive():
+                failures.append(f"PID {self.pid} 扫货停止超时")
         if self._dungeon is not None and self._dungeon.active:
             self._dungeon.finish(self, "副本已停止：会话关闭")
-        failures: list[str] = []
         if reset:
-            failures = self._exit_reset(restore_speed=restore_speed)
+            failures.extend(self._exit_reset(restore_speed=restore_speed))
         self._close_handles()
         return failures
 

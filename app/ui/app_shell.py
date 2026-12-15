@@ -17,6 +17,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
+
+from cryptography.exceptions import InvalidSignature
 
 from app.core.crash_capture import install_crash_handlers  # noqa: F401  保持入口显式安装
 from app.core.build_profile import is_source_runtime, panel_hotkey
@@ -110,6 +113,8 @@ class AppShell(tk.Tk):
                 self,
                 on_exit=self._on_all_exited,
                 app_icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
+                version_label=self._version_label(),
+                on_check_updates=self._check_updates if self._updates_enabled() else None,
             )
             self._build_tray()
             self._host.start()
@@ -117,8 +122,6 @@ class AppShell(tk.Tk):
             disk_log("启动", f"助手已登录并进入托盘（tray={self._tray is not None}）")
             self.after(100, self._poll_host)
             self.after(5000, self._watch_tray)
-            if self._updates and self._updates.public_key_b64:
-                self.after(3000, lambda: self._check_updates(manual=False))
         except Exception as exc:
             disk_log_exception("启动", exc)
             if self._host is not None:
@@ -181,11 +184,10 @@ class AppShell(tk.Tk):
         image = _tray_image()
         if image is None:
             raise RuntimeError("托盘图标资源不可用（PIL 或 assets/xyjz_dev.ico 加载失败）")
-        items = []
-        if self._updates and self._updates.public_key_b64:
-            items.append(pystray.MenuItem(
-                f"检查更新（{self._updates.version}）", self._tray_check_updates,
-            ))
+        items = [
+            pystray.MenuItem(self._version_label(), None, enabled=False),
+            pystray.MenuItem("检查更新…", self._tray_check_updates, enabled=self._updates_enabled()),
+        ]
         if not is_source_runtime():
             items.append(pystray.MenuItem("导入旧版配置…", self._tray_import_settings))
             items.append(pystray.MenuItem("打开数据目录", self._tray_open_settings))
@@ -278,8 +280,16 @@ class AppShell(tk.Tk):
     def _tray_request_exit(self, icon: Any, item: Any) -> None:
         self._actions.put(self._on_tray_exit)
 
+    def _version_label(self) -> str:
+        if self._updates is not None:
+            return f"当前版本：{self._updates.version}"
+        return "当前版本：源码开发版" if is_source_runtime() else "当前版本：未知"
+
+    def _updates_enabled(self) -> bool:
+        return self._updates is not None and bool(self._updates.public_key_b64)
+
     def _tray_check_updates(self, icon: Any, item: Any) -> None:
-        self._actions.put(lambda: self._check_updates(manual=True))
+        self._actions.put(self._check_updates)
 
     def _tray_import_settings(self, icon: Any, item: Any) -> None:
         self._actions.put(self._import_settings)
@@ -321,13 +331,12 @@ class AppShell(tk.Tk):
         except OSError as exc:
             messagebox.showerror("导入旧版配置", str(exc), parent=self)
 
-    def _check_updates(self, *, manual: bool) -> None:
+    def _check_updates(self) -> None:
         build = self._updates
-        if self._exiting or build is None:
+        if self._exiting or build is None or not build.public_key_b64:
             return
         if self._update_job:
-            if manual:
-                messagebox.showinfo("检查更新", "正在检查或下载，请稍候。", parent=self)
+            messagebox.showinfo("检查更新", "正在检查或下载，请稍候。", parent=self)
             return
         self._update_job = True
 
@@ -335,28 +344,32 @@ class AppShell(tk.Tk):
             try:
                 update = updater.check(build)
             except Exception as exc:
-                self._actions.put(lambda error=exc: self._update_failed(error, manual=manual))
+                self._actions.put(lambda error=exc: self._update_failed(error))
             else:
-                self._actions.put(lambda: self._update_available(update, manual=manual))
+                self._actions.put(lambda: self._update_available(update))
 
         threading.Thread(target=work, daemon=True, name="release-check").start()
 
-    def _update_failed(self, exc: Exception, *, manual: bool = True) -> None:
+    def _update_failed(self, exc: Exception) -> None:
         self._update_job = False
         disk_log_exception("更新", exc)
-        if manual:
-            reason = str(exc) if isinstance(exc, ValueError) else "网络或签名校验失败，请稍后重试。"
-            messagebox.showerror("更新失败", reason, parent=self)
+        if isinstance(exc, (TimeoutError, URLError)):
+            reason = "连接 GitHub 失败或超时，请稍后重试，也可以到 GitHub Releases 手动下载安装。"
+        elif isinstance(exc, InvalidSignature):
+            reason = "更新签名校验失败，无法安装。"
+        else:
+            reason = str(exc) or "更新失败，请稍后重试。"
+        messagebox.showerror("更新失败", reason, parent=self)
 
-    def _update_available(self, update: updater.Update | None, *, manual: bool) -> None:
+    def _update_available(self, update: updater.Update | None) -> None:
         if update is None:
             self._update_job = False
-            if manual:
-                messagebox.showinfo("检查更新", "已是最新版本。", parent=self)
+            messagebox.showinfo("检查更新", "已是最新版本。", parent=self)
             return
         if not messagebox.askyesno(
             "发现新版本", f"版本 {update.version} 可用。是否现在下载并安装？"
-            "\n下载后将退出助手并安装；现有配置会保留。", parent=self,
+            "\n安装包校验通过后，会先停止任务并安全退出助手，再开始安装。配置和模型会保留。",
+            parent=self,
         ) or self._exiting:
             self._update_job = False
             return
@@ -372,6 +385,8 @@ class AppShell(tk.Tk):
         threading.Thread(target=work, daemon=True, name="release-download").start()
 
     def _install_update(self, path: Path, update: updater.Update) -> None:
+        if self._exiting:
+            return
         self._installer = (path, update)
         self._on_tray_exit()
 
@@ -388,13 +403,17 @@ class AppShell(tk.Tk):
     def _on_all_exited(self, failures: list[str]) -> None:
         """主线程收尾：提示失败项、停止托盘、释放互斥体并退出。"""
         self._exiting = True
+        installer, self._installer = self._installer, None
         if failures:
+            if installer is not None:
+                title = "已取消安装更新"
+                notice = "退出时未能完成以下清理，更新未启动。请重启游戏和助手后再试。\n\n"
+                installer = None
+            else:
+                title = "退出助手"
+                notice = "已退出，但以下清理未完成：\n"
             try:
-                messagebox.showwarning(
-                    "退出助手",
-                    "已退出，但以下还原失败：\n" + "\n".join(failures),
-                    parent=self,
-                )
+                messagebox.showwarning(title, notice + "\n".join(failures), parent=self)
             except Exception:
                 pass
         if self._tray is not None:
@@ -410,9 +429,9 @@ class AppShell(tk.Tk):
             self.destroy()
         except Exception:
             pass
-        if self._installer:
+        if installer is not None:
             try:
-                updater.launch(*self._installer)
+                updater.launch(*installer)
             except (OSError, ValueError) as exc:
                 disk_log_exception("启动更新安装包", exc)
                 try:

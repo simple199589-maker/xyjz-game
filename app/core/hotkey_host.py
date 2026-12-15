@@ -111,10 +111,14 @@ class HotkeySessionHost:
         *,
         on_exit: Callable[[list[str]], None] | None = None,
         app_icon: str | None = None,
+        version_label: str = "",
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         self._root = root
         self._on_exit = on_exit
         self._app_icon = app_icon
+        self._version_label = version_label
+        self._on_check_updates = on_check_updates
         self._registry = SessionRegistry()
         self._panels: dict[int, FeaturePanel] = {}
         self._panels_lock = threading.RLock()
@@ -492,6 +496,8 @@ class HotkeySessionHost:
                 hotkey_hook=self._hook,
                 app_icon=self._app_icon,
                 host=self,
+                version_label=self._version_label,
+                on_check_updates=self._on_check_updates,
             )
             with self._panels_lock:
                 self._panels[pid] = panel
@@ -578,7 +584,9 @@ class HotkeySessionHost:
             messagebox.showwarning("退出助手", "当前会话部分设置未能还原：\n" + "\n".join(failures), parent=self._root)
 
     def exit_all(self) -> None:
-        """逐 PID 还原速度/视距后退出；个别失败只提示，不阻止退出。"""
+        """停止所有会话并汇报退出清理结果。"""
+        self._closing = True
+        self._watch_stop.set()
         failures: list[str] = []
         for session in list(self._registry.all()):
             try:
@@ -589,7 +597,11 @@ class HotkeySessionHost:
         self._registry.clear()
         for failure in failures:
             disk_log("退出重置", failure)
-        self.stop()
+        try:
+            self.stop()
+        except Exception as exc:
+            failures.append(f"关闭助手后台服务失败：{exc}")
+            disk_log_exception("退出", exc)
         self._post_main(lambda failures=failures: self._finish_exit(failures))
 
     def _finish_exit(self, failures: list[str]) -> None:
@@ -600,8 +612,9 @@ class HotkeySessionHost:
         for panel in panels:
             try:
                 panel.destroy()
-            except Exception:
-                pass
+            except Exception as exc:
+                failures.append(f"关闭功能面板失败：{exc}")
+                disk_log_exception("退出", exc)
         on_exit = self._on_exit
         if on_exit is not None:
             try:

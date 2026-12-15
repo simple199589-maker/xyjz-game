@@ -22,7 +22,7 @@ import tkinter.font as tkfont
 from collections import deque
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import Any
+from typing import Any, Callable
 
 from app.core.build_profile import verbose_diagnostics
 from app.core.logging import disk_log, disk_log_exception, disk_operation_log
@@ -285,10 +285,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         hotkey_hook: Any = None,
         app_icon: str | None = None,
         host: Any = None,
+        version_label: str = "",
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(master)
         self.session = session
         self._host = host
+        self._version_label = version_label
+        self._on_check_updates = on_check_updates
         self._on_exit = on_exit
         self._on_reinitialize = on_reinitialize
         self._bigmap_refresh_cb = on_bigmap_refresh
@@ -794,9 +798,15 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         settings = ttk.Frame(tabs, padding=6)
         tabs.add(settings, text="设置")
         settings.columnconfigure(0, weight=1)
-        settings.rowconfigure(0, weight=1)
+        settings.rowconfigure(1, weight=1)
+        if self._version_label:
+            version_row = ttk.Frame(settings, padding=(2, 0, 2, 6))
+            version_row.grid(row=0, column=0, sticky="ew")
+            ttk.Label(version_row, text=self._version_label).pack(side="left")
+            ttk.Button(version_row, text="检查更新…", command=self._on_check_updates,
+                       state="normal" if self._on_check_updates else "disabled").pack(side="right")
         settings_tabs = ttk.Notebook(settings)
-        settings_tabs.grid(row=0, column=0, sticky="nsew")
+        settings_tabs.grid(row=1, column=0, sticky="nsew")
         hotkeys = ttk.Frame(settings_tabs, padding=8)
         settings_tabs.add(hotkeys, text="快捷键设置")
         self._build_hotkey_settings(hotkeys)
