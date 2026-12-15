@@ -1,0 +1,106 @@
+name: Windows build and release
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      XYJZ_UPDATE_PUBLIC_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && vars.XYJZ_UPDATE_PUBLIC_KEY || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          architecture: x64
+      - name: Select version
+        id: version
+        shell: pwsh
+        run: |
+          $version = '0.0.0'
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
+              throw 'Stable release tags must have the form v1.2.3.'
+            }
+            if (-not $env:XYJZ_UPDATE_PUBLIC_KEY) { throw 'Set the XYJZ_UPDATE_PUBLIC_KEY repository variable.' }
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Install build dependencies
+        shell: pwsh
+        run: python -m pip install -r requirements.txt -r packaging/requirements-build.txt
+      - name: Prepare pinned Inno Setup
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.5.4.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'xyjz-inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe' -OutFile $installer
+          if ((Get-FileHash -Algorithm SHA256 $installer).Hash -ne 'FA73BF47A4DA250D185D07561C2BFDA387E5E20DB77E4570004CF6A133CC10B1') {
+            throw 'Inno Setup SHA-256 mismatch.'
+          }
+          $process = Start-Process $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList @('/PORTABLE=1', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $compiler + '"'))
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed: $($process.ExitCode)" }
+          "XYJZ_ISCC=$(Join-Path $compiler 'ISCC.exe')" >> $env:GITHUB_ENV
+      - name: Build and verify installer
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: python packaging/release.py build --version $env:BUILD_VERSION --repository $env:GITHUB_REPOSITORY --iscc $env:XYJZ_ISCC --verify-install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-installer
+          path: dist/github-release/*-win-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      BUILD_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-installer
+          path: release-files
+      - name: Install the signature dependency
+        run: python -m pip install cryptography
+      - name: Sign metadata
+        shell: pwsh
+        env:
+          XYJZ_UPDATE_PUBLIC_KEY: ${{ vars.XYJZ_UPDATE_PUBLIC_KEY }}
+          XYJZ_UPDATE_PRIVATE_KEY: ${{ secrets.XYJZ_UPDATE_PRIVATE_KEY }}
+        run: python packaging/release.py sign --version $env:BUILD_VERSION --repository $env:GITHUB_REPOSITORY --directory release-files
+      - name: Create draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = "release-files/XYJZHelper-${env:BUILD_VERSION}-win-x64-setup.exe"
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes $asset release-files/xyjz-update.json

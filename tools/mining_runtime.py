@@ -1,0 +1,132 @@
+"""采矿客户端只读状态和经验证的点击入口；读取失败保持未知。"""
+import json
+import struct
+
+from tools.bag_preview import _layout, BagReader, item_config_names
+from tools.bag_capacity import read_bag_capacity
+from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr
+from tools.guaji_items import bag_item_counts_strict
+
+ORE_OWNER_BUFF = 100022
+COLLECTING_BUFF = 100023
+
+
+def strict_entries(pm, dictionary):
+    if not dictionary:
+        raise RuntimeError("采集字典不可读取")
+    count = _read_i32(pm, dictionary + 32)
+    if count is None or not 0 <= count <= 4096:
+        raise RuntimeError("采集字典长度不可读取")
+    if count == 0:
+        return []
+    array = _read_ptr(pm, dictionary + 24)
+    length = _read_i64(pm, array + 24) if array else None
+    raw = _read(pm, array + 32, count * 24) if array else None
+    if length is None or not count <= length <= 4096 or raw is None or len(raw) != count * 24:
+        raise RuntimeError("采集字典读取不完整")
+    result = []
+    for offset in range(0, len(raw), 24):
+        if struct.unpack_from("<i", raw, offset)[0] >= 0:
+            key, value = struct.unpack_from("<qQ", raw, offset + 8)
+            if value:
+                result.append((key, value))
+    if _read_i32(pm, dictionary + 32) != count or _read_ptr(pm, dictionary + 24) != array:
+        raise RuntimeError("采集字典读取时变化")
+    return result
+
+
+class MiningReader:
+    def __init__(self, pm, bridge):
+        self.pm, self.bridge = pm, bridge
+        self.unit_class = _layout(bridge, "Sining.Unit", {"Id": 16, "scene": 56,
+            "Tree": 64, "<IsDead>k__BackingField": 127, "configData": 192})
+        self.buff_component = _layout(bridge, "Sining.UBuffDataComponent", {
+            "<Unit>k__BackingField": 80, "<m_buffDataDic>k__BackingField": 88})
+        self.buff_class = _layout(bridge, "Sining.UBuffData", {
+            "<m_configId>k__BackingField": 88, "<ExpireTime>k__BackingField": 136})
+        self.helper_class = _layout(bridge, "Sining.UCollectionHelperComponent", {
+            "<Unit>k__BackingField": 80, "<CollectionUnitId>k__BackingField": 96})
+        self.bag_reader = BagReader(pm, bridge)
+        self.mineral_items = {cid for cid, name in item_config_names().items() if "矿" in name}
+
+    def component(self, unit, klass):
+        matches = [c for _, c in strict_entries(self.pm, _read_ptr(self.pm, unit + 64))
+                   if _read_ptr(self.pm, c) == klass]
+        if len(matches) != 1:
+            raise RuntimeError("采集组件缺失或不唯一")
+        component = matches[0]
+        if (_read_ptr(self.pm, component + 80) != unit or
+                _read_ptr(self.pm, component + 56) != _read_ptr(self.pm, unit + 56) or
+                _read(self.pm, component + 32, 1) != b"\x00"):
+            raise RuntimeError("采集组件已失效")
+        return component
+
+    def buffs(self, unit, scene):
+        if (_read_ptr(self.pm, unit) != self.unit_class or
+                _read_ptr(self.pm, unit + 56) != scene):
+            raise RuntimeError("采集单位不属于当前场景")
+        component = self.component(unit, self.buff_component)
+        result = set()
+        for _, buff in strict_entries(self.pm, _read_ptr(self.pm, component + 88)):
+            if _read_ptr(self.pm, buff) != self.buff_class:
+                raise RuntimeError("采集 Buff 对象不可确认")
+            disposed = _read(self.pm, buff + 32, 1)
+            if disposed not in (b"\x00", b"\x01"):
+                raise RuntimeError("采集 Buff 状态不可读取")
+            if disposed == b"\x00":
+                cid = _read_i32(self.pm, buff + 88)
+                if cid is None:
+                    raise RuntimeError("采集 Buff 编号不可读取")
+                result.add(cid)
+        return result
+
+    def hero_state(self, scene, hero):
+        if _read_ptr(self.pm, scene + 104) != hero:
+            raise RuntimeError("采集角色已变化")
+        helper = self.component(hero, self.helper_class)
+        target = _read_i64(self.pm, helper + 96)
+        if target is None:
+            raise RuntimeError("采集目标不可读取")
+        return COLLECTING_BUFF in self.buffs(hero, scene), target
+
+    def probe(self, scene, hero):
+        self.hero_state(scene, hero)
+        event = json.loads(self.bridge.reflect_class("MapClickUnitEvent"))
+        handler = json.loads(self.bridge.reflect_class("Sining.MapClickUnitEventHandler"))
+        event_methods = {(m.get("name"), tuple(m.get("params", []))) for m in event.get("methods", [])}
+        handler_methods = handler.get("methods", [])
+        if (("SetData", ("System.Collections.Generic.List<System.Int64>",)) not in event_methods
+                or (".ctor", ()) not in event_methods
+                or not any(m.get("name") == "Handler" and len(m.get("params", [])) == 1
+                           and m["params"][0].endswith("MapClickUnitEvent") for m in handler_methods)):
+            raise RuntimeError("客户端采矿点击入口已变化，未开启野矿")
+        if json.loads(self.bridge.mining_action(scene_address=scene, probe=True)).get("available") is not True:
+            raise RuntimeError("当前客户端缺少有效采矿交互入口")
+        self.bag_state(scene)
+
+    def status(self, scene, hero, mine):
+        self.last_error = ""
+        try:
+            collecting, target = self.hero_state(scene, hero)
+            if not mine:
+                return "missing", collecting
+            address = int(str(mine["unit_address"]), 0)
+            buffs = self.buffs(address, scene)
+            if collecting and target == int(mine["unit_id"]):
+                return "self", True
+            return ("other" if ORE_OWNER_BUFF in buffs else "free"), collecting
+        except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+            self.last_error = str(exc)
+            return "unknown", False
+
+    def bag_state(self, scene):
+        capacity = read_bag_capacity(self.bag_reader, scene)
+        counts = bag_item_counts_strict(self.pm, scene)
+        return capacity["free"], sum(n for cid, n in counts.items() if cid in self.mineral_items)
+
+    def start(self, scene, hero, mine, *, may_dispatch=None):
+        state, collecting = self.status(scene, hero, mine)
+        if state != "free" or collecting:
+            return {"dispatched": False, "occupied": state == "other"}
+        return json.loads(self.bridge.mining_action(scene_address=scene,
+                          unit_address=int(str(mine["unit_address"]), 0), may_dispatch=may_dispatch))

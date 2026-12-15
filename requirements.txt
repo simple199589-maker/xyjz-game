@@ -1,0 +1,6 @@
+pymem
+psutil
+Pillow
+pystray
+qrcode
+cryptography

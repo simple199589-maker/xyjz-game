@@ -1,0 +1,46 @@
+# -*- coding: utf-8 -*-
+"""Project paths and runtime artifact locations."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def local_root(source_root: Path = PROJECT_ROOT) -> Path:
+    """Writable client state lives outside the install directory in frozen builds."""
+    if not getattr(sys, "frozen", False):
+        return source_root
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "XYJZHelper"
+
+
+RUNTIME_DIR = local_root() / "runtime"
+REPORT_DIR = RUNTIME_DIR / "reports"
+CAPTURE_DIR = RUNTIME_DIR / "captures"
+NATIVE_BIN_DIR = PROJECT_ROOT / "native" / "bin"
+
+
+def ensure_runtime_dirs() -> None:
+    for path in (RUNTIME_DIR, REPORT_DIR, CAPTURE_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def game_root() -> Path | None:
+    """Return the configured client directory when it exists."""
+    configured = os.environ.get("XYJZ_GAME_ROOT")
+    candidates = [
+        Path(configured) if configured else None,
+        # 当前主用客户端（2026-11-13，长期服 PC 版，侠义九州.exe，x64）；
+        # 旧目录保留为回退。
+        Path(r"D:\WeGameApps\侠义九州长期服PC"),
+        Path(r"D:\WeGameApps\chuzhou-pc-20261031\1002"),
+        Path(r"D:\WeGameApps\侠义九州S5电脑端\5000"),
+    ]
+    for candidate in candidates:
+        if candidate and (candidate / "GameAssembly.dll").is_file():
+            return candidate
+    return None
