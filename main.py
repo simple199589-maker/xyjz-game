@@ -2,6 +2,7 @@
 """Launch the XYJZ business GUI shell (single instance per scope: source/dev/prod)."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from common.paths import local_root
+from common.paths import local_root, program_root
 
 # Ultra-early crash capture: install BEFORE importing the heavy GUI stack.
 # All crashes unify into logs/XYJZ_helper_error_YYYYMMDD.log
@@ -54,6 +55,16 @@ def _run_build_smoke_test() -> int:
 
         if installed_build() is None:
             raise RuntimeError("missing packaged release metadata")
+
+        from tools import llm_decision, local_llama
+
+        expected_root = Path(os.environ.get("XYJZ_SMOKE_PROGRAM_ROOT", str(program_root()))).resolve()
+        model_runtime = expected_root / "runtime"
+        if (program_root() != expected_root
+                or llm_decision.model_path().parents[1] != model_runtime / "models"
+                or local_llama.TOOL_DIR != model_runtime / "tools" / "llama"
+                or not llm_decision.SETTINGS_PATH.is_relative_to(local_root())):
+            raise RuntimeError("model assets must stay under the install root; settings must stay in local data")
 
         # Import the real GUI stack and optional frozen dependencies without
         # creating a window or touching game processes.

@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import sys
 import zipfile
 from pathlib import Path
 
-from common.paths import local_root
-
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = local_root(ROOT) / "runtime" / "tools" / "llama"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from common.paths import LLAMA_DIR, MODEL_DIR, program_root
+
+TARGET = LLAMA_DIR
+DOWNLOADS = program_root(ROOT) / "runtime" / "downloads"
 
 
 def _find_archive(explicit: str) -> Path | None:
@@ -26,7 +31,7 @@ def _find_archive(explicit: str) -> Path | None:
         "llama-*-bin-win-avx2-x64.zip",
         "llama-*-bin-win-*.zip",
     )
-    for directory in (local_root(ROOT) / "runtime" / "downloads", ROOT):
+    for directory in (DOWNLOADS, ROOT):
         if not directory.is_dir():
             continue
         for pattern in patterns:
@@ -43,7 +48,7 @@ def main() -> int:
     archive = _find_archive(args.zip)
     if archive is None:
         print("未找到 llama-*-bin-win-cpu-x64.zip（或 avx2 版）。")
-        print(f"请放到：{local_root(ROOT) / 'runtime' / 'downloads'}")
+        print(f"请放到：{DOWNLOADS}")
         print("或运行：python tools/install_llama.py --zip <zip路径>")
         return 2
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -71,9 +76,7 @@ def main() -> int:
         print("安装失败：解压后没有找到 llama-server.exe")
         return 1
     print(f"安装完成：{TARGET / 'llama-server.exe'}")
-    print("接下来在设置页点“补下载模型”，或先运行：")
-    print(f'  python -m pip install huggingface_hub')
-    print(f'  模型会下载到：{local_root(ROOT) / "runtime" / "models" / "Qwen2.5-0.5B-Instruct"}')
+    print(f"接下来在设置页点“补下载模型”，或手动把模型文件放到：{MODEL_DIR}")
     return 0
 
 

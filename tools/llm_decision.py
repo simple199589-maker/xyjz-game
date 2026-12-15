@@ -3,7 +3,7 @@
 
 运行时：runtime/tools/llama/llama-server.exe（约 30-50MB）
 模型：  runtime/models/<模型目录>/<gguf>，见 MODELS 注册表。
-整个运行环境都在项目 runtime 下，不随程序打包。
+模型和运行时在程序安装根目录的 runtime 下，不随程序打包。
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from tools import local_llama
 
-from common.paths import local_root
+from common.paths import MODEL_DIR, local_root
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_PATH = local_root(ROOT) / "runtime" / "reports" / "model_settings.json"
@@ -94,7 +94,7 @@ def set_active_model(model_id: str) -> bool:
 
 def model_path(model_id: str | None = None) -> Path:
     cfg = MODELS[model_id or active_model_id()]
-    return local_root(ROOT) / "runtime" / "models" / cfg["dir"] / cfg["file"]
+    return MODEL_DIR / cfg["dir"] / cfg["file"]
 
 
 def models() -> list[dict]:
@@ -152,8 +152,9 @@ def status() -> dict:
 
 
 def _download_direct(cfg: dict, target: Path) -> None:
-    """hf_hub 的 HEAD 被网络中断时，退化为 GET 流式下载。"""
-    url = f"{DEFAULT_HF_ENDPOINT}/{cfg['repo']}/resolve/main/{cfg['file']}"
+    """Stream to the program directory without a separate download cache."""
+    endpoint = (os.environ.get("HF_ENDPOINT") or DEFAULT_HF_ENDPOINT).rstrip("/")
+    url = f"{endpoint}/{cfg['repo']}/resolve/main/{cfg['file']}"
     temp = target.with_name(target.name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "xyjz-helper"})
     with urllib.request.urlopen(request, timeout=60) as response, temp.open("wb") as fh:
@@ -172,20 +173,7 @@ def download_model(model_id: str | None = None) -> Path:
     target = model_path(model_id)
     if target.is_file():
         return target
-    os.environ.setdefault("HF_ENDPOINT", DEFAULT_HF_ENDPOINT)
     target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        hf_hub_download = None
-    if hf_hub_download is not None:
-        try:
-            hf_hub_download(repo_id=cfg["repo"], filename=cfg["file"],
-                            local_dir=str(target.parent))
-            if target.is_file():
-                return target
-        except Exception:  # noqa: BLE001
-            pass
     try:
         _download_direct(cfg, target)
     except Exception as exc:  # noqa: BLE001

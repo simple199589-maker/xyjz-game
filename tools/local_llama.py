@@ -13,11 +13,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-from common.paths import local_root
+from common.paths import LLAMA_DIR, MODEL_DIR
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL_DIR = local_root(ROOT) / "runtime" / "tools" / "llama"
-MODEL_PATH = (local_root(ROOT) / "runtime" / "models" / "Qwen2.5-0.5B-Instruct"
+TOOL_DIR = LLAMA_DIR
+MODEL_PATH = (MODEL_DIR / "Qwen2.5-0.5B-Instruct"
               / "qwen2.5-0.5b-instruct-q4_0.gguf")
 PORT = 11435
 BASE_URL = f"http://127.0.0.1:{PORT}"
@@ -122,7 +121,7 @@ def ensure_server(model_path: Path | str | None = None, *, ctx: int = 2048,
     exe = server_path()
     if exe is None:
         raise RuntimeError(
-            "未找到 runtime/tools/llama/llama-server.exe；"
+            f"未找到 {TOOL_DIR / 'llama-server.exe'}；"
             "请下载 llama.cpp 的 win-avx2-x64 zip 并用 install_llama.py 安装")
     if not target.is_file():
         raise RuntimeError(f"决策模型尚未下载：{target.name}")

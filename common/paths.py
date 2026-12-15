@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,19 @@ def local_root(source_root: Path = PROJECT_ROOT) -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "XYJZHelper"
 
 
+def program_root(source_root: Path = PROJECT_ROOT) -> Path:
+    """Return the stable install root, or the executable directory for a portable bundle."""
+    if not getattr(sys, "frozen", False):
+        return source_root
+    binary_dir = Path(sys.executable).resolve().parent
+    # Setup installs the executable at {app}/versions/<version>/XYJZHelper.exe.
+    if binary_dir.parent.name.casefold() == "versions" and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", binary_dir.name):
+        return binary_dir.parent.parent
+    return binary_dir
+
+
+MODEL_DIR = program_root() / "runtime" / "models"
+LLAMA_DIR = program_root() / "runtime" / "tools" / "llama"
 RUNTIME_DIR = local_root() / "runtime"
 REPORT_DIR = RUNTIME_DIR / "reports"
 CAPTURE_DIR = RUNTIME_DIR / "captures"

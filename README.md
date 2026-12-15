@@ -4,7 +4,9 @@ Windows 上的 Python/Tkinter 研究工具，包含界面、会话诊断、地�
 
 ## 安装与更新
 
-首次安装后，登录助手时会自动检查更新，也可右键托盘手动检查。确认安装后新版会重启助手，保留原有设置和点位。配置保存在 `%LOCALAPPDATA%\XYJZHelper`；旧便携版可通过托盘的「导入旧版配置」迁移。
+首次安装可以选择盘符和目录，例如 `D:\Apps\XYJZHelper`。登录助手时会自动检查更新，也可右键托盘手动检查。确认安装后新版会重启助手，保留原有设置、点位和模型。配置保存在 `%LOCALAPPDATA%\XYJZHelper`；旧便携版可通过托盘的「导入旧版配置」迁移。
+
+本地模型文件和 llama.cpp 运行时放在安装目录下，分别为 `runtime\models` 和 `runtime\tools\llama`。托盘的「打开模型与运行时目录」可直接找到它们。模型按需下载，不占用配置目录的空间。
 
 ## 本地开发
 
@@ -16,7 +18,7 @@ python -B dev_panel.py --self-test
 python -B main.py --XYJZ-chat_listen --startup-check
 ```
 
-`main.py` 启动主界面，`dev_panel.py` 启动开发面板。完整功能需要本机安装匹配的游戏客户端；可以设置 `XYJZ_GAME_ROOT` 指定其目录。可选的本地模型功能还需要 `huggingface-hub`，向量模型另需 `numpy`、`onnxruntime` 和 `tokenizers`。
+`main.py` 启动主界面，`dev_panel.py` 启动开发面板。完整功能需要本机安装匹配的游戏客户端；可以设置 `XYJZ_GAME_ROOT` 指定其目录。本地决策模型需要单独准备 Windows 版 llama.cpp 运行时；模型文件可在界面下载，或手动放入对应目录。
 
 ## 原生组件
 

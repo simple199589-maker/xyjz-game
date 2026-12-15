@@ -18,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from common.paths import PROJECT_ROOT, local_root
+from common.paths import PROJECT_ROOT, local_root, program_root
 
 MANIFEST = "xyjz-update.json"
 PLATFORM = "windows-x64"
@@ -197,6 +197,6 @@ def launch(path: Path, update: Update) -> None:
     with os.fdopen(fd, "rb") as file:
         _check_file(file, update)
         subprocess.Popen(
-            [str(path), "/SP-", "/SILENT", "/NORESTART", "/XYJZAUTOUPDATE=1"],
+            [str(path), "/SP-", "/SILENT", "/NORESTART", "/XYJZAUTOUPDATE=1", f"/DIR={program_root()}"],
             executable=str(path), close_fds=True,
         )

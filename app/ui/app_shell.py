@@ -26,7 +26,7 @@ from app.core import updater
 from app.core.local_settings import import_legacy
 from app.core.winutil import acquire_single_instance, release_single_instance
 from app.ui.theme import apply_theme
-from common.paths import local_root
+from common.paths import LLAMA_DIR, MODEL_DIR, local_root, program_root
 
 MUTEX_NAME = "Global\\XYJZ_Helper_DEL_20261113"
 SOURCE_MUTEX_NAME = "Global\\XYJZ_Helper_Source_F12_20261207"
@@ -188,6 +188,7 @@ class AppShell(tk.Tk):
         if not is_source_runtime():
             items.append(pystray.MenuItem("导入旧版配置…", self._tray_import_settings))
             items.append(pystray.MenuItem("打开数据目录", self._tray_open_settings))
+            items.append(pystray.MenuItem("打开模型与运行时目录", self._tray_open_model_runtime))
         menu = pystray.Menu(
             pystray.MenuItem(lambda item: self._status_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
@@ -292,6 +293,17 @@ class AppShell(tk.Tk):
             os.startfile(data)
         except OSError as exc:
             messagebox.showerror("打开数据目录", str(exc), parent=self)
+
+    def _tray_open_model_runtime(self, icon: Any, item: Any) -> None:
+        self._actions.put(self._open_model_runtime)
+
+    def _open_model_runtime(self) -> None:
+        try:
+            MODEL_DIR.mkdir(parents=True, exist_ok=True)
+            LLAMA_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(program_root() / "runtime")
+        except OSError as exc:
+            messagebox.showerror("打开模型与运行时目录", str(exc), parent=self)
 
     def _import_settings(self) -> None:
         directory = filedialog.askdirectory(title="选择旧版助手 EXE 所在的文件夹", parent=self)

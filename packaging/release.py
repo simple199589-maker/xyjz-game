@@ -30,9 +30,10 @@ def run(args: list[str | Path], **kwargs) -> None:
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 
-def smoke(executable: Path, state: Path) -> None:
+def smoke(executable: Path, state: Path, *, program: Path | None = None) -> None:
     # Neither the workspace nor a developer's LocalAppData can satisfy smoke.
-    env = dict(os.environ, LOCALAPPDATA=str(state))
+    env = dict(os.environ, LOCALAPPDATA=str(state),
+               XYJZ_SMOKE_PROGRAM_ROOT=str(program or executable.parent))
     try:
         run([executable, "--XYJZ-build-smoke-test"], env=env, timeout=75)
     except subprocess.SubprocessError:
@@ -91,7 +92,7 @@ def build(args: argparse.Namespace) -> None:
 
 def verify_installer(installer: Path, version: str, temp: Path) -> None:
     # Install to a disposable location, run the installed EXE, and verify a
-    # user settings file survives installation and a repeat install byte-for-byte.
+    # settings and local model files survive a repeat install byte-for-byte.
     import winreg
 
     for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
@@ -102,26 +103,40 @@ def verify_installer(installer: Path, version: str, temp: Path) -> None:
                 raise RuntimeError("Installer smoke requires a Windows user with no existing XYJZ Helper setup")
         except FileNotFoundError:
             pass
-    install = temp / "installed"
+    install = temp / "custom install"
     state = temp / "setup-localappdata"
     settings = state / "XYJZHelper" / "runtime" / "reports" / "hotkeys.json"
     settings.parent.mkdir(parents=True)
     original = b'{"example": "Zhang San"}\n'
     settings.write_bytes(original)
+    assets = {
+        install / "runtime/models/Qwen3-0.6B-Instruct/Qwen3-0.6B-Q4_K_M.gguf": b"existing model fixture",
+        install / "runtime/tools/llama/ggml.dll": b"existing runtime fixture",
+    }
     env = dict(os.environ, LOCALAPPDATA=str(state))
     opts = [installer, f"/DIR={install}", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/XYJZSMOKEINSTALL=1"]
     try:
-        for _ in range(2):
-            run(opts, env=env, timeout=150)
-            smoke(install / "versions" / version / "XYJZHelper.exe", state)
-            if settings.read_bytes() != original:
-                raise RuntimeError("Setup overwrote client settings")
+        run(opts, env=env, timeout=150)
+        smoke(install / "versions" / version / "XYJZHelper.exe", state, program=install)
+        for file, content in assets.items():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(content)
+        run(opts, env=env, timeout=150)
+        smoke(install / "versions" / version / "XYJZHelper.exe", state, program=install)
+        if settings.read_bytes() != original:
+            raise RuntimeError("Setup overwrote client settings")
+        if any(file.read_bytes() != content for file, content in assets.items()):
+            raise RuntimeError("Setup overwrote model assets")
+        if (state / "XYJZHelper/runtime/models").exists() or (state / "XYJZHelper/runtime/tools/llama").exists():
+            raise RuntimeError("Setup or frozen startup wrote model files to LocalAppData")
     finally:
         # Avoid exposing a test install in Start or Apps & Features on the local machine.
         for uninstaller in install.glob("unins*.exe"):
             run([uninstaller, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], env=env, timeout=90)
     if settings.read_bytes() != original:
         raise RuntimeError("Uninstall removed client settings")
+    if any(file.read_bytes() != content for file, content in assets.items()):
+        raise RuntimeError("Uninstall removed model assets")
 
 
 def sign(args: argparse.Namespace) -> None:
