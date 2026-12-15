@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import append_bounded
 
 from common.paths import local_root
@@ -31,6 +32,10 @@ _path = local_root(Path(__file__).resolve().parents[1]) / 'logs' / 'trading_rpc_
 _incident_dir = _path.parent
 _incident_max_bytes = 8 * 1024 * 1024
 _trace_max_bytes = 8 * 1024 * 1024
+_prod_max_bytes = 512 * 1024
+_prod_fault_interval = 60.0
+_prod_lock = threading.Lock()
+_prod_next_fault = float('-inf')
 _trace_error_events = frozenset({
     'request_error', 'bridge_method_error', 'capture_release_error',
     'rpc_wait_error', 'rpc_dispatch_error', 'rpc_capture_error',
@@ -83,8 +88,34 @@ def _persist_incident(event, file_prefix, **fields):
         return False
 
 
+def _write_fault_summary(stage, exception_type, message):
+    """At most one fault a minute across all trading sessions in this process."""
+    global _prod_next_fault
+    try:
+        with _prod_lock:
+            now = time.monotonic()
+            if now < _prod_next_fault:
+                return
+            _prod_next_fault = now + _prod_fault_interval
+        record = {'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                  'stage': stage, 'exception_type': exception_type,
+                  'message': ' '.join(str(message)[:300].split())}
+        data = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8', errors='replace')
+        append_bounded(_incident_dir / 'trading_faults.jsonl', data, max_bytes=_prod_max_bytes)
+    except Exception:
+        pass
+
+
+def production_fault(stage, exc):
+    if isinstance(exc, Exception) and not isinstance(exc, InterruptedError):
+        _write_fault_summary(stage, type(exc).__name__, exc)
+
+
 def record_rpc_failure(stage, exc, **fields):
     """The assistant's traceback is not a managed game or response-handler stack."""
+    if not verbose_diagnostics():
+        production_fault(f'rpc:{stage}', exc)
+        return
     try:
         event = {'packet_capture': 'rpc_capture_error', 'dispatch': 'rpc_dispatch_error'}.get(stage, 'rpc_wait_error')
         details = {'stage': stage, 'stack_origin': 'assistant_python',
@@ -115,6 +146,10 @@ def _write_worker():
 def emit(event, context=None, **fields):
     """Never allow a diagnostic failure to change a trading operation."""
     global _worker, _dropped
+    if not verbose_diagnostics():
+        if event == 'capture_release_error':
+            _write_fault_summary(event, fields.get('exception_type'), fields.get('exception'))
+        return
     try:
         record = {**(current() if context is None else context), 'event': event,
                   'at': datetime.now(timezone.utc).isoformat(timespec='microseconds'),
@@ -157,6 +192,13 @@ def run_with_context(values, function, *args, **kwargs):
 @contextmanager
 def request(opcode=None, response_opcode=None):
     global _inflight
+    if not verbose_diagnostics():
+        try:
+            yield current()
+        except Exception as exc:
+            production_fault('rpc:request', exc)
+            raise
+        return
     with context(request_id=uuid.uuid4().hex, opcode=opcode, response_opcode=response_opcode):
         with _counts_lock:
             _inflight += 1
@@ -180,6 +222,12 @@ def bridge_entry(function):
     signature = inspect.signature(function)
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
+        if not verbose_diagnostics():
+            try:
+                return function(*args, **kwargs)
+            except Exception as exc:
+                production_fault(f'bridge:{function.__name__}', exc)
+                raise
         params = signature.bind(*args, **kwargs)
         params.apply_defaults()
         values = {k: v for k, v in params.arguments.items() if k != 'self'}

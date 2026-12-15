@@ -32,7 +32,7 @@ def run(args: list[str | Path], **kwargs) -> None:
 
 def smoke(executable: Path, state: Path, *, program: Path | None = None) -> None:
     # Neither the workspace nor a developer's LocalAppData can satisfy smoke.
-    env = dict(os.environ, LOCALAPPDATA=str(state),
+    env = dict(os.environ, LOCALAPPDATA=str(state), XYJZ_CHANNEL="dev",
                XYJZ_SMOKE_PROGRAM_ROOT=str(program or executable.parent))
     try:
         run([executable, "--XYJZ-build-smoke-test"], env=env, timeout=75)
@@ -63,7 +63,8 @@ def build(args: argparse.Namespace) -> None:
     iscc = find_iscc(args.iscc) if not args.bundle_only else None
     bridge_source = (ROOT / "memory" / "xyjz_bridge.py").read_text(encoding="utf-8")
     bridge = re.search(r"^BUILD_ID = (\d+)$", bridge_source, re.MULTILINE).group(1)
-    run([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", r"native\xyjz_bridge\build_x64.bat", "--stamped-only"], timeout=240)
+    run([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", r"native\xyjz_bridge\build_x64.bat",
+         "--stamped-only", "--lean-diagnostics"], timeout=240)
 
     WORK.mkdir(parents=True, exist_ok=True)
     DIST.mkdir(parents=True, exist_ok=True)

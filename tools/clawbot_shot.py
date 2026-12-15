@@ -9,6 +9,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from app.core.build_profile import verbose_diagnostics
+
 from common.paths import local_root
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +20,7 @@ SHOT_DIR = local_root(ROOT) / "runtime" / "reports" / "clawbot_shots"
 def capture_shot(pid: int, *, tag: str = "watch", max_width: int = 1280,
                  quality: int = 82) -> Path | None:
     """抓一张游戏窗口截图并压成 JPEG；任何失败都返回 None，不抛异常。"""
-    if not pid:
+    if not pid or not verbose_diagnostics():
         return None
     try:
         from app.core.dungeon_capture import _capture_window

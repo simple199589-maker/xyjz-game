@@ -22,6 +22,7 @@ from common.paths import local_root
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
+from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import MIB, DiagnosticTextSink
 from tools.bag_acquisition import (
     CHAT_AREA, CHAT_CHANNEL_NAMES, CHAT_NEAR, CHAT_PRIVATE, CHAT_RECORD,
@@ -751,7 +752,7 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                                 fields=[('来源', sender)],
                                                 body='\n'.join(lines))
                                             shot = None
-                                            if (bool(binding.get('watch_screenshot_enabled', True))
+                                            if (verbose_diagnostics() and bool(binding.get('watch_screenshot_enabled', True))
                                                     and watch_hit
                                                     and now - shot_at[0] >= 30.0):
                                                 shot_at[0] = now
@@ -1012,7 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
                 save_path.parent.mkdir(parents=True, exist_ok=True)
                 save_handle = save_path.open('a', encoding='utf-8')
                 print(f'消息追加保存到 {save_path}')
-            else:
+            elif verbose_diagnostics():
                 chat_dir = local_root(ROOT) / 'runtime' / 'chat'
 
                 def today_chat_log() -> Path:

@@ -9,6 +9,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import MIB, append_bounded
 
 from common.paths import local_root
@@ -21,7 +22,10 @@ def _daily_log(kind: str, tag: str, message: str) -> None:
     now = datetime.now()
     path = LOG_DIR / f"XYJZ_helper_{kind}_{now:%Y%m%d}.log"
     line = f"[{now.isoformat(timespec='seconds')}] [{tag}] {message}\n"
-    append_bounded(path, line.encode("utf-8", errors="replace"), max_bytes=8 * MIB)
+    verbose = verbose_diagnostics()
+    if not verbose:
+        line = line[:4000].rstrip('\n') + '\n'
+    append_bounded(path, line.encode("utf-8", errors="replace"), max_bytes=(8 if verbose else 1) * MIB)
 
 
 def disk_log(tag: str, message: str) -> None:
@@ -45,12 +49,11 @@ def disk_operation_log(tag: str, message: str) -> None:
 
 def disk_sweep_diagnostic(record: dict, *, max_bytes: int = 2 * 1024 * 1024) -> None:
     """Write bounded JSON lines separately from the panel and error logs."""
+    if not verbose_diagnostics():
+        return
     import json
 
-    from app.core.build_profile import is_source_runtime
-
-    variant = "dev" if is_source_runtime() else "prod"
-    path = LOG_DIR / f"XYJZ_helper_sweep_diagnostic_{variant}.jsonl"
+    path = LOG_DIR / "XYJZ_helper_sweep_diagnostic_dev.jsonl"
     line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8", errors="replace"
     )

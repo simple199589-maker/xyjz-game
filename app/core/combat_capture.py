@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.dungeon_capture import _jsonable
+from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import MIB, append_bounded, schedule_maintenance
 
 from common.paths import local_root
@@ -27,9 +28,12 @@ class CombatRecorder:
         self.last_health: tuple[int, int] | None = None
         self.health_identity: tuple[int, int] | None = None
         self._capture_slots = threading.BoundedSemaphore(2)
-        threading.Thread(target=self._write, daemon=True, name="combat-capture").start()
+        if verbose_diagnostics():
+            threading.Thread(target=self._write, daemon=True, name="combat-capture").start()
 
     def note(self, event: str, **fields: Any) -> None:
+        if not verbose_diagnostics():
+            return
         stamp = datetime.now().astimezone()
         row = _jsonable({"event": event, "captured_at": stamp.isoformat(timespec="milliseconds"),
                          "monotonic": time.monotonic(), "pid": self.pid, **fields})
@@ -53,6 +57,8 @@ class CombatRecorder:
 
     def warning_capture(self, effect: dict, player: Any) -> str | None:
         """预警截图放到独立线程，忙时跳过以免阻塞战斗。"""
+        if not verbose_diagnostics():
+            return None
         if not self._capture_slots.acquire(blocking=False):
             self.note("warning_capture_skipped", reason="capture_busy", effect=effect, player=player)
             return None

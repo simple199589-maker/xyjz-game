@@ -102,10 +102,14 @@ def _run_build_smoke_test() -> int:
 
         # 真正执行生产包的后台入口，验证无需外部 Python/源码即可启动。
         import subprocess
+        from app.core.build_profile import verbose_diagnostics
         from app.core.chat_listener import listener_command
 
+        command = listener_command()
+        if verbose_diagnostics() or "--save" in command:
+            raise RuntimeError("automatic diagnostics must be off in the frozen executable")
         subprocess.run(
-            [*listener_command(), "--startup-check"], cwd=ROOT,
+            [*command, "--startup-check"], cwd=ROOT,
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
             creationflags=0x08000000 if sys.platform == "win32" else 0,
             timeout=30, check=True,

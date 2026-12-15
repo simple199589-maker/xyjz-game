@@ -89,11 +89,14 @@ class DungeonDodge(SkillDodge):
         self._grid_trusted = True
         self._bounds_trusted = True
         self.capture = None
-        try:
-            from app.core.dungeon_capture import DungeonCaptureRecorder
-            self.capture = DungeonCaptureRecorder(host)
-        except Exception:
-            self.capture = None
+        from app.core.build_profile import verbose_diagnostics
+
+        if verbose_diagnostics():
+            try:
+                from app.core.dungeon_capture import DungeonCaptureRecorder
+                self.capture = DungeonCaptureRecorder(host)
+            except Exception:
+                pass
         resource = getattr(host, "_map_resource_name", None)
         if isinstance(resource, str) and resource:
             from tools.map_walkable import load_collision

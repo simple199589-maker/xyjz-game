@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any
 
+from app.core.build_profile import verbose_diagnostics
+
 HELP = (
     "直接说人话就行，例如：\n"
     "状态 / 开挂机（巡图）/ 关挂机 / 开普通挂机 / 关普通挂机\n"
@@ -776,8 +778,8 @@ class CommandHost:
                     pass
                 text = clawbot.format_notice(category, role=role, body=reply)
                 shot = None
-                if category == "状态":
-                    # 问状态时同步附一张游戏窗口截图（带角色名时截对应窗口）。
+                if category == "状态" and verbose_diagnostics():
+                    # 源码调试时用对应窗口的截图检查状态回复。
                     try:
                         from tools import clawbot_shot
                         shot = clawbot_shot.capture_shot(panel.session.pid, tag="status")

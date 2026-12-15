@@ -793,6 +793,7 @@ static void SetTradingExceptionNote(const Il2CppApi& api, const char* prefix, vo
   snprintf(note, sizeof(note), "%s%s%s", prefix, formatted[0] ? ": " : "", formatted);
   SetNote(note);
   ClearResponse();
+#ifndef XYJZ_LEAN_DIAGNOSTICS
   const DWORD tid = GetCurrentThreadId();
   AppendResponse("managed_exception_stack:\nmanaged_entry=%s\nstage=%s"
       "\ncommand_seq=%u thread=%s game_pid=%lu native_thread_id=%lu main_thread_id=%lu bridge_build=%u"
@@ -839,6 +840,7 @@ static void SetTradingExceptionNote(const Il2CppApi& api, const char* prefix, vo
     if (HasTradingExceptionText(text)) AppendResponse("%s\n", text);
   }
   AppendResponse("\ninner_chain_status=%s\ncapture_complete=1\n", inner_status);
+#endif
 }
 
 static bool IsMailClass(const char* name) {

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import schedule_maintenance
 
 from common.paths import local_root
@@ -54,7 +55,7 @@ def _capture_rect(hwnd: int) -> tuple[int, int, int, int] | None:
 
 def _capture_window(pid: int, path: Path) -> str | None:
     """后台抓取游戏窗口；不要用屏幕 bbox，避免截到前台 Codex 桌面。"""
-    if not sys.platform.startswith("win"):
+    if not verbose_diagnostics() or not sys.platform.startswith("win"):
         return None
     try:
         from PIL import Image
@@ -149,7 +150,9 @@ class DungeonCaptureRecorder:
         self._last: dict[tuple, tuple[float, Path]] = {}
         self._serial = 0
 
-    def record(self, zones: list[dict], player: Any, now: float) -> Path:
+    def record(self, zones: list[dict], player: Any, now: float) -> Path | None:
+        if not verbose_diagnostics():
+            return None
         ids = tuple(sorted(int(z.get("skill_id") or 0) for z in zones))
         key = tuple(sorted((int(z.get("skill_id") or 0), int(z.get("source_address") or 0),
                             float(z.get("first_seen") or 0.0)) for z in zones))
@@ -204,7 +207,8 @@ class DungeonCaptureRecorder:
         return folder
 
     def note(self, folder: Path, event: str, **fields: Any) -> None:
-        self._append(folder / "decisions.jsonl", {"event": event, **fields})
+        if verbose_diagnostics():
+            self._append(folder / "decisions.jsonl", {"event": event, **fields})
 
     def _append(self, path: Path, fields: dict) -> None:
         fields["captured_at"] = datetime.now().astimezone().isoformat(timespec="milliseconds")

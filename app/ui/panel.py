@@ -24,6 +24,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any
 
+from app.core.build_profile import verbose_diagnostics
 from app.core.logging import disk_log, disk_log_exception, disk_operation_log
 from app.core.npc_data import NpcCatalog, load_npc_catalog
 from app.core.preset_points import PresetPoint, find_preset, load_preset_points
@@ -992,10 +993,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                   foreground="#666").pack(side="left", padx=(8, 0))
         self._clawbot_watch_shot_var = tk.BooleanVar(
             value=bool(self._clawbot_binding.get("watch_screenshot_enabled", True)))
-        ttk.Checkbutton(card, text="名单异常/出现推送时附带游戏截图（30 秒最多一张）",
-                        variable=self._clawbot_watch_shot_var,
-                        command=self._clawbot_toggle_watch_screenshot).grid(
-            row=10, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        if verbose_diagnostics():
+            ttk.Checkbutton(card, text="名单异常/出现推送时附带游戏截图（30 秒最多一张）",
+                            variable=self._clawbot_watch_shot_var,
+                            command=self._clawbot_toggle_watch_screenshot).grid(
+                row=10, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        else:
+            ttk.Label(card, text="微信通知只发送文字").grid(
+                row=10, column=0, columnspan=2, sticky="w", pady=(2, 0))
         answer_row = ttk.Frame(card)
         answer_row.grid(row=11, column=0, columnspan=2, sticky="w", pady=(2, 0))
         ttk.Label(answer_row, text="答题无人回复时自动作答（秒）").pack(side="left")
@@ -1210,13 +1215,13 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             from tools import clawbot
             text = clawbot.format_notice("测试", role=role, body="ClawBot 通知已接通。")
             try:
-                # 顺带验证截图链路：有游戏窗口时连同一张截图发出。
                 shot = None
-                try:
-                    from tools import clawbot_shot
-                    shot = clawbot_shot.capture_shot(pid, tag="test")
-                except Exception:  # noqa: BLE001
-                    shot = None
+                if verbose_diagnostics():
+                    try:
+                        from tools import clawbot_shot
+                        shot = clawbot_shot.capture_shot(pid, tag="test")
+                    except Exception:  # noqa: BLE001
+                        shot = None
                 if shot is not None:
                     clawbot.send_text_and_image(text, shot)
                 else:
@@ -5725,7 +5730,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 fields.append(("处理", "已暂停寻路，原地站街"))
             text = clawbot.format_notice("停留" if linger else "出现",
                                          role=role, fields=fields)
-            if bool(binding.get("watch_screenshot_enabled", True)):
+            if verbose_diagnostics() and bool(binding.get("watch_screenshot_enabled", True)):
                 now = time.monotonic()
                 if now - self._presence_shot_at >= 30.0:
                     self._presence_shot_at = now

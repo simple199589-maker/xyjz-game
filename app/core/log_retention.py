@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from app.core.build_profile import verbose_diagnostics
 from common.paths import PROJECT_ROOT, local_root
 
 MIB = 1024 * 1024
@@ -37,12 +38,31 @@ POLICIES = (
     Policy("runtime/reports/combat_capture/warnings", r"\d{8}_\d{6}_\d{6}_[a-f0-9]{8}", 7, 512, True),
     Policy("runtime/reports/dungeon_capture", r"\d{8}_\d{6}_\d{3}_\d+_[\d_]*", 7, 256, True),
     Policy("runtime/reports/combat_capture", _COMBAT_NAME, 7, 384),
+    Policy("runtime/reports/clawbot_shots", r"\d+_\d{8}_\d{6}_(?:watch|status|test|presence)\.(?:png|jpg)", 7, 24),
     Policy("runtime/chat", r"chat_\d{8}\.jsonl(?:\.[12])?", 7, 64),
     Policy("runtime/reports", r"chat_listen\.log(?:\.[12])?", 7, 24),
     Policy("logs", r"(?:XYJZ_helper_(?:error|operation)_\d{8}\.log|"
            r"XYJZ_helper_sweep_diagnostic_(?:dev|prod)\.jsonl|"
            r"trading_(?:(?:rpc|bridge)_failures_\d+|rpc_trace)\.jsonl)(?:\.[12])?", 14, 128),
 )
+
+
+PRODUCTION_POLICIES = tuple(
+    Policy(p.relative, p.name, 0, 0, p.folders)
+    for p in POLICIES if p.folders or p.name == _COMBAT_NAME
+    or p.relative in {"runtime/chat", "runtime/reports/clawbot_shots"}
+) + (
+    Policy("logs", r"(?:XYJZ_helper_sweep_diagnostic_(?:dev|prod)|"
+           r"trading_(?:(?:rpc|bridge)_failures_\d+|rpc_trace))\.jsonl(?:\.[12])?", 0, 0),
+    Policy("runtime/reports", r"chat_listen\.log\.2", 0, 0),
+    Policy("runtime/reports", r"chat_listen\.log(?:\.1)?", 2, 1),
+    Policy("logs", r"(?:XYJZ_helper_(?:error|operation)_\d{8}\.log|trading_faults\.jsonl)(?:\.[12])?", 3, 8),
+    Policy("updates", r"installer-[a-z0-9_]{8}\.exe", 1, 128),
+)
+
+
+def active_policies() -> tuple[Policy, ...]:
+    return POLICIES if verbose_diagnostics() else PRODUCTION_POLICIES
 
 
 def _plain(info: os.stat_result, *, directory: bool = False) -> bool:
@@ -147,7 +167,7 @@ def schedule_maintenance() -> None:
     def sweep() -> None:
         global _sweeping
         try:
-            for policy in POLICIES:
+            for policy in active_policies():
                 prune(local_root(PROJECT_ROOT), policy, apply=True)
         finally:
             with _SWEEP_LOCK:
@@ -185,13 +205,14 @@ def append_bounded(path: Path, data: bytes, *, max_bytes: int, backups: int = 1)
 class DiagnosticTextSink:
     """Write-through text stream for diagnostics that used to hold a file open."""
 
-    def __init__(self, path: Path | Callable[[], Path], max_bytes: int) -> None:
+    def __init__(self, path: Path | Callable[[], Path], max_bytes: int, *, backups: int = 2) -> None:
         self.path = path
         self.max_bytes = max_bytes
+        self.backups = backups
 
     def write(self, text: str) -> int:
         append_bounded(self.path() if callable(self.path) else self.path,
-                       text.encode("utf-8", errors="replace"), max_bytes=self.max_bytes, backups=2)
+                       text.encode("utf-8", errors="replace"), max_bytes=self.max_bytes, backups=self.backups)
         return len(text)
 
     def reconfigure(self, **_kwargs: object) -> None:
@@ -219,7 +240,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='Delete; default is a preview.')
     args = parser.parse_args()
-    for policy in POLICIES:
+    for policy in active_policies():
         count, size = prune(local_root(PROJECT_ROOT), policy, apply=args.apply)
         print(f'{count:6d}  {size / MIB:10.1f} MiB  {policy.relative}')
 

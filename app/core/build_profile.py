@@ -28,6 +28,11 @@ def is_source_runtime() -> bool:
     return not bool(getattr(sys, "frozen", False))
 
 
+def verbose_diagnostics() -> bool:
+    """Heavy diagnostics are available from development source runs only."""
+    return is_source_runtime() and is_dev_build()
+
+
 def panel_hotkey() -> str:
     from app.core.hotkey_config import load
     return load(0x7b if is_source_runtime() else 0x2e)["panel"]

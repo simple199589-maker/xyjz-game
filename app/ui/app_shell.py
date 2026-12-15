@@ -21,6 +21,7 @@ from typing import Any
 from app.core.crash_capture import install_crash_handlers  # noqa: F401  保持入口显式安装
 from app.core.build_profile import is_source_runtime, panel_hotkey
 from app.core.hotkey_host import HotkeySessionHost
+from app.core.log_retention import schedule_maintenance
 from app.core.logging import disk_log, disk_log_exception
 from app.core import updater
 from app.core.local_settings import import_legacy
@@ -439,6 +440,12 @@ def main() -> int:
         return 1
     try:
         app = AppShell(handle)
+
+        def maintain_diagnostics() -> None:
+            schedule_maintenance()
+            app.after(120_000, maintain_diagnostics)
+
+        maintain_diagnostics()
         app.show_login()
         app.mainloop()
         return 0

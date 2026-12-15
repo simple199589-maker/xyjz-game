@@ -349,8 +349,10 @@ class TradingRpcRouter:
                 with self._diag_lock:
                     self._diag_send_failed[opcode] = self._diag_send_failed.get(opcode, 0) + 1
                 try:
-                    snapshot = self.incident_snapshot()
-                    trace.record_rpc_failure('dispatch', exc, router_state=snapshot)
+                    if trace.verbose_diagnostics():
+                        trace.record_rpc_failure('dispatch', exc, router_state=self.incident_snapshot())
+                    else:
+                        trace.record_rpc_failure('dispatch', exc)
                 except Exception:
                     pass  # Diagnostics must never replace the actual dispatch error.
                 with self._lock:
@@ -389,8 +391,11 @@ class TradingRpcRouter:
                            game_pid=getattr(self.bridge, 'pid', None), reason=abandoned, **wait_context)
             if wait_error is not None:
                 try:
-                    trace.record_rpc_failure('response_wait', wait_error, reason=abandoned or 'wait_error',
-                                             router_state=self.incident_snapshot(), **wait_context)
+                    if trace.verbose_diagnostics():
+                        trace.record_rpc_failure('response_wait', wait_error, reason=abandoned or 'wait_error',
+                                                 router_state=self.incident_snapshot(), **wait_context)
+                    else:
+                        trace.record_rpc_failure('response_wait', wait_error)
                 except Exception:
                     pass  # Preserve the original wait error.
 

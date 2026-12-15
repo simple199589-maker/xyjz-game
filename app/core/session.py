@@ -27,6 +27,7 @@ from uuid import uuid4
 
 from app.core import address_cache
 from app.core.diagnostic_window import DiagnosticWindow
+from app.core.build_profile import verbose_diagnostics
 from app.core.logging import disk_log, disk_log_exception, disk_sweep_diagnostic
 from app.core.npc_data import load_npc_catalog
 from app.core.speed_control import SpeedBaseline, apply_move_speed, read_current_speed
@@ -3465,6 +3466,7 @@ class FeatureSession:
         pressure_level = 0
         pressure_successes = 0
         pressure_since = 0.0
+        collect_diagnostics = verbose_diagnostics()
         diag_queue = queue.Queue(maxsize=32)
         diag_done = threading.Event()
         diag_run_id = uuid4().hex
@@ -3479,6 +3481,8 @@ class FeatureSession:
             return 'detail' if rule['kind'] == '道具' else 'search'
 
         def record_query_timing(kind, submitted_at):
+            if not collect_diagnostics:
+                return
             elapsed_ms = (time.monotonic() - submitted_at) * 1000
             count, total, maximum = diag_timings.get(kind, (0, 0.0, 0.0))
             diag_timings[kind] = (count + 1, total + elapsed_ms, max(maximum, elapsed_ms))
@@ -3506,12 +3510,18 @@ class FeatureSession:
                 except Exception as exc:
                     disk_log('扫货诊断', f'诊断采集失败：{type(exc).__name__}: {exc}')
 
-        diag_thread = threading.Thread(target=diagnostic_worker, name=f'sweep-diag-{self.pid}', daemon=True)
-        diag_thread.start()
+        diag_thread = None
+        if collect_diagnostics:
+            diag_thread = threading.Thread(target=diagnostic_worker, name=f'sweep-diag-{self.pid}', daemon=True)
+            diag_thread.start()
 
         def emit_diagnostic(reason, *, error=None, kind=None, request_round=None, submitted_at=None,
                             rule=None, query_key=None, is_probe=False, purchase=None):
             nonlocal diag_dropped
+            if not collect_diagnostics:
+                if isinstance(error, Exception):
+                    trading_trace.production_fault(f'sweep:{reason}', error)
+                return
             # Leave room for error and stop events if resource collection or disk I/O falls behind.
             if reason in ('sample', 'heartbeat') and diag_queue.qsize() >= 28:
                 diag_dropped += 1
@@ -4128,8 +4138,9 @@ class FeatureSession:
                     except Exception as exc:
                         self._sweep_log(f"关闭抓包缓冲区失败：{exc}")
                 emit_diagnostic('stop')
-            diag_done.set()
-            diag_thread.join(timeout=2)
+            if diag_thread is not None:
+                diag_done.set()
+                diag_thread.join(timeout=2)
             if diagnostic_only:
                 summary = [f"{diagnostic_label}已结束：共完成 {diag_succeeded} 笔查询，失败 {diag_failed} 笔"]
             elif purchased:
@@ -4441,6 +4452,8 @@ class FeatureSession:
         return owner or "其他"
 
     def _combat_event(self, event: str, **fields: Any) -> None:
+        if not verbose_diagnostics():
+            return
         try:
             if self._combat_recorder is None:
                 from app.core.combat_capture import CombatRecorder
@@ -4452,6 +4465,8 @@ class FeatureSession:
             pass
 
     def _combat_sample(self, snapshot: Any, hero: int, now: float, *, dungeon: Any = None) -> None:
+        if not verbose_diagnostics():
+            return
         try:
             if self._combat_recorder is None:
                 from app.core.combat_capture import CombatRecorder
@@ -8450,6 +8465,8 @@ class FeatureSession:
 
     def _capture_farm_boss_skills(self, pm: Any, scene: int, player: tuple, targets: list) -> None:
         """只读扫描附近精英的施法消息和攻击动作，不控制角色。"""
+        if not verbose_diagnostics():
+            return
         try:
             from tools.skill_runtime import AnimationReader, SkillStartReader
             if self._farm_cast_reader is None or self._farm_capture_scene != scene:
@@ -8662,7 +8679,8 @@ class FeatureSession:
             if effect.get("is_warning"):
                 self._combat_event("farm_warning", effect=effect, player=player)
                 try:
-                    self._combat_recorder.warning_capture(effect, player)
+                    if self._combat_recorder is not None:
+                        self._combat_recorder.warning_capture(effect, player)
                 except Exception:  # noqa: BLE001 — 截图失败不影响躲避。
                     pass
             path = str(effect.get("path") or "")

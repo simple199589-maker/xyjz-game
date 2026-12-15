@@ -23,7 +23,9 @@ set "BUILD_ID=2026121501"
 if /i "%~1"=="--stamped-only" set "BUILD=%BUILD%_%BUILD_ID%"
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%BUILD%" mkdir "%BUILD%"
-cl /nologo /utf-8 /O2 /MT /LD /EHsc /W3 /DWIN32 /D_WINDOWS /Fo:"%BUILD%\\" "%~dp0dllmain.cpp" /Fe:"%BUILD%\xyjz_bridge.dll" /link /DLL kernel32.lib user32.lib ws2_32.lib
+set "DIAGNOSTIC_FLAGS="
+if /i "%~2"=="--lean-diagnostics" set "DIAGNOSTIC_FLAGS=/DXYJZ_LEAN_DIAGNOSTICS"
+cl /nologo /utf-8 /O2 /MT /LD /EHsc /W3 /DWIN32 /D_WINDOWS %DIAGNOSTIC_FLAGS% /Fo:"%BUILD%\\" "%~dp0dllmain.cpp" /Fe:"%BUILD%\xyjz_bridge.dll" /link /DLL kernel32.lib user32.lib ws2_32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /O2 /MT /EHsc /W3 /DWIN32 /D_WINDOWS /Fo:"%BUILD%\\" "%~dp0injector.cpp" /Fe:"%BUILD%\xyjz_inject.exe" /link kernel32.lib
 if errorlevel 1 exit /b 1

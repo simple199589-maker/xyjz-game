@@ -1910,6 +1910,7 @@ class XyjzBridge:
         mutex = self._command_mutex
         acquired = False
         trading_command = command in (CMD_TRADING_SEARCH, CMD_TRADING_BUY)
+        trace_trading = trading_command and trading_trace.verbose_diagnostics()
         wait_started = time.monotonic()
         if mutex and kernel32 is not None:
             # WAIT_OBJECT_0=0, WAIT_ABANDONED=0x80（持有进程已退出也算拿到）。
@@ -1938,9 +1939,10 @@ class XyjzBridge:
             if trading_command:
                 # Only accept a diagnostic produced for this command, never a stale response.
                 shared.response_len = 0
-                trading_trace.emit('bridge_command_submit', game_pid=self.pid, command=command, command_seq=sequence,
-                                   arguments=list(arguments), note_hex=note.hex() if note is not None else None,
-                                   note_utf8=note.decode('utf-8', errors='replace') if note is not None else None)
+                if trace_trading:
+                    trading_trace.emit('bridge_command_submit', game_pid=self.pid, command=command, command_seq=sequence,
+                                       arguments=list(arguments), note_hex=note.hex() if note is not None else None,
+                                       note_utf8=note.decode('utf-8', errors='replace') if note is not None else None)
             shared.seq = sequence
             shared.argument0 = int(arguments[0])
             shared.argument1 = int(arguments[1])
@@ -1954,12 +1956,12 @@ class XyjzBridge:
                 status = int(shared.status)
                 if status in (STATUS_OK, STATUS_ERROR) and int(shared.ack_seq) == sequence:
                     note = bytes(shared.note).split(b"\0", 1)[0].decode("utf-8", errors="replace")
-                    if trading_command:
+                    if trace_trading:
                         trading_trace.emit('bridge_command_ack', game_pid=self.pid, command=command, command_seq=sequence,
                                            status=status, bridge_note=note)
                     if status != STATUS_OK:
                         error = RuntimeError(note or "bridge 命令返回错误")
-                        if trading_command:
+                        if trace_trading:
                             length = min(int(shared.response_len), len(shared.response))
                             diagnostic = bytes(shared.response[:length]).decode("utf-8", errors="replace")
                             prefix = "managed_exception_stack:\n"
@@ -1977,7 +1979,7 @@ class XyjzBridge:
                     return
                 time.sleep(0.02)
             error = TimeoutError("等待 bridge 命令超时")
-            if trading_command:
+            if trace_trading:
                 error.trading_bridge_failure = {
                     'game_pid': self.pid, 'bridge_build': self.build_id,
                     'command': command, 'command_seq': sequence,
