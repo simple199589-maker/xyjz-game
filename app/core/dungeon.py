@@ -37,7 +37,7 @@ _GATE_POSITIONS_LOCK = threading.RLock()
 # 不能无限重试，等这么久就停下来告诉用户原因。
 ENTER_OPTION_TIMEOUT = 20.0
 # 退本回到大地图后的冷却：场景就绪后等这么久再开始下一次进本。
-EXIT_COOLDOWN_SECONDS = 5.0
+EXIT_COOLDOWN_SECONDS = 6.0
 
 
 def dungeon_catalog() -> list[dict[str, Any]]:

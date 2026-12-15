@@ -97,9 +97,8 @@ FARM_WAYPOINT_PREFETCH_DISTANCE = 4.5
 # 不再套用攻击距离；进攻击范围前有 ensure_dismounted 兜底。近距离（<12m）
 # 步行更快：上马/下马各要读条 1~3 秒，反而拖住攻击和移动。
 FARM_MOUNT_JOURNEY_DISTANCE = 12.0
-# 范围挂机游走：簇间移动多是 20~40m，上马/下马各要读条 1~3 秒且读条时
-# 完全站住，频繁上下马本身就是“一停一顿”。只有明显长途才骑马。
-FARM_MOUNT_WANDER_DISTANCE = 45.0
+# 范围挂机游走：超过 20m 的簇间赶路就上马；短距离步行，减少上下马读条。
+FARM_MOUNT_WANDER_DISTANCE = 20.0
 FARM_MOUNT_TICK_INTERVAL = 1.0
 # 定时切线：到点就切，只避开“正在打这只怪”，打完再切。默认两小时一次，
 # 面板「切线间隔(分钟)」可调。
@@ -4606,8 +4605,7 @@ class FeatureSession:
             # 2 秒就下马打怪，纯属“停一下再走”。步行追 30m 以内反而更顺。
             threshold = max(threshold, 30.0)
         else:
-            # 巡图簇间移动 20~40m：频繁上/下马读条会让画面一停一顿，
-            # 只有长途（>45m）才骑马；固定点返程仍按 12m 处理。
+            # 巡图簇间赶路超过 20m 就骑马；固定点返程仍按 12m 处理。
             threshold = (FARM_MOUNT_WANDER_DISTANCE if self._range_farm_wander
                          else FARM_MOUNT_JOURNEY_DISTANCE)
         if distance <= threshold:
