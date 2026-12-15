@@ -39,6 +39,9 @@ class FarmDodge(SkillDodge):
         self.samples_own_health = True
         self._training_health: tuple | None = None
         self._training_health_at = 0.0
+        from app.core.farm_roll import FarmRoll
+        self._roll = FarmRoll(self)
+        self._roll_covering: list = []
 
     def _refresh_player(self, pm: Any, bridge: Any) -> Any:
         position = super()._refresh_player(pm, bridge)
@@ -72,8 +75,13 @@ class FarmDodge(SkillDodge):
                 self._training_observe(position, now)
 
     def _on_player_dead(self) -> None:
+        self._roll.reset()
         self._training_flush('player_dead')
         super()._on_player_dead()
+
+    def stop(self) -> None:
+        super().stop()
+        self._roll.reset()
 
     def _training_assessment(self, zone: dict, player: Any) -> dict:
         center = aimed.world_point(zone.get('center')) or aimed.world_point(zone.get('player_center'))
@@ -176,6 +184,7 @@ class FarmDodge(SkillDodge):
     def set_enabled(self, enabled: bool) -> None:
         super().set_enabled(enabled)
         if not enabled:
+            self._roll.reset()
             self._training_flush('disabled')
 
     def _training_flush(self, reason: str) -> None:
@@ -423,6 +432,10 @@ class FarmDodge(SkillDodge):
 
     def _dodge(self, pm: Any, bridge: Any, player: Any, now: float,
                scene_address: int = 0, hero: int = 0) -> dict:
+        if not self.read_only and self._roll.observe(pm, scene_address, hero, player, now):
+            # 翻滚动作期间不续发牵引、不清攻击动作，也不因瞬间出圈抢回普攻。
+            self._training_observe(player, now)
+            return {'handled': True, 'reason': 'roll_pending'}
         for key, zone in list(self._zones.items()):
             deadline = zone.get('farm_expires_at')
             if deadline is not None and now > float(deadline):
@@ -512,6 +525,7 @@ class FarmDodge(SkillDodge):
         return super()._route_endpoint_safe(player, center, planned)
 
     def _plan_arena_escape(self, player: Any, covering: list, now: float) -> Any:
+        self._roll_covering = covering
         plan = self._find_farm_escape(player, covering, now)
         for _, _, zone, _, _, _ in covering:
             sample = self._training_samples.get(zone.get('farm_sample_id'))
@@ -526,6 +540,32 @@ class FarmDodge(SkillDodge):
                                 decision='evade' if plan else 'no_verified_path',
                                 overlapping_samples=[item[2].get('farm_sample_id') for item in covering])
         return plan
+
+    def _halt_attack(self, pm: Any, bridge: Any, zone: dict, scene_address: int = 0) -> None:
+        # H 对应客户端处理器，失败时不继续走位；下次扫描仍会重试停攻。
+        with self.move_lock:
+            bridge.pause_auto_attack(scene_address=scene_address, timeout=0.2)
+            zone['halted'] = True
+        self._log('已执行 H 暂停自动攻击，准备躲避')
+
+    def _update_walk(self, pm: Any, bridge: Any, zone: dict, target: Any,
+                     player: Any, now: float, scene_address: int, hero: int,
+                     distance: float | None) -> None:
+        moment = time.monotonic() if self._enabled else now
+        if self._roll.try_roll(pm, bridge, self._manager, player,
+                               self._roll_covering, self._arena_walk, moment):
+            return
+        aim = self._roll.aim
+        if aim is not None:
+            # 转向也只沿刚核实的直达出口走，不强改朝向或跳过墙角。
+            from tools.skill_dodge import ArenaWalk
+            from tools.dodge_routes import Escape
+            landing = aim['landing']
+            path = ((player[0], player[2]), (landing[0], landing[2]))
+            self._arena_walk = ArenaWalk(Escape(path, math.dist(*path), 0), path[0], moment)
+            zone['arena_planned'] = True
+            target = landing
+        super()._update_walk(pm, bridge, zone, target, player, moment, scene_address, hero, distance)
 
     def _find_farm_escape(self, player: Any, covering: list, now: float) -> Any:
         plan = super()._plan_arena_escape(player, covering, now)
@@ -565,11 +605,29 @@ class FarmDodge(SkillDodge):
     def _issue_move(self, pm: Any, bridge: Any, manager: int, target: tuple,
                     before: tuple, attempt: int, scene_address: int, hero: int) -> Any:
         # 只走规划器已经验证过的路段，不能退回直线穿墙。
-        if self._arena_walk is None:
+        if self._arena_walk is None or self.read_only:
             raise RuntimeError('没有经过寻路验证的安全路径')
+        from tools.live_pathing import move_command_accepted
+
         sample = self._training_samples.get((self._walk_owner or {}).get('farm_sample_id'))
         try:
             result = bridge.hero_start_move_by_point(manager_address=int(manager), target=target)
+            if not move_command_accepted(result):
+                if sample:
+                    self._training_emit(sample, 'move_rejected', before, time.monotonic(),
+                                        target=target, result=result)
+                if math.hypot(target[0] - before[0], target[2] - before[2]) <= self._route_corner_reach():
+                    # 客户端可能把很近的拐点当作已到达，下一帧交接后续路段，
+                    # 不能为此强制恢复移动或越过未经验证的墙角。
+                    raise RuntimeError('躲避拐点已在到点范围内，检查后续路段')
+                # 与副本牵引相同：先解除残留的攻击等待、恢复移动态，再立即
+                # 补发一次已验证路段。正常行走不碰状态，也不等攻击播完才重试。
+                state = self._walk_owner if self._walk_owner is not None else {}
+                self._break_attack_animation(pm, state)
+                self._force_move_state(pm, state)
+                result = bridge.hero_start_move_by_point(manager_address=int(manager), target=target)
+                if not move_command_accepted(result):
+                    raise RuntimeError('客户端未接受躲避移动，等待下一次检查重试')
         except Exception as exc:
             if sample:
                 self._training_emit(sample, 'move_failed', before, time.monotonic(), target=target, error=str(exc))

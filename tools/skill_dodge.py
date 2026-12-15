@@ -267,7 +267,7 @@ class SkillDodge:
         self._cast_pid = 0
         self._cast_primed: set[int] = set()
         # BOSS 出招动作：比地面特效更早，是识别技能的实时信号。
-        self._anim_seen: dict[int, tuple[str, int]] = {}
+        self._anim_seen: dict[int, tuple[str, int, int]] = {}
         # 已快进过的攻击动作（wait_info 地址 + 起始时间），避免重复写。
         self._broken_wait: tuple[int, int] | None = None
         # 上次清 AnimTypeState 的时间：游戏会改回去，按时间节流重复写。
@@ -1036,7 +1036,7 @@ class SkillDodge:
             return
         key = int(address)
         name = str(info.get("anim_name") or "")
-        signature = (name, int(info.get("start_time") or 0))
+        signature = (name, int(info.get("start_time") or 0), int(info.get("unit_id") or 0))
         if self._anim_seen.get(key) == signature:
             return
         self._anim_seen[key] = signature
@@ -1054,7 +1054,9 @@ class SkillDodge:
             return
         cast = {
             "skill_id": skill_id,
-            "rpc_id": f"anim:{key:X}:{signature[1]}:{name}",
+            # 没有 start_time 的怪也会重复出同一招；动作切换是新事件，
+            # 不能因地址/动作名相同而复用上一轮施法的键。
+            "rpc_id": f"anim:{key:X}:{signature[2]}:{signature[1]}:{name}:{now}",
             "source": "anim",
             "target_id": 0,
             "x": 0.0,

@@ -201,17 +201,28 @@ class AnimationReader:
     def __init__(self, pm: Any) -> None:
         self._pm = pm
         self._components: dict[int, int] = {}
+        self._identities: dict[int, tuple[int, int]] = {}
 
     def reset(self) -> None:
         self._components.clear()
+        self._identities.clear()
 
     def component(self, unit_address: int) -> int:
+        # Unit 地址和组件都会被对象池复用；旧组件即使仍是同一个 class，
+        # 也未必属于这一轮刷新的怪。用已验证的 Entity.Id 和子组件字典
+        # 区分实例，不能让长期运行的读条扫描一直读旧怪的动作。
+        identity = (_read_i64(self._pm, unit_address + 16) or 0,
+                    _read_ptr(self._pm, unit_address + 64))
         cached = self._components.get(unit_address, 0)
-        if cached and _class_matches(self._pm, cached, ANIMATION_COMPONENT):
+        if (cached and all(identity) and self._identities.get(unit_address) == identity
+                and _class_matches(self._pm, cached, ANIMATION_COMPONENT)):
             return cached
+        self._components.pop(unit_address, None)
+        self._identities.pop(unit_address, None)
         component = _find_child(self._pm, unit_address, ANIMATION_COMPONENT)
         if component:
             self._components[unit_address] = component
+            self._identities[unit_address] = identity
         return component
 
     def read(self, unit_address: int) -> dict[str, Any] | None:
@@ -243,6 +254,7 @@ class AnimationReader:
             "wait_name": wait_name,
             "speed": speed,
             "start_time": start_time,
+            "unit_id": self._identities.get(unit_address, (0, 0))[0],
         }
 
 

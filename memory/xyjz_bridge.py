@@ -18,7 +18,8 @@ from tools import trading_diagnostics as trading_trace
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121501
+BUILD_ID = 2026121502
+ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
 CHAT_SEND_BUILD = 2026121002
 TRADING_MAIN_QUERY_BUILD = 2026120806
@@ -685,6 +686,27 @@ class XyjzBridge:
             raise ValueError("Scene 地址不合法")
         return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout,
                               label="打坐", arguments=(scene, 122, 0))
+
+    def dodge_roll(self, *, scene_address: int, manager_address: int = 0,
+                   direction: tuple[float, float] | None = None,
+                   timeout: float = 0.2) -> str:
+        """查询已装备翻滚及冷却；给出方向时仅在朝向已对齐后派发一次。"""
+        import math
+        if self.build_id < ROLL_BUILD:
+            raise RuntimeError("翻滚躲避需要新版桥接，请重启游戏后连接")
+        self._require_capability(CAP_PAUSE_AUTO_ATTACK, "翻滚躲避")
+        scene, manager = int(scene_address), int(manager_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("翻滚场景地址无效")
+        note = None
+        if direction is not None:
+            dx, dz = map(float, direction)
+            length = math.hypot(dx, dz)
+            if not math.isfinite(length) or length < 0.1 or not 0x10000 <= manager < 0x0000800000000000:
+                raise ValueError("翻滚朝向或移动绑定无效")
+            note = f"{manager} {dx / length:.8f} {dz / length:.8f}".encode('ascii')
+        return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout, label="翻滚躲避",
+                              arguments=(scene, 117005, int(direction is not None)), note=note)
 
     def mount_toggle(self, *, scene_address: int, timeout: float = 5.0) -> str:
         """后台调用游戏 E 键处理；调用方必须先核实当前坐骑状态。"""

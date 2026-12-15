@@ -3154,7 +3154,216 @@ static bool InvokeSelectUnit() {
 // ── DPAStarPathSystem.FindPath（客户端 A* 网格寻路）────────────────────
 
 // 调用游戏自身的 H 键处理路径，既不模拟物理按键也不要求窗口在前台。
+// 翻滚只走客户端已装备技能入口；查询不改状态，施放仍由客户端校验资源/控制状态。
+static void* RollPtr(void* object, size_t offset) {
+  if (!object) return nullptr;
+  __try { return *reinterpret_cast<void**>(static_cast<uint8_t*>(object) + offset); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+static int64_t RollInt(void* object, size_t offset, bool wide = false) {
+  if (!object) return -1;
+  __try {
+    auto* p = static_cast<uint8_t*>(object) + offset;
+    return wide ? *reinterpret_cast<int64_t*>(p) : *reinterpret_cast<int32_t*>(p);
+  } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+static bool RollAlive(void* object) {
+  if (!object) return false;
+  __try { return !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(object) + 32); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void* RollClass(Il2CppApi* api, void* domain, const char* name, const char* ns) {
+  // 高频躲避不能每次查询都全量枚举程序集；同一运行域只解析一次。
+  struct Entry { const char* name; void* klass; };
+  static Entry cache[20]{};
+  static size_t size = 0;
+  static void* cached_domain = nullptr;
+  if (domain != cached_domain) { size = 0; cached_domain = domain; }
+  for (size_t i = 0; i < size; ++i) if (strcmp(cache[i].name, name) == 0) return cache[i].klass;
+  void* klass = FindRuntimeClass(api, domain, name, ns);
+  if (klass && size < 20) cache[size++] = {name, klass};
+  return klass;
+}
+
+static bool RollList(void* list, void** array, int32_t* count) {
+  *array = RollPtr(list, 16);
+  *count = static_cast<int32_t>(RollInt(list, 24));
+  int64_t capacity = RollInt(*array, 24, true);
+  return *array && *count >= 0 && *count <= capacity && capacity <= 4096;
+}
+
+static bool RollDictionary(void* dictionary, void** entries, int32_t* count) {
+  *entries = RollPtr(dictionary, 24);
+  *count = static_cast<int32_t>(RollInt(dictionary, 32));
+  int64_t capacity = RollInt(*entries, 24, true);
+  return *entries && *count >= 0 && *count <= capacity && capacity <= 4096;
+}
+
+static void* RollSceneComponent(void* scene, void* klass) {
+  void* entries = nullptr;
+  int32_t count = 0;
+  if (!klass || !RollDictionary(RollPtr(scene, 96), &entries, &count)) return nullptr;
+  void* found = nullptr;
+  for (int32_t i = 0; i < count; ++i) {
+    auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
+    if (RollInt(entry, 0) < 0) continue;
+    void* array = nullptr;
+    int32_t size = 0;
+    if (!RollList(RollPtr(entry, 16), &array, &size)) return nullptr;
+    for (int32_t j = 0; j < size; ++j) {
+      void* item = RollPtr(array, 32 + j * 8);
+      if (ReadObjectClass(item) != klass) continue;
+      if (found || RollPtr(item, 56) != scene || !RollAlive(item)) return nullptr;
+      found = item;
+    }
+  }
+  return found;
+}
+
+static bool InvokeDodgeRoll() {
+  ClearResponse();
+  Il2CppApi api{};
+  if (!g_shared || !LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(g_shared->argument0));
+  void* scene_class = RollClass(&api, domain, "Scene", "Sining");
+  void* unit_class = RollClass(&api, domain, "Unit", "Sining");
+  void* martial_class = RollClass(&api, domain, "MartialComponent", "Sining");
+  void* item_class = RollClass(&api, domain, "MartialItem", "Sining");
+  void* config_class = RollClass(&api, domain, "SkillConfig", "Sining");
+  void* hero = RollPtr(scene, 104);
+  bool ok = scene_class && unit_class && ReadObjectClass(scene) == scene_class &&
+      ReadObjectClass(hero) == unit_class && RollInt(hero, 16, true) > 0;
+  __try { ok = ok && !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 127); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  void* martial = ok ? RollSceneComponent(scene, martial_class) : nullptr;
+  void* entries = nullptr;
+  int32_t count = 0;
+  ok = ok && martial && RollDictionary(RollPtr(martial, 96), &entries, &count);
+  void* roll = nullptr;
+  for (int32_t i = 0; ok && i < count; ++i) {
+    auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
+    if (RollInt(entry, 0) < 0) continue;
+    void* candidate = RollPtr(entry, 16);
+    int64_t id = RollInt(candidate, 88);
+    if (id < 11700501 || id > 11700516) continue;
+    if (roll || ReadObjectClass(candidate) != item_class || RollPtr(candidate, 56) != scene ||
+        !RollAlive(candidate) || RollInt(candidate, 92) != 5) { ok = false; break; }
+    roll = candidate;
+  }
+  if (!ok || !roll) {
+    AppendResponse("{\"ready\":false,\"dispatched\":false,\"reason\":\"roll_not_equipped_or_unreadable\"}");
+    BridgeDetachThread(api, thread);
+    return true;
+  }
+  int32_t config_id = static_cast<int32_t>(RollInt(roll, 88));
+  int64_t have_id = RollInt(roll, 80, true);
+  void* config = RollPtr(roll, 96);
+  int32_t group = static_cast<int32_t>(RollInt(config, 20));
+  ok = ReadObjectClass(config) == config_class && RollInt(config, 16) == config_id &&
+      RollInt(config, 56) == 5 && group == 11700501 && have_id > 0;
+  void* time_class = RollClass(&api, domain, "TimeHelper", "Sining");
+  void* now_method = FindMethod(&api, time_class, "get_Now", 0);
+  void* exception = nullptr;
+  void* boxed = now_method ? api.runtime_invoke(now_method, nullptr, nullptr, &exception) : nullptr;
+  int64_t now = boxed && !exception ? RollInt(boxed, 16, true) : -1;
+  ok = ok && now > 1000000000000LL;
+  int64_t remaining = 0;
+  void* cd_class = RollClass(&api, domain, "MartialCDComponent", "Sining");
+  void* cd = RollSceneComponent(scene, cd_class);
+  void* array = nullptr;
+  int32_t size = 0;
+  ok = ok && cd && RollList(RollPtr(cd, 80), &array, &size);
+  void* cd_item_class = RollClass(&api, domain, "MartialCDItem", "Sining");
+  for (int32_t i = 0; ok && i < size; ++i) {
+    void* item = RollPtr(array, 32 + i * 8);
+    if (ReadObjectClass(item) != cd_item_class || RollPtr(item, 56) != scene) { ok = false; break; }
+    if (RollInt(item, 80, true) == have_id) {
+      int64_t expires = RollInt(item, 88, true);
+      if (expires < 0) { ok = false; break; }
+      if (expires - now > remaining) remaining = expires - now;
+    }
+  }
+  // 全局翻滚冷却的枚举值从客户端字面量读取，不能猜序号。
+  using FieldStaticValue = void (*)(void*, void*);
+  auto field_value = Resolve<FieldStaticValue>(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_field_static_get_value");
+  void* names = RollClass(&api, domain, "CdName", "Sining");
+  int32_t fangun = -1;
+  void* iter = nullptr;
+  while (field_value && names) {
+    void* field = api.class_get_fields(names, &iter);
+    if (!field) break;
+    if (strcmp(api.field_get_name(field), "Fangun") == 0) { field_value(field, &fangun); break; }
+  }
+  void* global = RollSceneComponent(scene, RollClass(&api, domain, "CDComponent", "Sining"));
+  ok = ok && fangun >= 0 && global && RollDictionary(RollPtr(global, 80), &entries, &count);
+  void* cooldown_class = RollClass(&api, domain, "CoolDown", "Sining");
+  for (int32_t i = 0; ok && i < count; ++i) {
+    auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
+    if (RollInt(entry, 0) < 0 || RollInt(entry, 8) != fangun) continue;
+    void* item = RollPtr(entry, 16);
+    int64_t expires = RollInt(item, 96, true);
+    if (ReadObjectClass(item) != cooldown_class || RollPtr(item, 56) != scene || expires < 0) { ok = false; break; }
+    if (expires - now > remaining) remaining = expires - now;
+  }
+  static ULONGLONG last_dispatch = 0;
+  bool ready = ok && remaining <= 0 && (!last_dispatch || GetTickCount64() - last_dispatch >= 1200);
+  bool dispatched = false;
+  bool aligned = false;
+  if (ready && g_shared->argument2 == 1) {
+    unsigned long long manager_bits = 0;
+    float dx = 0, dz = 0;
+    ok = sscanf_s(g_shared->note, "%llu %f %f", &manager_bits, &dx, &dz) == 3 &&
+        isfinite(dx) && isfinite(dz) && fabsf(dx * dx + dz * dz - 1.0f) < 0.01f;
+    void* manager = reinterpret_cast<void*>(static_cast<uintptr_t>(manager_bits));
+    void* manager_class = RollClass(&api, domain, "HeroMoveControlManager", "Sining");
+    void* transform = ok && ReadObjectClass(manager) == manager_class ? RollPtr(manager, 24) : nullptr;
+    void* forward_method = FindMethod(&api, ReadObjectClass(transform), "get_forward", 0);
+    exception = nullptr;
+    boxed = forward_method ? api.runtime_invoke(forward_method, transform, nullptr, &exception) : nullptr;
+    if (boxed && !exception) {
+      __try {
+        auto* vector = reinterpret_cast<float*>(static_cast<uint8_t*>(boxed) + 16);
+        float norm = sqrtf(vector[0] * vector[0] + vector[2] * vector[2]);
+        aligned = norm > 0.1f && (vector[0] * dx + vector[2] * dz) / norm >= 0.995f;
+      } __except (EXCEPTION_EXECUTE_HANDLER) { aligned = false; }
+    }
+    void* play_class = RollClass(&api, domain, "PlaySkillHelper", "Sining");
+    void* play = FindMethod(&api, play_class, "HeroPlaySkill", 5);
+    void* key_class = RollClass(&api, domain, "PcKeyMapDispatcher", "Sining");
+    void* key_method = FindMethod(&api, key_class, "KeyCodeChangeState", 4);
+    void* stop_method = FindMethod(&api, manager_class, "EndMove", 0);
+    if (aligned && play && key_method && stop_method) {
+      int32_t key = 104, state = 1, skill_type = 5;
+      int64_t target = 0;
+      void* key_args[] = {scene, &key, &state, nullptr};
+      exception = nullptr;
+      api.runtime_invoke(key_method, nullptr, key_args, &exception);
+      if (!exception) { state = 2; api.runtime_invoke(key_method, nullptr, key_args, &exception); }
+      if (!exception) api.runtime_invoke(stop_method, manager, nullptr, &exception);
+      void* play_args[] = {scene, &skill_type, &group, &target, nullptr};
+      if (!exception) {
+        last_dispatch = GetTickCount64();
+        api.runtime_invoke(play, nullptr, play_args, &exception);
+        dispatched = exception == nullptr;
+      }
+    }
+  }
+  AppendResponse("{\"ready\":%s,\"dispatched\":%s,\"aligned\":%s,\"skill_id\":%d,\"cooldown_ms\":%lld}",
+      ready ? "true" : "false", dispatched ? "true" : "false", aligned ? "true" : "false",
+      config_id, remaining > 0 ? remaining : 0);
+  BridgeDetachThread(api, thread);
+  SetNote("roll query/dispatch complete; dispatch is not skill confirmation");
+  return true;
+}
+
 static bool InvokePauseAutoAttack() {
+  if (g_shared && g_shared->argument1 == 117005) return InvokeDodgeRoll();
   ClearResponse();
   if (!g_shared) return false;
   const uint64_t bits = static_cast<uint64_t>(g_shared->argument0);
