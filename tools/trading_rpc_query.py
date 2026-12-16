@@ -239,11 +239,12 @@ from functools import lru_cache
 
 @lru_cache(maxsize=1)
 def _load_catalog():
+    from common.paths import TRADING_CATALOG_FILES
     from tools.collection_points import _decode_msg, _entries
     from tools.guaji_items import _resolve_config_dir
-    root = _resolve_config_dir()
+    root = _resolve_config_dir(required=TRADING_CATALOG_FILES)
     result = []
-    for filename in ('ItemConfigData.bytes', 'NumericConfigData.bytes'):
+    for filename in TRADING_CATALOG_FILES:
         values = {}
         for entry in _entries((root / filename).read_bytes()):
             decoded = {number: value for number, wire, value in _decode_msg(entry, 0, len(entry))

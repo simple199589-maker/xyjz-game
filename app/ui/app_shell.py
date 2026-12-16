@@ -333,8 +333,8 @@ class AppShell(tk.Tk):
                 return
             messagebox.showinfo(
                 "导入旧版配置",
-                f"已导入 {result.copied} 项，保留现有配置 {result.kept} 项，失败 {result.errors} 项。"
-                "\n有游戏面板已打开时，请重启助手使所有设置生效。",
+                f"已导入 {result.copied} 个文件，保留现有文件 {result.kept} 个，失败 {result.errors} 个。"
+                "\n请重启助手，使已导入的设置和离线数据生效。",
                 parent=self,
             )
         except OSError as exc:

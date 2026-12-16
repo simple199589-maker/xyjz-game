@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """离线采集物刷新点，以及挂机/找门途中实际见到的矿点。
 
-数据源：``runtime/reports/version_20261030/`` 下的配置表（protobuf 明文）：
+数据源：``runtime/reports/version_*/`` 下的配置表（protobuf 明文）：
 
 - ``CollectionPointConfigData``：点位 ID、本地坐标、采集物 ``UnitConfig`` ID
 - ``UnitConfigData``：把采集物 ID 翻译成名称（铜矿、金矿、宝箱……）
@@ -21,10 +21,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
-from common.paths import local_root
+from common.paths import COLLECTION_CATALOG_FILES, local_root, resolve_report_config
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG_DIR = local_root(ROOT) / "runtime" / "reports" / "version_20261030"
+DEFAULT_REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
 
 _CACHE: dict[str, dict[str, Any]] = {}
 LEARNED_MINERAL_POINTS_PATH = local_root(ROOT) / "runtime" / "reports" / "learned_mineral_points.json"
@@ -174,7 +174,8 @@ def _point_kind(name: str, editor: str) -> str:
 def _mineral_config_names() -> dict[int, str]:
     """离线配置补充矿种名称；现场名称仍可识别新增矿种。"""
     try:
-        configs = _load_unit_configs(DEFAULT_CONFIG_DIR / "UnitConfigData.bytes")
+        root = resolve_report_config(DEFAULT_REPORT_DIR, ("UnitConfigData.bytes",))
+        configs = _load_unit_configs(root / "UnitConfigData.bytes")
     except (OSError, ValueError, IndexError):
         return {}
     return {cfg_id: _point_name(config, cfg_id)
@@ -292,7 +293,8 @@ def load_collection_points(config_dir: Path | None = None) -> dict[str, Any]:
 
     @author by zb
     """
-    data_dir = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG_DIR
+    data_dir = (Path(config_dir) if config_dir is not None
+                else resolve_report_config(DEFAULT_REPORT_DIR, COLLECTION_CATALOG_FILES))
     key = str(data_dir.resolve())
     cached = _CACHE.get(key)
     if cached is not None:

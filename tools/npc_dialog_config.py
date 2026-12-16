@@ -2,7 +2,7 @@
 """离线读取任务配置：NPC -> 可接任务列表。
 
 数据源优先用游戏的 LocalLow 配置目录；缺失时回退到仓库内的
-``runtime/reports/version_20261030`` 配置表（只读）。仅用于面板展示和
+``runtime/reports/version_*`` 配置表（只读）。仅用于面板展示和
 预填任务 ID，不参与任何运行时写入。
 """
 from __future__ import annotations
@@ -14,10 +14,10 @@ from typing import Any
 
 from tools.collection_points import _decode_msg, _entries
 
-from common.paths import local_root
+from common.paths import local_root, resolve_report_config
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG_DIR = local_root(ROOT) / "runtime" / "reports" / "version_20261030"
+DEFAULT_REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
 _LOCALLOW_CONFIG = (
     Path(os.path.expanduser("~"))
     / "AppData"
@@ -47,8 +47,10 @@ def _resolve_config(config_dir: Path | None, name: str) -> Path | None:
                if Path(item).is_file() and Path(item).stat().st_size > 0]
     if matches:
         return Path(max(matches, key=lambda item: os.path.getmtime(item)))
-    project = DEFAULT_CONFIG_DIR / name
-    return project if project.is_file() and project.stat().st_size > 0 else None
+    try:
+        return resolve_report_config(DEFAULT_REPORT_DIR, (name,)) / name
+    except FileNotFoundError:
+        return None
 
 
 def load_npc_tasks(config_dir: Path | None = None) -> dict[str, Any]:

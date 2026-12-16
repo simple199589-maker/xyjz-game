@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from common.paths import local_root
+from common.paths import local_root, resolve_report_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
@@ -57,19 +57,15 @@ class GuajiItem:
         return f"{hours:g}小时"
 
 
-def _resolve_config_dir(config_dir: Path | str | None = None) -> Path:
+def _resolve_config_dir(
+    config_dir: Path | str | None = None, *, required: tuple[str, ...] = ("ItemConfigData.bytes",)
+) -> Path:
     if config_dir is not None:
         path = Path(config_dir)
         if not path.is_dir():
             raise FileNotFoundError(f"配置目录不存在：{path}")
         return path
-    candidates = sorted(
-        path for path in DEFAULT_REPORT_DIR.glob("version_*") if path.is_dir()
-    )
-    for directory in reversed(candidates):
-        if (directory / "ItemConfigData.bytes").is_file():
-            return directory
-    raise FileNotFoundError("未找到含 ItemConfigData.bytes 的 version_* 配置目录")
+    return resolve_report_config(DEFAULT_REPORT_DIR, required)
 
 
 def _decode_records(path: Path) -> Iterable[dict[str, Any]]:
@@ -98,7 +94,7 @@ def _parse_duration_minutes(description: str) -> float:
 
 def guaji_unit_config_ids(config_dir: Path | str | None = None) -> set[int]:
     """EditorName 含「召唤挂机怪」的单位配置 ID（排除反外挂魔偶）。"""
-    directory = _resolve_config_dir(config_dir)
+    directory = _resolve_config_dir(config_dir, required=("UnitConfigData.bytes",))
     path = directory / "UnitConfigData.bytes"
     ids: set[int] = set()
     if not path.is_file():
@@ -116,7 +112,10 @@ def guaji_unit_config_ids(config_dir: Path | str | None = None) -> set[int]:
 
 def build_catalog(config_dir: Path | str | None = None) -> dict[str, Any]:
     """读取并缓存心镜目录：道具 → 召唤怪单位配置。"""
-    directory = _resolve_config_dir(config_dir)
+    try:
+        directory = _resolve_config_dir(config_dir, required=("ItemConfigData.bytes", "UnitConfigData.bytes"))
+    except FileNotFoundError:
+        directory = _resolve_config_dir(config_dir)
     key = str(directory.resolve())
     cached = _CATALOG_CACHE.get(key)
     if cached is not None:

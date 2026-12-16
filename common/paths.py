@@ -34,8 +34,24 @@ MODEL_DIR = program_root() / "runtime" / "models"
 LLAMA_DIR = program_root() / "runtime" / "tools" / "llama"
 RUNTIME_DIR = local_root() / "runtime"
 REPORT_DIR = RUNTIME_DIR / "reports"
+TRADING_CATALOG_FILES = ("ItemConfigData.bytes", "NumericConfigData.bytes")
+COLLECTION_CATALOG_FILES = ("CollectionPointConfigData.bytes", "UnitConfigData.bytes", "MapConfigData.bytes")
+SKILL_CATALOG_FILES = ("SkillConfigData.bytes", "UnitConfigData.bytes", "EffectResConfigData.bytes")
 CAPTURE_DIR = RUNTIME_DIR / "captures"
 NATIVE_BIN_DIR = PROJECT_ROOT / "native" / "bin"
+
+
+def versioned_config_dirs(reports: Path) -> list[Path]:
+    """Find dated offline configuration directories, latest first."""
+    return sorted((path for path in reports.glob("version_*")
+                   if re.fullmatch(r"version_[0-9]{8}", path.name) and path.is_dir()), reverse=True)
+
+
+def resolve_report_config(reports: Path, required: tuple[str, ...]) -> Path:
+    for directory in versioned_config_dirs(reports):
+        if all((directory / name).is_file() and (directory / name).stat().st_size > 0 for name in required):
+            return directory
+    raise FileNotFoundError(f"未找到含 {'、'.join(required)} 的 version_* 配置目录：{reports}")
 
 
 def ensure_runtime_dirs() -> None:

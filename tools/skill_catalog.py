@@ -27,7 +27,7 @@ from typing import Any
 from tools.collection_points import _decode_msg, _entries, _text
 from tools.elite_guard import warning_radius
 
-from common.paths import local_root
+from common.paths import SKILL_CATALOG_FILES, local_root, resolve_report_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
@@ -46,15 +46,7 @@ def resolve_config_dir(config_dir: Path | str | None = None) -> Path:
         if not path.is_dir():
             raise FileNotFoundError(f"配置目录不存在：{path}")
         return path
-    candidates = sorted(
-        path for path in DEFAULT_REPORT_DIR.glob("version_*") if path.is_dir()
-    )
-    for directory in reversed(candidates):
-        if (directory / "SkillConfigData.bytes").is_file() and (
-            directory / "UnitConfigData.bytes"
-        ).is_file():
-            return directory
-    raise FileNotFoundError("未找到 version_* 配置目录（需要 SkillConfigData/UnitConfigData）")
+    return resolve_report_config(DEFAULT_REPORT_DIR, SKILL_CATALOG_FILES)
 
 
 def token_candidates(text: Any) -> list[str]:
