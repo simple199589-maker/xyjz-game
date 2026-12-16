@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """精英处理：避让与红圈躲避。
 
-- 精英识别：命中离线配置表，或最大生命 ≥ ``ELITE_HP_THRESHOLD``。
+- 精英识别：读取当前客户端 ``MonsterType``，仅 ``Elite=2 / Boss=3``。
 - ``avoid``：进入仇恨范围就后撤到「仇恨 + 5m」外，精英离开后再回到触发点。
 - ``fight``：照常攻击，扫描 ``FX_*RangeBomb*YuJing*`` 地面预警，站在圈内
   就跑到「半径 + 2m」外；圈心压在脚下时沿垂直方向闪避。
@@ -424,21 +424,8 @@ class EliteGuard:
     # ── 基础能力 ──────────────────────────────────────────────
 
     def _is_elite(self, pm: Any, fields: dict[str, Any]) -> bool:
-        """精英识别：配置 ID 命中离线表，或最大生命 ≥ 阈值。"""
-        config_id = int(fields.get("config_id") or 0)
-        if live_combat.is_elite_config(config_id):
-            return True
-        if config_id and config_id in self._elite_hp:
-            return self._elite_hp[config_id]
-        try:
-            address = int(str(fields.get("unit_address") or "0"), 0)
-        except (TypeError, ValueError):
-            return False
-        health = live_combat.read_unit_health(pm, address) if address else None
-        verdict = bool(health and health[1] >= live_combat.ELITE_HP_THRESHOLD)
-        if config_id:
-            self._elite_hp[config_id] = verdict
-        return verdict
+        """使用当前客户端分类，与挂机选怪保持一致。"""
+        return live_combat.is_live_elite(pm, fields)
 
     def _move_to(
         self,

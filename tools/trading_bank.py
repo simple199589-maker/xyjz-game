@@ -717,6 +717,10 @@ class TradingBankClient:
         from tools.trading_rpc_router import TradingRpcRouter
         self._rpc = TradingRpcRouter(bridge)
         self._query_locks = {2_000_186: threading.Lock(), 2_000_187: threading.Lock()}
+        # Different tasks may discover a target at the same time.  RPC response
+        # correlation stays concurrent, while actual purchase submissions are
+        # serialized to avoid conflicting game component writes.
+        self._write_lock = threading.Lock()
         self._runtime_names: dict[int, str] = {}
         self._runtime_names_lock = threading.Lock()
         self._item_records: dict[tuple[int, int, str], TradingListing] = {}
@@ -733,6 +737,10 @@ class TradingBankClient:
 
     def release_sweep_capture(self) -> None:
         self._rpc.release_for_sweep()
+
+    def write_guard(self):
+        """Lock only game-side write submission; RPC waits remain concurrent."""
+        return self._write_lock
 
     def close(self):
         self._rpc.close()
@@ -816,10 +824,13 @@ class TradingBankClient:
         if not scene:
             raise RuntimeError("场景未就绪")
         try:
-            self.bridge.trading_buy(scene_address=scene, record_id=plan.record_id,
-                                    config_id=plan.config_id, count=plan.count,
-                                    version=plan.version, price=listing.price if is_equip else plan.price_limit,
-                                    money_type=plan.price_type, remain_time=0, is_equip=is_equip)
+            with self._write_lock:
+                self.bridge.trading_buy(scene_address=scene, record_id=plan.record_id,
+                                        config_id=plan.config_id, count=plan.count,
+                                        version=plan.version,
+                                        price=listing.price if is_equip else plan.price_limit,
+                                        money_type=plan.price_type, remain_time=0,
+                                        is_equip=is_equip)
         except TimeoutError as exc:
             raise RuntimeError("购买请求状态未知，请先到游戏内核对，勿重复提交") from exc
         return plan
@@ -827,6 +838,12 @@ class TradingBankClient:
     def buy_confirmed(self, listing: TradingListing, *, is_equip: bool, count: int,
                       price_limit: int, timeout: float = 5.0) -> TradingPurchaseReceipt:
         """通过共享监听器把购买请求与对应回执关联。"""
+        return self._buy_confirmed(
+            listing, is_equip=is_equip, count=count,
+            price_limit=price_limit, timeout=timeout)
+
+    def _buy_confirmed(self, listing: TradingListing, *, is_equip: bool, count: int,
+                       price_limit: int, timeout: float) -> TradingPurchaseReceipt:
         from tools.trading_rpc_query import _decode, _scalar
         plan = prepare_purchase(listing, is_equip=is_equip, count=count, price_limit=price_limit)
         price = listing.price if is_equip else plan.price_limit

@@ -202,6 +202,7 @@ class AppShell(tk.Tk):
         menu = pystray.Menu(
             pystray.MenuItem(lambda item: self._status_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("账号管理…", self._tray_accounts),
             *items,
             pystray.MenuItem("退出助手", self._tray_request_exit),
         )
@@ -311,6 +312,22 @@ class AppShell(tk.Tk):
 
     def _tray_import_settings(self, icon: Any, item: Any) -> None:
         self._actions.put(self._import_settings)
+
+    def _tray_accounts(self, icon: Any, item: Any) -> None:
+        self._actions.put(self._open_accounts)
+
+    def _open_accounts(self) -> None:
+        from app.ui.accounts import AccountWindow
+
+        try:
+            window = getattr(self, "_accounts", None)
+            if window is None or not window.winfo_exists():
+                self._accounts = window = AccountWindow(self)
+            window.deiconify()
+            window.lift()
+            window.focus_force()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("无法打开账号管理", str(exc), parent=self)
 
     def _tray_open_settings(self, icon: Any, item: Any) -> None:
         self._actions.put(self._open_settings)

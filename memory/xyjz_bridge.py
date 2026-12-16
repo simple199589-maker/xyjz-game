@@ -13,12 +13,14 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 from tools import trading_diagnostics as trading_trace
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121502
+BUILD_ID = 2026121606
+UI_CONTROL_BUILD = 2026121606
+TRADING_DECOMPOSE_BUILD = 2026121601
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
 CHAT_SEND_BUILD = 2026121002
@@ -57,6 +59,12 @@ CMD_OBSTACLES_CLEAR = 1 << 28
 CMD_PAUSE_AUTO_ATTACK = 1 << 29
 CMD_DUNGEON_DOOR = 1 << 30
 CMD_TRADING_BUY = 1 << 31
+CMD_UI_STATE = 33
+CMD_UI_LOGIN = 34
+CMD_UI_CLOSE_NOTICE = 35
+CMD_UI_SELECT_ROLE = 36
+CMD_UI_OPEN_LOGIN = 37
+CMD_UI_START_GAME = 38
 CAP_PACKET_CAPTURE = 1 << 5
 CAP_TRANSFORM_ROTATION = 1 << 15
 CAP_MARKERS = 1 << 16
@@ -77,6 +85,9 @@ CAP_BAG_LOCK = 1 << 30
 CAP_REPAIR_ALL = 1 << 31
 MARKER_KIND_WALK = 0
 MARKER_KIND_BOSS = 1
+MARKER_KIND_BIGMAP = 6
+BIGMAP_MARKER_MAX = 512
+BIGMAP_MARKER_BUILD = 2026121505
 MARKER_ITEM_SIZES = {MARKER_KIND_WALK: 12, MARKER_KIND_BOSS: 16}
 MARKER_MAX_PAYLOAD = 60000
 OBSTACLE_ITEM_SIZE = 20  # (x, y, z, radius, height) 五个 float
@@ -102,6 +113,12 @@ _COMMAND_NAMES = {
     CMD_TRADING_BUY: "交易购买",
     CMD_PAUSE_AUTO_ATTACK: "暂停自动攻击",
     CMD_COMBAT_MODE: "战斗形态",
+    CMD_UI_STATE: "界面状态",
+    CMD_UI_LOGIN: "界面登录",
+    CMD_UI_CLOSE_NOTICE: "关闭公告",
+    CMD_UI_SELECT_ROLE: "选择角色/进入游戏",
+    CMD_UI_OPEN_LOGIN: "打开登录入口",
+    CMD_UI_START_GAME: "开始游戏",
 }
 SLOW_COMMAND_WAIT = 0.3
 SLOW_COMMAND_COST = 0.4
@@ -996,6 +1013,27 @@ class XyjzBridge:
             CMD_MARKERS_CLEAR, kind=2, payload=b"", timeout=timeout, label="清除标记",
         )
 
+    def set_bigmap_marks(self, map_id: int, marks: Iterable[tuple[int, float, float]],
+                         *, timeout: float = 6.0) -> str:
+        """Replace our native scene-map icons. An empty set with map_id=0 clears them."""
+        import struct
+
+        if self.build_id < BIGMAP_MARKER_BUILD:
+            raise RuntimeError("大地图标注需要新版桥接，请重启游戏并重新连接")
+        target = int(map_id)
+        if not 0 <= target < 2**31:
+            raise ValueError("地图 ID 不合法")
+        payload = bytearray()
+        for kind, x, z in marks:
+            if (not target or kind not in (0, 1, 2, 3, 4)
+                    or not (abs(x) <= 100_000 and abs(z) <= 100_000)
+                    or len(payload) >= BIGMAP_MARKER_MAX * 12):
+                raise ValueError("大地图标注坐标、类别或数量不合法")
+            payload.extend(struct.pack("<Iff", kind, x, z))
+        return self._marker_dispatch(CMD_MARKERS_SET, kind=MARKER_KIND_BIGMAP,
+                                     payload=bytes(payload), timeout=timeout,
+                                     label="大地图标注", extra=target)
+
     def set_obstacles(
         self,
         obstacles: object,
@@ -1108,7 +1146,7 @@ class XyjzBridge:
         return payload
 
     def _marker_dispatch(
-        self, command: int, *, kind: int, payload: bytes, timeout: float, label: str,
+        self, command: int, *, kind: int, payload: bytes, timeout: float, label: str, extra: int = 0,
     ) -> str:
         self._require_capability(CAP_MARKERS, "游戏内标记")
         # payload 经共享 response 缓冲区传入；C++ 侧拷到本地后立即清空该缓冲。
@@ -1116,12 +1154,9 @@ class XyjzBridge:
             shared = self._shared
             if not self.ready or shared is None:
                 raise RuntimeError("bridge 尚未 open")
-            if payload:
-                ctypes.memmove(
-                    ctypes.addressof(shared) + _Shared.response.offset, payload, len(payload)
-                )
             self._send_locked(
-                command, timeout=timeout, arguments=(int(kind), len(payload), 0),
+                command, timeout=timeout, arguments=(int(kind), len(payload), int(extra)),
+                request_payload=payload,
             )
             length = min(max(0, int(shared.response_len)), len(shared.response))
             text = bytes(shared.response[:length]).decode("utf-8", errors="replace") if length else ""
@@ -1319,6 +1354,85 @@ class XyjzBridge:
             if not length:
                 raise RuntimeError("bridge 未返回类反射数据")
             return bytes(shared.response[:length]).decode("utf-8", errors="replace")
+
+    def _require_ui_control(self, label: str) -> None:
+        if self.build_id < UI_CONTROL_BUILD:
+            raise RuntimeError(f"当前桥接缺少{label}接口，请完整重启游戏和助手")
+
+    def _ui_json(self, command: int, *, timeout: float, label: str,
+                 arguments: tuple[int, int, int] = (0, 0, 0),
+                 note: bytes | None = None) -> dict[str, object]:
+        raw = self._response(command, timeout=timeout, label=label,
+                             arguments=arguments, note=note)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{label}返回了无效 JSON") from exc
+        if not isinstance(value, dict):
+            raise RuntimeError(f"{label}返回格式不是对象")
+        return value
+
+    def ui_state(self, *, timeout: float = 10.0) -> dict[str, object]:
+        """读取标题、登录、公告、区服、选角或游戏阶段，以及可见角色。"""
+        self._require_ui_control("界面状态")
+        return self._ui_json(CMD_UI_STATE, timeout=timeout, label="界面状态")
+
+    def ui_login(self, *, account: str, password: str,
+                 timeout: float = 12.0) -> dict[str, object]:
+        """填写登录组件并触发登录按钮；返回中不包含账号或密码。"""
+        self._require_ui_control("界面登录")
+        user, secret = str(account), str(password)
+        if not user or not secret:
+            raise ValueError("账号和密码不能为空")
+        raw_user, raw_secret = user.encode("utf-8"), secret.encode("utf-8")
+        if any(value <= 0x1F or value == 0x7F for value in raw_user + raw_secret):
+            raise ValueError("账号或密码包含不支持的控制字符")
+        note = raw_user + b"\x1f" + raw_secret
+        if len(note) > 191:
+            raise ValueError("账号和密码的 UTF-8 总长度最多 191 字节")
+        return self._ui_json(CMD_UI_LOGIN, timeout=timeout, label="界面登录", note=note)
+
+    def ui_open_login(self, *, timeout: float = 10.0) -> dict[str, object]:
+        """Click the title screen's 登录 button and open the account form."""
+        self._require_ui_control("标题页登录入口")
+        return self._ui_json(CMD_UI_OPEN_LOGIN, timeout=timeout, label="标题页登录入口")
+
+    def ui_start_game(self, *, timeout: float = 12.0) -> dict[str, object]:
+        """Invoke the bound 开始游戏 handler; the caller waits for the role page."""
+        self._require_ui_control("开始游戏")
+        return self._ui_json(CMD_UI_START_GAME, timeout=timeout, label="开始游戏")
+
+    def ui_close_notice(self, *, timeout: float = 10.0) -> dict[str, object]:
+        """触发当前开服公告的关闭按钮。"""
+        self._require_ui_control("关闭公告")
+        return self._ui_json(CMD_UI_CLOSE_NOTICE, timeout=timeout, label="关闭公告")
+
+    def ui_select_role(self, *, role_name: str | None = None,
+                       index: int | None = None,
+                       timeout: float = 12.0) -> dict[str, object]:
+        """按角色名或零基索引选择当前选角页中的唯一角色。"""
+        self._require_ui_control("选择角色")
+        if (role_name is None) == (index is None):
+            raise ValueError("role_name 和 index 必须且只能提供一个")
+        if role_name is not None:
+            note = str(role_name).encode("utf-8")
+            if not note or len(note) > 191:
+                raise ValueError("角色名长度必须在 1 到 191 字节之间")
+            arguments = (0, 0, 0)
+        else:
+            selected = int(index)
+            if not 0 <= selected < 32:
+                raise ValueError("角色索引必须在 0 到 31 之间")
+            note = None
+            arguments = (selected, 0, 0)
+        return self._ui_json(CMD_UI_SELECT_ROLE, timeout=timeout,
+                             label="选择角色", arguments=arguments, note=note)
+
+    def ui_enter_game(self, *, timeout: float = 12.0) -> dict[str, object]:
+        """对当前已选角色触发进入游戏。"""
+        self._require_ui_control("进入游戏")
+        return self._ui_json(CMD_UI_SELECT_ROLE, timeout=timeout,
+                             label="进入游戏", arguments=(0, 0, 1))
 
     def mail_claim_all(self, *, timeout: float = 10.0) -> str:
         """调用当前打开的邮件窗口的一键领取；不删除邮件。"""
@@ -1790,6 +1904,53 @@ class XyjzBridge:
         return self._response(CMD_TRADING_BUY, timeout=timeout, label="购买派发结果", note=note,
                               arguments=(int(scene_address), 0, 0))
 
+    def trading_takeout_all(self, *, scene_address: int, timeout: float = 10.0) -> str:
+        """批量提取本人交易行挂单，返回派发状态；后续必须核对邮件和背包。"""
+        if self.build_id < 2026121506:
+            raise RuntimeError("批量提取需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行批量提取")
+        scene = int(scene_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("交易行提取场景地址无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行批量提取",
+                              arguments=(scene, 0, 24))
+
+    def trading_list_item(self, *, scene_address: int, item_id: int, count: int,
+                          price: int, price_version: int, min_sell: int = 1,
+                          timeout: float = 10.0) -> str:
+        """提交一次交易行上架；派发状态不代表服务端已接受，不能据此自动重发。"""
+        if self.build_id < 2026121506:
+            raise RuntimeError("交易行上架需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行上架")
+        scene, item, quantity, asking, version, minimum = map(
+            int, (scene_address, item_id, count, price, price_version, min_sell))
+        if not 0x10000 <= scene < 0x0000800000000000 or not 0 < item <= 0x7fffffffffffffff:
+            raise ValueError("上架场景或物品编号无效")
+        if not 1 <= quantity <= 0x7fffffff or not 1 <= asking <= 0x7fffffff:
+            raise ValueError("上架数量或价格无效")
+        if not 0 <= version <= 0x7fffffff or not 1 <= minimum <= quantity:
+            raise ValueError("上架价格版本或最小购买数量无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行上架派发结果",
+                              arguments=(scene, item, 25),
+                              note=f"{quantity},{asking},{version},{minimum}".encode("ascii"))
+
+    def trading_decompose(self, *, scene_address: int, item_id: int, npc_id: int,
+                          action_id: int = 4400, timeout: float = 10.0) -> str:
+        """派发单件装备分解；派发结果不代表服务端已完成，调用方须核对背包。"""
+        if self.build_id < TRADING_DECOMPOSE_BUILD:
+            raise RuntimeError("装备分解需要新版 bridge，请重新编译并重启游戏和助手")
+        self._require_capability(CAP_DUNGEON_DOOR, "装备分解")
+        scene, item, npc, action = map(int, (scene_address, item_id, npc_id, action_id))
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("装备分解场景地址无效")
+        if not 0 < item <= 0x7fffffffffffffff or not 0 < npc <= 0x7fffffffffffffff:
+            raise ValueError("装备或宝和单位编号无效")
+        if action != 4400:
+            raise ValueError("宝和分解动作编号无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="装备分解派发结果",
+                              arguments=(scene, item, 26),
+                              note=f"{action},{npc}".encode("ascii"))
+
     @trading_trace.bridge_entry
     def trading_item_detail(self, *, scene_address: int, config_id: int, money_type: int,
                             sort_type: int = 4, page: int = 1, timeout: float = 8.0,
@@ -1915,6 +2076,7 @@ class XyjzBridge:
         timeout: float,
         arguments: tuple[int, int, int] = (0, 0, 0),
         note: bytes | None = None,
+        request_payload: bytes = b"",
     ) -> None:
         self._check_closing()
         if command in UNSAFE_RUNTIME_COMMANDS:
@@ -1954,6 +2116,11 @@ class XyjzBridge:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("等待 bridge 上一条命令完成超时")
                 time.sleep(0.02)
+            if request_payload:
+                if len(request_payload) > MARKER_MAX_PAYLOAD:
+                    raise ValueError("bridge 请求数据过长")
+                ctypes.memmove(ctypes.addressof(shared) + _Shared.response.offset,
+                               request_payload, len(request_payload))
             if note is not None:
                 shared.note = note
             self._sequence = max(self._sequence + 1, int(shared.seq) + 1)
@@ -2014,7 +2181,9 @@ class XyjzBridge:
             cost = time.monotonic() - command_started
             if wait_seconds >= SLOW_COMMAND_WAIT or cost >= SLOW_COMMAND_COST:
                 try:
-                    note_text = bytes(shared.note).split(b"\0", 1)[0].decode("utf-8", errors="replace")
+                    # Credentials are ephemeral command input and must never enter diagnostics.
+                    note_text = "" if command == CMD_UI_LOGIN else bytes(shared.note).split(
+                        b"\0", 1)[0].decode("utf-8", errors="replace")
                 except Exception:  # noqa: BLE001 — 诊断信息失败不影响命令
                     note_text = ""
                 _record_slow_command(self.pid, command, wait_seconds, cost, note_text)

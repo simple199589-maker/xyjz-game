@@ -30,6 +30,9 @@ CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 CHANNEL_VERSION = "2.0.0"
 _TIME_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 _LOCK = threading.RLock()
+# 同一条消息被重复投递（游标竞争、重试、轮询重启）时最多执行一次。
+_RECENT_ID_SECONDS = 120.0
+_RECENT_TEXT_SECONDS = 3.0
 
 
 class ClawBotError(RuntimeError):
@@ -165,6 +168,16 @@ def confirm_binding(status: dict, base_url: str | None = None) -> dict:
     return binding
 
 
+def _message_key(message: dict, user_id: str, text: str) -> tuple[str, float]:
+    """消息去重键：优先用服务端消息 ID，没有就退回“发送者+原文”的短窗口。"""
+    for field in ("msg_id", "message_id", "msgid", "message_seq", "seq"):
+        value = message.get(field)
+        if value not in (None, ""):
+            return f"id:{value}", _RECENT_ID_SECONDS
+    digest = hashlib.md5(f"{user_id}|{text}".encode("utf-8")).hexdigest()
+    return f"text:{digest}", _RECENT_TEXT_SECONDS
+
+
 def fetch_updates(binding: dict | None = None, *, timeout: float = 40.0) -> dict:
     """长轮询入站消息，缓存推送凭证；返回的 binding['_incoming'] 是本轮用户文本。"""
     binding = dict(binding or load_binding())
@@ -182,6 +195,18 @@ def fetch_updates(binding: dict | None = None, *, timeout: float = 40.0) -> dict
         binding["_incoming"] = []
         return binding
     incoming: list[str] = []
+    now = time.time()
+    recent: dict[str, float] = {}
+    stored = binding.get("recent_msgs")
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            try:
+                stamp = float(value)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp <= _RECENT_ID_SECONDS:
+                recent[str(key)] = stamp
+    bot_id = str(binding.get("ilink_bot_id") or "")
     for message in data.get("msgs") or []:
         if not isinstance(message, dict):
             continue
@@ -190,13 +215,24 @@ def fetch_updates(binding: dict | None = None, *, timeout: float = 40.0) -> dict
         if user_id and context:
             binding["push_user_id"] = user_id
             binding["context_token"] = context
+        if bot_id and user_id == bot_id:
+            # 机器人自己发出去的消息会被回显，不能当成用户指令再执行一次。
+            continue
         if str(message.get("message_type") or "1") == "1":
             for item in message.get("item_list") or []:
                 if isinstance(item, dict) and item.get("type") == 1:
                     text_item = item.get("text_item") or {}
                     text = str(text_item.get("text") or "").strip()
-                    if text:
-                        incoming.append(text)
+                    if not text:
+                        continue
+                    key, window = _message_key(message, user_id, text)
+                    seen = recent.get(key)
+                    if seen is not None and now - seen <= window:
+                        continue
+                    recent[key] = now
+                    incoming.append(text)
+    binding["recent_msgs"] = dict(
+        sorted(recent.items(), key=lambda item: item[1])[-200:])
     cursor = data.get("get_updates_buf")
     if isinstance(cursor, str):
         binding["get_updates_buf"] = cursor

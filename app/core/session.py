@@ -110,7 +110,7 @@ COUNTER_ATTACK_RESET_DISTANCE = 30.0
 COUNTER_ATTACK_ENGAGE_TIMEOUT = 20.0
 # 自动拾取地面掉落盒（死亡背包/队伍共享盒）：走近客户端会自动进包，不需要点击。
 FARM_LOOT_DROP_DISTANCE = 60.0
-FARM_LOOT_STOP_DISTANCE = 1.6
+FARM_LOOT_STOP_DISTANCE = 1.0
 FARM_LOOT_HOLD_SECONDS = 20.0
 FARM_LOOT_SKIP_SECONDS = 60.0
 # 仅将已确认骑乘、最近一秒确实前进至少一米视为正在离开；请求上马不算。
@@ -296,6 +296,14 @@ class FeatureSession:
         self._sweep_profit_ratio = 100.0
         self._sweep_price_sync_interval = TRADING_SWEEP_AVERAGE_SYNC_INTERVAL
         self._sweep_diagnostic_only = False
+        self._resell_thread: threading.Thread | None = None
+        self._resell_stop = threading.Event()
+        self._resell_rules: list[dict[str, Any]] = []
+        self._resell_progress_path = None
+        self._disassemble_thread: threading.Thread | None = None
+        self._disassemble_stop = threading.Event()
+        self._disassemble_settings_path = None
+        self._disassemble_run_lock_held = False
 
         self._phase = SessionPhase.INJECTING
         self._role_name: str | None = None
@@ -345,6 +353,7 @@ class FeatureSession:
         self._trading_client: TradingBankClient | None = None
         self._catalog: Any = None
         self._bigmap_ui: Any = None
+        self._bigmap_mark_map = 0
         self._walk_thread: threading.Thread | None = None
         self._walk_stop = threading.Event()
         # 自动任务（正式面板「任务」页）：独立后台线程，不阻塞会话 tick。
@@ -391,6 +400,8 @@ class FeatureSession:
         self._sale_next = 0.0
         self._sale_baseline = None
         self._sale_channel_ready = False
+        self._sale_candidates_key = None
+        self._sale_candidates: dict[int, dict[str, Any]] = {}
         self._maintenance_thread: threading.Thread | None = None
         self._maintenance_uncertain = False
         self._revive_uncertain = False
@@ -538,6 +549,7 @@ class FeatureSession:
         self._loot_hold_unit = 0
         self._loot_hold_until = 0.0
         self._loot_log_at = 0.0
+        self._loot_move_at = 0.0
         # 自动交易（收货模式）：按定价表收物品，精确对账后两段锁定确认。
         self._auto_deal = False
         self._auto_deal_prices: dict[str, float] = {}
@@ -765,6 +777,8 @@ class FeatureSession:
             self._maintenance_generation += 1
         self.stop_task_automation()
         self.stop_trading_sweep()
+        self.stop_trading_resell()
+        self.stop_trading_disassemble()
         self._last_hit_save(force=True)
         if self._farm_dodge is not None:
             self._farm_dodge.set_enabled(False)
@@ -787,10 +801,26 @@ class FeatureSession:
             sweep_thread.join(timeout=8.0)
             if sweep_thread.is_alive():
                 failures.append(f"PID {self.pid} 扫货停止超时")
+        resell_thread = self._resell_thread
+        if resell_thread is not None and resell_thread.is_alive() and resell_thread is not threading.current_thread():
+            resell_thread.join(timeout=8.0)
+            if resell_thread.is_alive():
+                failures.append(f"PID {self.pid} 低吸高抛停止超时")
+        disassemble_thread = self._disassemble_thread
+        if (disassemble_thread is not None and disassemble_thread.is_alive()
+                and disassemble_thread is not threading.current_thread()):
+            disassemble_thread.join(timeout=8.0)
+            if disassemble_thread.is_alive():
+                failures.append(f"PID {self.pid} 装备分解停止超时")
         if self._dungeon is not None and self._dungeon.active:
             self._dungeon.finish(self, "副本已停止：会话关闭")
         if reset:
             failures.extend(self._exit_reset(restore_speed=restore_speed))
+        if reset and self._bigmap_mark_map:
+            try:
+                self._clear_bigmap_annotations()
+            except Exception as exc:
+                failures.append(f"PID {self.pid} 地图标注清除失败：{exc}")
         self._close_handles()
         return failures
 
@@ -919,6 +949,65 @@ class FeatureSession:
 
             reader = self._bigmap_ui = BigMapUIReader(pm, bridge)
         return reader
+
+    def annotate_bigmap(self, *, clear: bool = False) -> None:
+        """Draw collected points on the open scene map, or remove our layer."""
+        if not clear:
+            self._require_usable()
+        if self._bridge is None or self._stop.is_set():
+            raise RuntimeError("当前游戏会话未连接")
+        self._submit("points", "清除地图标注" if clear else "大地图标注",
+                     self._clear_bigmap_annotations if clear else self._draw_bigmap_annotations)
+
+    def _clear_bigmap_annotations(self, expected_map: int = 0) -> dict[str, Any]:
+        bridge = self._bridge
+        if bridge is None:
+            return {}
+        result = json.loads(bridge.set_bigmap_marks(expected_map, ()))
+        if not expected_map or self._bigmap_mark_map == expected_map:
+            self._bigmap_mark_map = 0
+        return result
+
+    def _draw_bigmap_annotations(self) -> dict[str, Any]:
+        from app.core.bigmap_marks import learned_map_marks
+        from memory.xyjz_bridge import BIGMAP_MARKER_MAX
+
+        self._require_usable()
+        bridge = self._bridge
+        with self._state_lock:
+            map_id = int(self._map_id or 0)
+        if bridge is None or not map_id:
+            raise RuntimeError("当前地图尚未识别")
+        marks = learned_map_marks(map_id)
+        if not marks:
+            self._clear_bigmap_annotations(map_id)
+            return {"empty": True}
+        with self._state_lock:
+            if self._map_id != map_id or self._phase != SessionPhase.READY:
+                raise RuntimeError("地图已切换，请重新标注")
+        try:
+            result = json.loads(bridge.set_bigmap_marks(
+                map_id, ((m.kind, m.x, m.z) for m in marks[:BIGMAP_MARKER_MAX])))
+        except RuntimeError as exc:
+            errors = {
+                "scene map is not open": "请先打开 M 键的大地图",
+                "scene map content is not visible (world view or closed)": "请切回当前场景地图再标注",
+                "scene map changed before rendering": "地图已切换或正在加载，请重新标注",
+                "scene map image is still loading": "当前场景地图图片尚未就绪，请等图片显示后再标注",
+                "scene map image component unavailable": "无法读取当前场景地图的图片组件",
+            }
+            if str(exc) in errors:
+                raise RuntimeError(errors[str(exc)]) from exc
+            raise
+        self._bigmap_mark_map = map_id
+        result["omitted"] = max(0, len(marks) - BIGMAP_MARKER_MAX)
+        # A slow map refresh may have started while the game thread was drawing.
+        with self._state_lock:
+            changed = self._map_id != map_id
+        if changed:
+            self._clear_bigmap_annotations(map_id)
+            raise RuntimeError("地图已切换，请重新标注")
+        return result
 
     def current_map_mapping(self, *, allow_scan: bool = True) -> dict[str, Any]:
         """返回当前地图的 ui_map/scene_position 四点映射数据。
@@ -1485,7 +1574,7 @@ class FeatureSession:
 
     def send_chat(self, channel: int, text: str, to: str = "", *,
                   timeout: float = 8.0) -> dict[str, Any]:
-        """通过桥接派发聊天；私聊可用已有会话的角色名或 unit_id 指定对象。"""
+        """派发聊天；私聊可指定名字/ID，省略对象时回复本号最近收到的私聊。"""
         from types import SimpleNamespace
 
         from tools.bag_acquisition import CHAT_PRIVATE, read_chat_messages
@@ -1502,24 +1591,15 @@ class FeatureSession:
         target = 0
         target_label = ""
         if int(channel) == CHAT_PRIVATE:
+            from tools.chat_targets import private_target
+            from tools.bag_operations import read_role
+
             target_text = str(to or "").strip()
-            if not target_text:
-                raise ValueError("私聊需要指定对方角色名或 unit_id")
-            if target_text.lstrip("-").isdigit():
-                target = int(target_text)
-                target_label = target_text
-            else:
-                reader = SimpleNamespace(pm=pm, bridge=bridge, layout=layout)
-                rows = read_chat_messages(reader, scene, (CHAT_PRIVATE,),
-                                          stable=False)[CHAT_PRIVATE]
-                matches = {unit for _ident, unit, name, _text in rows
-                           if name == target_text and unit > 0}
-                if len(matches) != 1:
-                    raise ValueError(
-                        f"没有与“{target_text}”的唯一私聊会话：请先在游戏里私聊一次，"
-                        "或改用对方 unit_id")
-                target = matches.pop()
-                target_label = target_text
+            reader = SimpleNamespace(pm=pm, bridge=bridge, layout=layout)
+            _hero, own_id, own_name = read_role(reader, scene)
+            rows = ([] if target_text.isdigit() else read_chat_messages(
+                reader, scene, (CHAT_PRIVATE,), stable=False)[CHAT_PRIVATE])
+            target, target_label = private_target(rows, target_text, own_name, own_id)
         raw = bridge.chat_send(scene_address=scene, channel=int(channel), text=content,
                               target_unit_id=target, timeout=timeout)
         try:
@@ -1964,6 +2044,8 @@ class FeatureSession:
             self._loot_skip.clear()
             self._loot_hold_unit = 0
             self._loot_hold_until = 0.0
+            self._loot_move_at = 0.0
+            self._loot_scan_at = 0.0
         if self._farm_loot_drops != was:
             self._log("挂机", "自动拾取掉落盒：已开启（自己的/队伍共享）"
                       if self._farm_loot_drops else "自动拾取掉落盒：已关闭")
@@ -2212,7 +2294,7 @@ class FeatureSession:
             bridge = XyjzBridge(self.pid, build_id=self._bridge_info.build_id)
             bridge.open()
             bridge.ping()
-            reader = BagReader(pm, bridge)
+            reader = BagReader(pm, bridge, reflection=self._task_reflection)
             hero, role_id, role_name = read_role(reader, scene)
             dead = _read(pm, hero + 127, 1)
             if dead not in (b'\x00', b'\x01'):
@@ -2272,11 +2354,10 @@ class FeatureSession:
                 action = '出售'
                 if bridge.build_id < 2026112804:
                     raise RuntimeError('消息触发出售需要新版桥，请重启游戏')
-                if not self._sale_channel_ready:
-                    if prepare_sale_channel(bridge):
-                        self._maintenance_log(action, '已读取上次会话遗留的出售回执，继续按系统获得通知出售')
-                    self._sale_channel_ready = True
                 key = (generation, scene, role_id)
+                if self._sale_candidates_key != key:
+                    self._sale_candidates_key = key
+                    self._sale_candidates.clear()
                 keep = tuple(settings['keep'])
                 keep_names = tuple(settings.get('keep_names', ()))
                 keep_qualities = tuple(settings.get('keep_qualities', ()))
@@ -2297,16 +2378,31 @@ class FeatureSession:
                     if new_ids and new_messages:
                         rows = list(_index(reader.inspect(scene, keep)).values())
                         targets = correlate(previous_messages, messages, previous_items, identities, rows)
-                for row in targets:
+                self._sale_candidates.update((row['item_id'], row) for row in targets)
+                # 未派发的候选跨轮保留；只来自获得通知，不扫描出售旧装备。
+                self._sale_candidates = {ident: row for ident, row in self._sale_candidates.items()
+                                         if ident in identities}
+                if not self._sale_channel_ready:
+                    if prepare_sale_channel(bridge):
+                        self._maintenance_log(action, '已读取迟到或上次会话的出售回执，恢复通知出售')
+                    self._sale_channel_ready = True
+                for row in list(self._sale_candidates.values()):
                     if not allowed(True):
                         return
+                    if not self._sale_channel_ready:
+                        # 上一件结果不明时先读回执；等待期间不派发下一件。
+                        prepare_sale_channel(bridge)
+                        self._sale_channel_ready = True
                     details = '、'.join(attr['name'] for attr in row['attributes']) or '无附加词条'
                     reasons = protection_reasons(row, keep_names, keep_qualities)
                     if row['locked'] or reasons:
+                        self._sale_candidates.pop(row['item_id'], None)
                         why = '已锁定' if row['locked'] else '、'.join(reasons)
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；词条：{details}；{why}）")
                         continue
                     self._maintenance_log(action, f"准备出售 {row['name']}（{row['item_id']}；词条：{details}）")
+                    # 此件一旦尝试派发就不自动重发；结果不明只补查回执。
+                    self._sale_candidates.pop(row['item_id'], None)
                     try:
                         result = sell_one(reader, scene, row['item_id'], expected_role=role_name,
                                           keep=keep, direct=True, may_dispatch=lambda: allowed(True),
@@ -2315,7 +2411,7 @@ class FeatureSession:
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；{exc}）")
                         continue
                     except OutcomeUnknown as exc:
-                        # 单件结果不明只跳过这件，其它装备照常处理；下一轮再按系统通知重试。
+                        self._sale_channel_ready = False
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；结果不明：{exc}）", ok=False)
                         if not allowed():
                             return
@@ -2381,7 +2477,7 @@ class FeatureSession:
             bridge = XyjzBridge(self.pid, build_id=self._bridge_info.build_id)
             bridge.open()
             bridge.ping()
-            reader = BagReader(pm, bridge)
+            reader = BagReader(pm, bridge, reflection=self._task_reflection)
             _, _, role = read_role(reader, scene)
             targets = _index(reader.inspect(scene, keep))
             count = 0
@@ -3198,8 +3294,6 @@ class FeatureSession:
         with self._state_lock:
             if self._stop.is_set() or self._phase == SessionPhase.CLOSING:
                 raise RuntimeError("会话正在关闭")
-            if self._trading_worker is not None and self._trading_worker.is_alive():
-                raise RuntimeError("交易行操作正在进行，请稍后再开启扫货")
             if self._sweep_thread is not None and self._sweep_thread.is_alive():
                 raise RuntimeError("上一轮扫货正在停止，请稍后再开启")
             self._sweep_rules = normalized
@@ -3226,6 +3320,738 @@ class FeatureSession:
         thread = self._sweep_thread
         if thread is None or not thread.is_alive():
             self._emit("sweep_state", {"enabled": False})
+
+    def start_trading_resell(self, rules: list[dict[str, Any]], *, progress_path) -> None:
+        """提取挂单、领取邮件并按独立规则后台上架背包物品。"""
+        self._require_usable()
+        from tools.trading_resell import normalize_rule
+
+        normalized = [normalize_rule(rule) for rule in rules]
+        if not normalized:
+            raise ValueError("请先添加至少一条转卖配置")
+        if any(rule.get("pending_listing") for rule in normalized):
+            raise RuntimeError("存在结果未确认的上架记录；请先在配置中核对后清除待确认状态")
+        with self._state_lock:
+            if self._stop.is_set() or self._phase == SessionPhase.CLOSING:
+                raise RuntimeError("会话正在关闭")
+            if self._resell_thread is not None and self._resell_thread.is_alive():
+                raise RuntimeError("低吸高抛已经在运行")
+            self._resell_rules = normalized
+            self._resell_progress_path = progress_path
+            self._resell_stop.clear()
+            self._resell_thread = threading.Thread(
+                target=self._trading_resell_loop, name=f"xyjz-resell-{self.pid}", daemon=True)
+            self._emit("resell_state", {"enabled": True, "text": "准备中"})
+            self._resell_thread.start()
+
+    def stop_trading_resell(self) -> None:
+        self._resell_stop.set()
+        thread = self._resell_thread
+        if thread is None or not thread.is_alive():
+            self._emit("resell_state", {"enabled": False, "text": "已停止"})
+
+    def start_trading_disassemble(self, *, settings_path) -> None:
+        """开始独立的高品装备采购与宝和分解流程。"""
+        self._require_usable()
+        from tools.trading_disassemble import load_settings, acquire_run_lock
+        from memory.xyjz_bridge import CAP_DUNGEON_DOOR, TRADING_DECOMPOSE_BUILD
+
+        bridge_info = self._bridge_info
+        if bridge_info is None or int(getattr(bridge_info, "build_id", 0)) < TRADING_DECOMPOSE_BUILD:
+            raise RuntimeError("装备分解需要新版 bridge；请重新编译并完全重启游戏和助手后再开启")
+        if not (int(getattr(bridge_info, "capabilities", 0)) & CAP_DUNGEON_DOOR):
+            raise RuntimeError("当前 bridge 未声明装备分解所需能力；请重新编译并完全重启游戏和助手")
+
+        settings = load_settings(settings_path)
+        if not settings["rules"]:
+            raise ValueError("请先添加至少一条装备采购分解规则")
+        if not any(rule["remaining_count"] > 0 or rule.get("pending") is not None
+                   for rule in settings["rules"]):
+            raise ValueError("所有装备采购分解规则均已完成，请先调整剩余件数")
+        with self._state_lock:
+            if self._stop.is_set() or self._phase == SessionPhase.CLOSING:
+                raise RuntimeError("会话正在关闭")
+            if self._disassemble_thread is not None and self._disassemble_thread.is_alive():
+                raise RuntimeError("装备采购分解已经在运行")
+            if not acquire_run_lock(settings_path):
+                raise RuntimeError("另一个游戏客户端正在使用这份装备采购分解配置")
+            self._disassemble_settings_path = settings_path
+            self._disassemble_run_lock_held = True
+            self._disassemble_stop.clear()
+            self._disassemble_thread = threading.Thread(
+                target=self._trading_disassemble_loop,
+                name=f"xyjz-disassemble-{self.pid}", daemon=True)
+            self._emit("disassemble_state", {"enabled": True, "text": "准备查询"})
+            self._emit("disassemble_progress", settings)
+            try:
+                self._disassemble_thread.start()
+            except Exception:
+                from tools.trading_disassemble import release_run_lock
+                release_run_lock(settings_path)
+                self._disassemble_run_lock_held = False
+                raise
+
+    def stop_trading_disassemble(self) -> None:
+        self._disassemble_stop.set()
+        thread = self._disassemble_thread
+        if thread is None or not thread.is_alive():
+            self._emit("disassemble_state", {"enabled": False, "text": "已停止"})
+
+    def _disassemble_log(self, message: str) -> None:
+        self._emit("notice", f"装备采购分解：{message}")
+
+    def _baohe_nearby(self, scene: int) -> tuple[int, float] | None:
+        """只读验证角色在无双城且距当前宝和不超过 5 米。"""
+        from tools.task_live_reader import read_bound_task_state, read_scene_task_state
+        from tools.trading_disassemble import (NPC_ACTION_ID, NPC_CONFIG_ID, NPC_MAP_ID,
+                                               NPC_RADIUS_METERS)
+        if self.current_map_id() != NPC_MAP_ID:
+            return None
+        pm, layout = self._pm, self._task_layout
+        if pm is None or layout is None:
+            return None
+        unit, task = self._unit_component_address, self._task_component_address
+        snapshot = (read_bound_task_state(pm, layout, scene=scene,
+                                          unit_component=unit, task_component=task) if unit else None)
+        if snapshot is None:
+            snapshot = read_scene_task_state(pm, layout, scene=scene)
+        if (snapshot is None or snapshot.scene_address != scene or not snapshot.complete
+                or self._trading_scene() != scene):
+            return None
+        hero_address = int(snapshot.hero or 0)
+        hero_position = None
+        npcs = []
+        for row in snapshot.entities:
+            try:
+                fields = json.loads(row.get("fields") or "{}")
+                position = tuple(float(value) for value in fields.get("position") or ())
+                if len(position) != 3 or not all(math.isfinite(v) for v in position):
+                    continue
+                unit_address = int(str(fields.get("unit_address") or "0"), 0)
+                if unit_address == hero_address:
+                    hero_position = position
+                if (int(fields.get("config_id") or 0) == NPC_CONFIG_ID
+                        and int(fields.get("unit_action_id") or 0) == NPC_ACTION_ID
+                        and int(fields.get("unit_id") or 0) > 0
+                        and fields.get("kind") == "NPC"
+                        and not fields.get("is_dead") and not fields.get("is_disposed")):
+                    npcs.append((int(fields["unit_id"]), position))
+            except (TypeError, ValueError, KeyError, AttributeError, json.JSONDecodeError):
+                continue
+        if hero_position is None or not npcs:
+            return None
+        npc_id, npc_position = min(npcs, key=lambda entry: math.hypot(
+            entry[1][0] - hero_position[0], entry[1][2] - hero_position[2]))
+        distance = math.hypot(npc_position[0] - hero_position[0], npc_position[2] - hero_position[2])
+        return (npc_id, distance) if distance <= NPC_RADIUS_METERS else None
+
+    def _trading_disassemble_loop(self) -> None:
+        from tools.bag_preview import BagReader, inspect_bag, read_bag_inventory
+        from tools.bag_policy import protection_reasons
+        from tools.trading_disassemble import (NPC_ACTION_ID, clear_rule_pending, grade_keyword,
+            item_meets_rules, load_settings, new_inventory_items, save_rule_pending,
+            save_rule_remaining,
+            QUERY_GAP_SECONDS, release_run_lock, supports_decompose_signature)
+        from tools.trading_sweep import equipment_grade
+
+        path = self._disassemble_settings_path
+        client = None
+        bag_reader = None
+        round_number = 0
+        last_idle_log = 0.0
+        active_rule_id: str | None = None
+        deferred_rule_ids: set[str] = set()
+
+        def snapshot_now():
+            return load_settings(path)
+
+        def settings_now():
+            """Select the next unfinished rule; preserve its own remaining/pending state."""
+            nonlocal active_rule_id
+            settings = load_settings(path)
+            rules = settings["rules"]
+            by_id = {row["rule_id"]: row for row in rules}
+            if active_rule_id in by_id and active_rule_id not in deferred_rule_ids:
+                current = by_id[active_rule_id]
+                if str((current.get("pending") or {}).get("stage") or "") != "manual_review":
+                    return dict(current)
+                active_rule_id = None
+            candidates = [row for row in rules
+                          if row["rule_id"] not in deferred_rule_ids
+                          and row["remaining_count"] > 0
+                          and str((row.get("pending") or {}).get("stage") or "") != "manual_review"]
+            if not candidates:
+                return None
+            active_rule_id = candidates[0]["rule_id"]
+            return dict(candidates[0])
+
+        def defer_active_rule() -> None:
+            nonlocal active_rule_id
+            if active_rule_id is not None:
+                deferred_rule_ids.add(active_rule_id)
+            active_rule_id = None
+
+        def save_pending(_path, pending):
+            if active_rule_id is None:
+                raise RuntimeError("无法定位当前分解规则")
+            save_rule_pending(path, active_rule_id, pending)
+
+        def save_remaining(_path, remaining):
+            if active_rule_id is None:
+                raise RuntimeError("无法定位当前分解规则")
+            save_rule_remaining(path, active_rule_id, remaining)
+
+        def clear_pending(_path):
+            if active_rule_id is None:
+                raise RuntimeError("无法定位当前分解规则")
+            clear_rule_pending(path, active_rule_id)
+
+        def inventory(scene):
+            nonlocal bag_reader
+            if bag_reader is None:
+                bag_reader = BagReader(self._pm, self._bridge)
+            return read_bag_inventory(self._pm, self._bridge, scene, reader=bag_reader)
+
+        def protection_policy():
+            # Match the existing maintenance/sale protection rules, even when auto-sale
+            # itself is disabled. This workflow must never decompose a protected item.
+            from tools.bag_preview import DEFAULT_KEEP
+            with self._state_lock:
+                configured = dict(self._maintenance_settings)
+            keep = configured.get("keep", DEFAULT_KEEP)
+            if isinstance(keep, str):
+                keep = tuple(value.strip() for value in keep.replace("，", ",").split(",") if value.strip())
+            else:
+                keep = tuple(str(value).strip() for value in keep if str(value).strip())
+            names = configured.get("keep_names", ())
+            if isinstance(names, str):
+                names = tuple(value.strip() for value in names.replace("，", ",").split(",") if value.strip())
+            else:
+                names = tuple(str(value).strip() for value in names if str(value).strip())
+            qualities = tuple(int(value) for value in configured.get("keep_qualities", ()))
+            return keep, names, qualities
+
+        def inspect_item(scene, item_id):
+            keep, names, qualities = protection_policy()
+            details = {row["item_id"]: row for row in inspect_bag(
+                self._pm, self._bridge, scene, keep=keep, reader=bag_reader)}
+            detail = details.get(int(item_id))
+            reasons = protection_reasons(detail, names, qualities) if detail and not detail.get("error") else []
+            return detail, reasons
+
+        def stop_for_protected_item(pending, item, reasons):
+            nonlocal active_rule_id
+            reason = "命中出售保留规则（" + "、".join(reasons) + "），装备已保留且不会分解；请人工核对后再继续采购"
+            pending.update(stage="manual_review", item_id=int(item["item_id"]),
+                           name=str(item.get("name") or pending.get("name") or ""),
+                           protection_reasons=list(reasons), reason=reason)
+            save_pending(path, pending)
+            self._disassemble_log(f"保留装备：{pending.get('name') or '装备'}；{reason}；本条规则已跳过")
+            defer_active_rule()
+
+        def pending_item(settings, items):
+            pending = settings.get("pending") or {}
+            item_id = int(pending.get("item_id") or 0)
+            return next((row for row in items if int(row.get("item_id") or 0) == item_id), None)
+
+        try:
+            self._disassemble_log("后台启动；按配置分类/部位串行查询各品级与紫色以上品质的第一页，封印状态未知或已封的挂单跳过")
+            reflection = self._bridge.reflect_class("Sining.StrengthenMessage")
+            if not supports_decompose_signature(reflection):
+                raise RuntimeError("当前游戏未找到已核实的宝和分解方法签名；未发起购买")
+            client = self._trading_client_or_create()
+            if not client.prepare_sweep_capture():
+                raise RuntimeError("交易行响应监听未就绪")
+            settings = settings_now()
+            if settings is None:
+                raise ValueError("请先添加至少一条未完成的装备分解规则")
+            search_scope = " / ".join(value for value in
+                (settings["category"], settings["subcategory"]) if value != "全部") or "全部部位"
+            from tools.trading_bank import QUALITY_NAMES
+            query_grade_scope = (f"仅{('零壹贰叁肆伍陆柒捌玖'[settings['query_grade']])}品"
+                                 if settings["query_grade"] else "伍品及以上")
+            query_quality_scope = QUALITY_NAMES[settings["query_quality"]]
+            self._disassemble_log(
+                f"采购设置：{search_scope}，最高单价 {settings['max_price']} 通宝，目标 {settings['target_count']} 件，"
+                f"查询{query_grade_scope}/{query_quality_scope}，还需完成 {settings['remaining_count']} 件；"
+                f"只在宝和 5 米内分解，不自动寻路")
+
+            while not self._stop.is_set() and not self._disassemble_stop.is_set():
+                settings = settings_now()
+                if settings is None:
+                    break
+                pending = settings.get("pending")
+                if pending:
+                    stage = str(pending.get("stage") or "")
+                    if stage == "manual_review":
+                        self._disassemble_log(
+                            f"{pending.get('name') or settings['rule_id']}："
+                            f"{pending.get('reason') or '待人工核对'}；本条规则已跳过")
+                        defer_active_rule()
+                        continue
+                    scene = self._trading_scene()
+                    if not scene:
+                        self._disassemble_stop.wait(1.0)
+                        continue
+                    current_items = inventory(scene)
+                    if self._trading_scene() != scene:
+                        self._disassemble_stop.wait(0.5)
+                        continue
+
+                    if stage in ("purchase_sent", "awaiting_bag"):
+                        before_ids = {int(value) for value in pending.get("before_item_ids") or ()}
+                        config_id = int(pending.get("config_id") or 0)
+                        added = new_inventory_items(before_ids, current_items, config_id=config_id)
+                        if len(added) == 1:
+                            # The response may have timed out, but a unique new bag identity is
+                            # sufficient to continue with that exact instance.
+                            item = added[0]
+                            detail, reasons = inspect_item(scene, item["item_id"])
+                            if detail is None or detail.get("error") or not item_meets_rules(detail):
+                                pending.update(stage="manual_review", item_id=item["item_id"],
+                                               reason="新购装备属性或封印状态无法确认；请检查背包")
+                                save_pending(path, pending)
+                                self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                                defer_active_rule()
+                                continue
+                            if reasons:
+                                stop_for_protected_item(pending, detail, reasons)
+                                continue
+                            pending.update(stage="item_ready", item_id=item["item_id"],
+                                           quality=int(detail["quality"]), name=detail.get("name") or "")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"购买后已在背包唯一定位：{detail.get('name') or pending.get('name')}；等待宝和附近分解")
+                            continue
+                        if len(added) > 1:
+                            pending.update(stage="manual_review", reason="购买后出现多个同编号装备实例，无法唯一定位")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            continue
+                        created_at = float(pending.get("created_at") or time.time())
+                        if time.time() - created_at >= 45.0:
+                            pending.update(stage="manual_review", reason="购买结果未能与背包变化唯一关联；请检查游戏后清除待确认状态")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            continue
+                        if time.monotonic() - last_idle_log >= 30.0:
+                            last_idle_log = time.monotonic()
+                            self._disassemble_log("购买状态待核对：暂未在背包发现唯一的新购装备，不会重复购买")
+                        self._disassemble_stop.wait(0.5)
+                        continue
+
+                    if stage == "item_ready":
+                        item = pending_item(settings, current_items)
+                        if item is None:
+                            pending.update(stage="manual_review", reason="待分解装备已不在背包，无法确认分解结果")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            continue
+                        detail, reasons = inspect_item(scene, item["item_id"])
+                        if detail is None or detail.get("error") or not item_meets_rules(detail):
+                            pending.update(stage="manual_review", reason="待分解装备的品级、品质、锁定或封印状态发生变化，已停止")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            continue
+                        if reasons:
+                            stop_for_protected_item(pending, detail, reasons)
+                            continue
+                        nearby = self._baohe_nearby(scene)
+                        if nearby is None:
+                            if time.monotonic() - last_idle_log >= 30.0:
+                                last_idle_log = time.monotonic()
+                                self._disassemble_log("已买到装备，等待角色进入无双城宝和 5 米范围；不会自动寻路")
+                            self._disassemble_stop.wait(1.0)
+                            continue
+                        npc_id, distance = nearby
+                        # Persist before calling native code. If the helper or process stops
+                        # mid-call, the next run must inspect the exact item and never resend blindly.
+                        pending.update(stage="decompose_sent", npc_id=npc_id,
+                                       npc_distance=round(distance, 3), decompose_sent_at=time.time())
+                        save_pending(path, pending)
+                        self._emit("disassemble_state", {"enabled": True, "text": f"宝和附近分解 {detail.get('name') or pending.get('name')}"})
+                        result = json.loads(self._bridge.trading_decompose(
+                            scene_address=scene, item_id=item["item_id"], npc_id=npc_id,
+                            action_id=NPC_ACTION_ID, timeout=10.0))
+                        if result.get("dispatched") != 1 or int(result.get("item_id") or 0) != int(item["item_id"]):
+                            raise RuntimeError("分解请求派发状态不明，已保留待核对状态")
+                        self._disassemble_log(f"已派发分解：{detail.get('name') or pending.get('name')}，距宝和 {distance:.1f} 米；等待背包实例消失确认")
+                        continue
+
+                    if stage == "decompose_sent":
+                        item_id = int(pending.get("item_id") or 0)
+                        if not any(int(row.get("item_id") or 0) == item_id for row in current_items):
+                            remaining = max(0, settings["remaining_count"] - 1)
+                            save_remaining(path, remaining)
+                            clear_pending(path)
+                            self._emit("disassemble_progress", snapshot_now())
+                            self._disassemble_log(f"背包确认分解成功：{pending.get('name') or '伍品装备'}，本目标还需 {remaining} 件")
+                            if remaining <= 0:
+                                active_rule_id = None
+                                self._disassemble_stop.wait(0.2)
+                            continue
+                        sent_at = float(pending.get("decompose_sent_at") or time.time())
+                        if time.time() - sent_at >= 30.0:
+                            pending.update(stage="manual_review", reason="分解后装备仍在背包；结果不明，不会自动重试")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            continue
+                        if time.monotonic() - last_idle_log >= 10.0:
+                            last_idle_log = time.monotonic()
+                            self._disassemble_log("分解结果仍在等待背包核对；不会重复提交")
+                        self._disassemble_stop.wait(0.5)
+                        continue
+
+                    raise RuntimeError("装备分解待确认状态无效，已停止")
+
+                if settings["remaining_count"] <= 0:
+                    active_rule_id = None
+                    continue
+                scene = self._trading_scene()
+                if not scene:
+                    self._disassemble_stop.wait(1.0)
+                    continue
+                round_number += 1
+                all_rows = []
+                query_failures = []
+                query_attempts = 0
+                grade_values = ((settings["query_grade"],) if settings["query_grade"]
+                                else range(5, 10))
+                query_total = len(grade_values)
+                # The server exposes one exact color at a time, but no equipment-grade
+                # condition. Search grade-prefixed names and each qualifying color serially.
+                for grade in grade_values:
+                    if self._stop.is_set() or self._disassemble_stop.is_set():
+                        break
+                    keyword = grade_keyword(grade)
+                    for quality in (settings["query_quality"],):
+                        if self._stop.is_set() or self._disassemble_stop.is_set():
+                            break
+                        query_attempts += 1
+                        self._emit("disassemble_state", {"enabled": True,
+                            "text": f"第 {round_number} 轮 查询 {query_attempts}/{query_total} · {keyword}{quality}色"})
+                        try:
+                            page = client.search(keyword=keyword, is_equip=True,
+                                labels=(settings["category"], settings["subcategory"], "全部"),
+                                quality=quality, page=1, sort_type=4,
+                                should_stop=lambda: self._stop.is_set() or self._disassemble_stop.is_set())
+                            all_rows.extend(row for row in page.listings
+                                            if row.quality >= 5 and row.price <= settings["max_price"])
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            query_failures.append(f"{keyword}/{quality}色：{type(exc).__name__}")
+                            break
+                        if self._disassemble_stop.wait(QUERY_GAP_SECONDS):
+                            break
+                    if query_failures:
+                        break
+                if self._stop.is_set() or self._disassemble_stop.is_set():
+                    break
+                if query_failures:
+                    sample = "；".join(query_failures[:3])
+                    self._disassemble_log(f"第 {round_number} 轮：{query_attempts}/{query_total} 组查询中有 {len(query_failures)} 组失败，本轮不下单以免漏掉更低价；{sample}")
+                    self._disassemble_stop.wait(3.0)
+                    continue
+                # The prefix is only a server-side narrowing hint; enforce exact grade,
+                # color, currency, version and unsealed status on decoded rows locally.
+                candidates = sorted(
+                    {int(row.record_id): row for row in all_rows
+                     if row.record_id and row.price <= settings["max_price"]}.values(),
+                    key=lambda row: int(row.price))
+                from tools.trading_disassemble import eligible_listing
+                candidates = [row for row in candidates if eligible_listing(
+                    row, max_price=settings["max_price"], exact_grade=settings["query_grade"],
+                    exact_quality=settings["query_quality"])]
+                self._emit("disassemble_state", {"enabled": True,
+                    "text": f"第 {round_number} 轮查询完成，候选 {len(candidates)} 件"})
+                if not candidates:
+                    if time.monotonic() - last_idle_log >= 30.0:
+                        last_idle_log = time.monotonic()
+                        query_grade_scope = (f"仅{('零壹贰叁肆伍陆柒捌玖'[settings['query_grade']])}品"
+                                             if settings["query_grade"] else "伍品及以上")
+                        quality_scope = QUALITY_NAMES[settings["query_quality"]]
+                        self._disassemble_log(f"第 {round_number} 轮：没有符合单价≤{settings['max_price']}、{query_grade_scope}、{quality_scope}且未封的通宝装备")
+                else:
+                    self._disassemble_log(f"第 {round_number} 轮：查询 {query_attempts}/{query_total} 组，最低符合单价 {candidates[0].price}，共 {len(candidates)} 条候选")
+                    bought = False
+                    for listing in candidates:
+                        if self._stop.is_set() or self._disassemble_stop.is_set():
+                            break
+                        before = inventory(scene)
+                        if self._trading_scene() != scene:
+                            raise RuntimeError("购买前场景已变化")
+                        before_ids = [int(row["item_id"]) for row in before]
+                        pending = {"stage": "purchase_sent", "created_at": time.time(),
+                            "before_item_ids": before_ids, "config_id": int(listing.config_id),
+                            "name": listing.name, "quality": int(listing.quality),
+                            "grade": int(equipment_grade(listing.name) or 0),
+                            "price": int(listing.price), "record_id": int(listing.record_id),
+                            "version": int(listing.version), "price_type": int(listing.price_type)}
+                        save_pending(path, pending)
+                        try:
+                            receipt = client.buy_confirmed(listing, is_equip=True,
+                                count=1, price_limit=settings["max_price"], timeout=5.0)
+                        except TradingPurchaseRejected as exc:
+                            clear_pending(path)
+                            self._disassemble_log(f"挂单已变化或拒绝购买：{listing.name}，{exc}；尝试下一条候选")
+                            continue
+                        except Exception as exc:
+                            pending.update(stage="purchase_sent", reason=f"{type(exc).__name__}: {exc}")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"购买结果待核对：{listing.name}，{exc}；本条规则已跳过且不会重复购买")
+                            defer_active_rule()
+                            bought = False
+                            break
+                        if receipt.bought_count <= 0:
+                            clear_pending(path)
+                            self._disassemble_log(f"购买回执确认未成交：{listing.name}；尝试下一条候选")
+                            continue
+                        if receipt.bought_count != 1:
+                            pending.update(stage="manual_review", reason=f"装备购买回执数量异常：{receipt.bought_count}")
+                            save_pending(path, pending)
+                            self._disassemble_log(f"{pending['reason']}；本条规则已跳过")
+                            defer_active_rule()
+                            bought = False
+                            break
+                        pending.update(stage="awaiting_bag", receipt_count=receipt.bought_count,
+                                       receipt_at=time.time())
+                        save_pending(path, pending)
+                        self._disassemble_log(f"购买回执：{listing.name} ×1，单价 {listing.price} 通宝；正在确认背包实例")
+                        bought = True
+                        break
+                    if self._disassemble_stop.is_set() or self._stop.is_set():
+                        break
+                    if bought:
+                        continue
+                # 30 serial searches per round; keep an explicit cool-off between rounds.
+                self._disassemble_stop.wait(3.0)
+        except InterruptedError:
+            self._disassemble_log("已停止当前查询")
+        except Exception as exc:  # noqa: BLE001 — 未知购买或分解状态保留在磁盘。
+            self._disassemble_log(f"已停止：{type(exc).__name__}: {exc}")
+        finally:
+            if client is not None:
+                try:
+                    client.release_sweep_capture()
+                except Exception as exc:
+                    self._disassemble_log(f"关闭交易行监听失败：{exc}")
+            try:
+                final_settings = snapshot_now()
+                complete = bool(final_settings["rules"]) and all(
+                    rule["remaining_count"] == 0 and rule.get("pending") is None
+                    for rule in final_settings["rules"])
+                self._emit("disassemble_state", {"enabled": False,
+                    "text": "完成" if complete else "已停止"})
+                self._emit("disassemble_progress", final_settings)
+            except Exception:
+                self._emit("disassemble_state", {"enabled": False, "text": "已停止；状态文件需核对"})
+            finally:
+                if self._disassemble_run_lock_held and path is not None:
+                    release_run_lock(path)
+                    self._disassemble_run_lock_held = False
+
+    def _resell_log(self, message: str) -> None:
+        self._emit("notice", f"低吸高抛：{message}")
+
+    def _trading_resell_loop(self) -> None:
+        from tools.trading_resell import (available_to_list, listing_price, normalize_rule,
+                                          profit_preview, save_pending_listing, save_rule_remaining)
+        from tools.bag_preview import BagReader, inspect_bag, read_bag_inventory
+        from tools.mail_daily import claim_all, read_mail_states
+
+        client = None
+        try:
+            self._resell_log("后台启动；先批量提取挂单，再收取邮件并确认背包后上架")
+            client = self._trading_client_or_create()
+            if not client.prepare_sweep_capture():
+                raise RuntimeError("交易行响应监听未就绪")
+            pm, bridge = self._pm, self._bridge
+            scene = self._trading_scene()
+            if pm is None or bridge is None or not scene:
+                raise RuntimeError("游戏场景未就绪")
+            reader = BagReader(pm, bridge)
+            # 在任何提取请求之前完成只读预检，避免邮件组件未加载时先产生不可逆操作。
+            mail_before = read_mail_states(pm, bridge, scene)
+            inventory_before = read_bag_inventory(pm, bridge, scene, reader=reader)
+            bag_count_before: dict[int, int] = {}
+            for item in inventory_before:
+                bag_count_before[item["config_id"]] = bag_count_before.get(item["config_id"], 0) + item["count"]
+            if self._resell_stop.is_set() or self._stop.is_set():
+                return
+            with client.write_guard():
+                takeout = json.loads(bridge.trading_takeout_all(scene_address=scene))
+            if takeout.get("dispatched") != 1:
+                raise RuntimeError("交易行批量提取未确认派发；请检查在售记录和邮箱")
+            self._resell_log("批量提取请求已派发，等待邮件状态更新")
+            changed = False
+            for _ in range(30):
+                if self._resell_stop.wait(0.2) or self._stop.is_set():
+                    return
+                current_mail = read_mail_states(pm, bridge, scene)
+                if set(current_mail) - set(mail_before) or any(
+                        current_mail.get(key) != value for key, value in mail_before.items()):
+                    changed = True
+                    break
+            if changed:
+                self._resell_log("检测到提取后的邮件变化，开始按每日任务的领取逻辑收取附件")
+            else:
+                self._resell_log("暂未检测到新增提取邮件，继续检查当前未领取附件")
+
+            def read_mail():
+                if self._stop.is_set() or self._resell_stop.is_set():
+                    raise RuntimeError("低吸高抛已停止")
+                if self._trading_scene() != scene:
+                    raise RuntimeError("游戏场景已变化")
+                return read_mail_states(pm, bridge, scene)
+
+            def wait_mail(seconds: float) -> bool:
+                if self._stop.is_set():
+                    return True
+                return self._resell_stop.wait(seconds)
+
+            claimed = claim_all(
+                read=read_mail,
+                claim=lambda mail_id: bridge.claim_mail(scene_address=scene, mail_id=mail_id, concurrency=1),
+                wait=wait_mail, log=lambda message: self._resell_log(message),
+            )
+            self._resell_log(f"邮件领取完成，共确认 {claimed} 封")
+            if self._resell_stop.is_set() or self._stop.is_set():
+                return
+            inventory = read_bag_inventory(pm, bridge, scene, reader=reader)
+            bag_count_after: dict[int, int] = {}
+            for item in inventory:
+                bag_count_after[item["config_id"]] = bag_count_after.get(item["config_id"], 0) + item["count"]
+            equip_details = {}
+            try:
+                equip_details = {row["item_id"]: row for row in inspect_bag(pm, bridge, scene, reader=reader)}
+            except Exception as exc:
+                # 道具上架仍可继续；任何配置了装备词条的规则会因无法验证词条而跳过。
+                self._resell_log(f"装备词条读取不可用：{exc}")
+
+            for position, raw_rule in enumerate(tuple(self._resell_rules), 1):
+                if self._resell_stop.is_set() or self._stop.is_set():
+                    break
+                if self._trading_scene() != scene:
+                    raise RuntimeError("游戏场景已变化，停止转卖")
+                rule = normalize_rule(raw_rule)
+                remaining = rule["remaining_count"]
+                if remaining == 0:
+                    continue
+                self._emit("resell_state", {"enabled": True, "text": f"处理 {position}/{len(self._resell_rules)}：{rule['name']}"})
+                after_count = bag_count_after.get(rule["config_id"], 0)
+                added_count = max(0, after_count - bag_count_before.get(rule["config_id"], 0))
+                self._resell_log(f"背包确认：{rule['name']} 当前 {after_count}，收件后新增 {added_count}")
+                candidates = [row for row in inventory if row["config_id"] == rule["config_id"]
+                              and not row["locked"] and (not row["name"] or row["name"] == rule["name"])]
+                wanted_attributes = set(rule.get("attributes") or ())
+                if rule["kind"] == "装备":
+                    matched = []
+                    for row in candidates:
+                        detail = equip_details.get(row["item_id"])
+                        if detail is None or detail.get("error"):
+                            continue
+                        actual = {str(attr.get("name") or "") for attr in detail.get("attributes", ())}
+                        if not wanted_attributes or actual == wanted_attributes:
+                            matched.append(row)
+                    candidates = matched
+                if not candidates:
+                    self._resell_log(f"{rule['name']}：背包中没有符合配置的未锁定商品")
+                    continue
+                market_rows = []
+                if rule["price_mode"] == "market":
+                    with self._state_lock:
+                        sweep_active = (self._sweep_thread is not None
+                                        and self._sweep_thread.is_alive()
+                                        and not self._sweep_stop.is_set())
+                    shared = (client.cached_item(
+                        config_id=rule["config_id"], money_type=rule["money_type"],
+                        name=rule["name"]) if sweep_active else None)
+                    if shared is not None and int(shared.price) > 0:
+                        market_rows = [shared]
+                        self._resell_log(f"{rule['name']}：复用扫货刚刚查询的商品汇总行情")
+                    else:
+                        # 扫货未开启（或本轮尚未把该商品写入共享缓存）时自行查询。
+                        page = client.search(keyword=rule["name"], is_equip=False,
+                                             page=1, sort_type=4,
+                                             should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
+                        market_rows = [row for row in page.listings if row.config_id == rule["config_id"]
+                                       and row.name.strip() == rule["name"] and row.price > 0
+                                       and row.price_type == rule["money_type"]]
+                if not market_rows and rule["price_mode"] == "market":
+                    self._resell_log(f"{rule['name']}：当前没有可用于校价的同商品挂单，本条跳过")
+                    continue
+                market_lowest = min(market_rows, key=lambda row: row.price) if market_rows else None
+                if market_lowest is not None and market_lowest.version is None and rule["price_mode"] == "market":
+                    self._resell_log(f"{rule['name']}：缺少上架价格版本，本条跳过")
+                    continue
+                ask = listing_price(rule, market_lowest.price if market_lowest is not None else None)
+                price_version = int(market_lowest.version) if market_lowest is not None and market_lowest.version is not None else 0
+                preview = profit_preview(ask_price=ask, cost_price=rule["cost_price"])
+                if preview["profit_percent"] is None:
+                    profit_text = "成本未填写"
+                else:
+                    profit_text = f"税后利润 {preview['profit_per_unit']}（{preview['profit_percent']:.1f}%）/件"
+                market_text = f"最低挂单 {market_lowest.price}" if market_lowest is not None else "手动价格，无当前在售参考"
+                self._resell_log(f"{rule['name']}：{market_text}，计划上架 {ask}，{profit_text}")
+                for item in candidates:
+                    if self._resell_stop.is_set() or self._stop.is_set():
+                        break
+                    if self._trading_scene() != scene:
+                        raise RuntimeError("游戏场景已变化，停止转卖")
+                    qty = available_to_list(item_count=item["count"], remaining_count=remaining)
+                    if rule["kind"] == "装备":
+                        qty = min(1, qty)
+                    if qty <= 0:
+                        break
+                    pending = {"item_id": item["item_id"], "count": qty, "price": ask}
+                    if self._resell_progress_path is not None:
+                        save_pending_listing(self._resell_progress_path, rule["rule_id"], pending)
+                    self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": pending})
+                    self._resell_log(f"上架请求：{rule['name']} ×{qty}，单价 {ask}；正在等待背包变化确认")
+                    with client.write_guard():
+                        response = json.loads(bridge.trading_list_item(
+                            scene_address=scene, item_id=item["item_id"], count=qty, price=ask,
+                            price_version=price_version, min_sell=1))
+                    if response.get("dispatched") != 1:
+                        raise RuntimeError(f"{rule['name']}上架派发状态未知，待确认记录已保留")
+                    baseline_count = int(item["count"])
+                    confirmed = False
+                    for _ in range(50):
+                        if self._resell_stop.wait(0.2) or self._stop.is_set():
+                            break
+                        current_inventory = read_bag_inventory(pm, bridge, scene, reader=reader)
+                        current_count = sum(row["count"] for row in current_inventory if row["item_id"] == item["item_id"])
+                        if current_count <= baseline_count - qty:
+                            confirmed = True
+                            inventory = current_inventory
+                            break
+                    if not confirmed:
+                        raise RuntimeError(f"{rule['name']}上架结果未能从背包变化确认；待确认记录已保留，禁止自动重试")
+                    remaining = -1 if remaining == -1 else max(0, remaining - qty)
+                    if self._resell_progress_path is not None:
+                        save_rule_remaining(self._resell_progress_path, rule["rule_id"], remaining)
+                        save_pending_listing(self._resell_progress_path, rule["rule_id"], None)
+                    self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": None})
+                    rule["remaining_count"] = remaining
+                    rule["pending_listing"] = None
+                    self._emit("resell_progress", {"rule_id": rule["rule_id"], "remaining_count": remaining})
+                    self._resell_log(f"已确认上架：{rule['name']} ×{qty}，单价 {ask}，剩余目标 {'不限' if remaining == -1 else remaining}")
+                    if remaining == 0:
+                        break
+        except Exception as exc:
+            self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
+        finally:
+            if client is not None:
+                try:
+                    client.release_sweep_capture()
+                except Exception:
+                    pass
+            self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
     def append_trading_sweep_rule(self, rule: dict[str, Any]) -> None:
         """追加规则，正在执行的扫货轮次结束后开始处理。"""
@@ -4677,7 +5503,6 @@ class FeatureSession:
         from tools.live_combat import name_tier, parsed_entities, parse_name_tiers, unit_distance
 
         tiers = parse_name_tiers(self._range_farm_name)
-        boss_ids = _farm_boss_config_ids(int(self._map_id or 0)) if self._map_id else frozenset()
         best: tuple[float, float, float] | None = None
         seen: list[tuple[int, str]] = []
         now = time.monotonic()
@@ -4688,7 +5513,7 @@ class FeatureSession:
             config_id = int(fields.get("config_id") or 0)
             if name and config_id:
                 seen.append((config_id, name))
-            elite = config_id in boss_ids or self._is_farm_elite(self._pm, fields, name=name)
+            elite = self._is_farm_elite(self._pm, fields, name=name)
             if elite:
                 if self._auto_farm_elite_mode != "fight":
                     continue
@@ -6048,7 +6873,6 @@ class FeatureSession:
         from tools.monster_points import remember_learned_point
 
         tiers = parse_name_tiers(name_filter)
-        boss_ids = _farm_boss_config_ids(map_id)
         groups: dict[int, tuple[str, list[tuple[float, float, float]]]] = {}
         for row, fields, _distance in monsters:
             if fields.get("is_dead") or fields.get("is_disposed"):
@@ -6062,7 +6886,7 @@ class FeatureSession:
                 continue
             if not collect_all and name_tier(name, tiers) is None:
                 continue
-            if config_id in boss_ids or self._is_farm_elite(pm, fields, name=name):
+            if self._is_farm_elite(pm, fields, name=name):
                 continue
             try:
                 point = (float(position[0]), float(position[1]), float(position[2]))
@@ -6370,7 +7194,7 @@ class FeatureSession:
         盒子是 ``config_type == 4`` 的单位，归属在
         ``Sining.UDropGroupDataComponent`` 里：``IsTeam`` 或 ``OwnerId`` 是我的
         才捡。实测走到 1~2m 内客户端会自动把东西收进背包，不需要点击；
-        站 20 秒还没进包就先跳过，过一分钟再试。
+        导航继续靠到 1m 内；靠近及等待总计 20 秒仍未消失就跳过，一分钟后再试。
         """
         with self._state_lock:
             if (not self._farm_loot_drops or snapshot is None
@@ -6381,6 +7205,11 @@ class FeatureSession:
         from tools.live_pathing import step_move_toward
 
         scene = int(getattr(snapshot, "scene_address", 0) or 0)
+        if scene != self._loot_scene:
+            self._loot_eligible.clear()
+            self._loot_skip.clear()
+            self._loot_hold_unit = 0
+            self._loot_move_at = 0.0
         hero_unit_id = 0
         drops: dict[int, dict[str, Any]] = {}
         for _row, fields in parsed_entities(snapshot.entities):
@@ -6394,7 +7223,7 @@ class FeatureSession:
             if unit_id:
                 drops[unit_id] = fields
         if self._loot_hold_unit and self._loot_hold_unit not in drops:
-            self._log("拾取", "掉落盒已收进背包")
+            self._log("拾取", f"PID {self.pid} 掉落盒已离开场景列表，结束拾取检查")
             self._loot_hold_unit = 0
         if not hero_unit_id or not drops:
             self._loot_hold_unit = 0
@@ -6418,7 +7247,7 @@ class FeatureSession:
                     if until > now}
             self._loot_skip = skip
         best: tuple[float, int] | None = None
-        for unit_id in eligible:
+        for unit_id in eligible.intersection(drops):
             if unit_id in skip:
                 continue
             distance = unit_distance(player, drops[unit_id].get("position"))
@@ -6431,32 +7260,43 @@ class FeatureSession:
             return False
         distance, unit_id = best
         position = drops[unit_id].get("position")
+        new_target = self._loot_hold_unit != unit_id
+        if new_target:
+            self._loot_hold_unit = unit_id
+            self._loot_hold_until = now + FARM_LOOT_HOLD_SECONDS
+            self._loot_move_at = 0.0
+        elif now > self._loot_hold_until:
+            self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
+            self._loot_hold_unit = 0
+            self._log("拾取", f"PID {self.pid} 靠近或自动拾取超时，暂时跳过掉落盒")
+            return False
         if distance <= FARM_LOOT_STOP_DISTANCE:
-            if self._loot_hold_unit != unit_id:
-                self._loot_hold_unit = unit_id
-                self._loot_hold_until = now + FARM_LOOT_HOLD_SECONDS
-                self._log("拾取", f"已走到掉落盒旁（{distance:.1f}m），等自动进包")
-            elif now > self._loot_hold_until:
-                self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
-                self._loot_hold_unit = 0
-                self._log("拾取", "等自动拾取超时，先去挂机")
-                return False
+            if new_target:
+                self._log("拾取", f"PID {self.pid} 已走到掉落盒旁（{distance:.1f}m），等自动进包")
             return True
+        if now < self._loot_move_at:
+            return True
+        self._loot_move_at = now + 0.8
         try:
-            self._farm_action(step_move_toward, pm, bridge, scene, hero, player,
+            result = self._farm_action(step_move_toward, pm, bridge, scene, hero, player,
                               (float(position[0]), float(position[2])),
-                              stop_distance=FARM_LOOT_STOP_DISTANCE,
+                              # 预留客户端停止和导航格吸附误差，避免停在拾取范围外
+                              # 后每次只规划不足半米的路径，永远够不到拾取范围。
+                              stop_distance=0.3,
                               max_chunk=20.0, require_path=True,
                               recovery_search=True, unstick=4.0, continuous=True)
+            if not result.get("moved"):
+                raise RuntimeError(str(result.get("reason") or "移动未确认"))
         except _FarmDodgePriority:
             raise
         except Exception as exc:  # noqa: BLE001 — 走不过去就先跳过这个盒子
             self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
-            self._log("拾取", f"走向掉落盒失败：{exc}")
+            self._loot_hold_unit = 0
+            self._log("拾取", f"PID {self.pid} 走向掉落盒失败：{exc}")
             return False
         if now - self._loot_log_at >= 10.0:
             self._loot_log_at = now
-            self._log("拾取", f"前往掉落盒（{distance:.0f}m，自己的/队伍共享）")
+            self._log("拾取", f"PID {self.pid} 前往掉落盒（{distance:.1f}m，自己的/队伍共享）")
         return True
 
     # ── 自动交易（收货模式）──────────────────────────────────────────────
@@ -7026,14 +7866,12 @@ class FeatureSession:
             range_value = min(range_value, 3.0)
         with self._state_lock:
             map_id = int(self._map_id or 0)
-        boss_ids = _farm_boss_config_ids(map_id) if map_id else frozenset()
         elite_unit_ids: set[int] = set()
         monsters: list[tuple[dict[str, Any], dict[str, Any], float]] = []
         for row, fields in parsed_entities(snapshot.entities):
             if fields.get("config_type") != 3 or fields.get("is_dead") or fields.get("is_disposed"):
                 continue
-            if dungeon is None and (int(fields.get("config_id") or 0) in boss_ids
-                    or self._is_farm_elite(pm, fields, name=str(row.get("name") or ""))):
+            if dungeon is None and self._is_farm_elite(pm, fields, name=str(row.get("name") or "")):
                 elite_unit_ids.add(int(fields.get("unit_id") or 0))
                 if self._auto_farm_elite_mode == "fight":
                     fields = self._farm_live_elite_fields(pm, fields, snapshot.scene_address, now)
@@ -8434,36 +9272,10 @@ class FeatureSession:
         return fields
 
     def _is_farm_elite(self, pm: Any, fields: dict[str, Any], *, name: str = "") -> bool:
-        """只用明确的精英配置、已确认首领完整名称与生命阈值识别。"""
-        from tools.live_combat import is_elite_config, read_unit_health
-        from tools.guaji_items import is_guaji_unit_config
+        """按当前客户端 MonsterType 属性识别精英/Boss。"""
+        from tools.live_combat import is_live_elite
 
-        config_id = int(fields.get("config_id") or 0)
-        # 心镜召唤怪始终走普通怪名称过滤；不能由高血量或旧缓存升为精英。
-        if is_guaji_unit_config(config_id):
-            return False
-        if is_elite_config(config_id):
-            return True
-        try:
-            if _farm_skill_catalog().is_boss_or_elite(
-                    config_id,
-                    names=(name, fields.get("unit_name"), fields.get("config_name"))):
-                return True
-        except (OSError, ValueError, TypeError):
-            pass
-        cached = self._auto_farm_elite_hp.get(config_id)
-        if cached is not None:
-            return cached
-        try:
-            unit_address = int(str(fields.get("unit_address")), 0)
-        except (TypeError, ValueError):
-            return False
-        health = read_unit_health(pm, unit_address) if unit_address else None
-        if not health or health[1] <= 0:
-            return False
-        verdict = bool(health and health[1] >= FARM_ELITE_HP)
-        self._auto_farm_elite_hp[config_id] = verdict
-        return verdict
+        return is_live_elite(pm, fields)
 
     def _capture_farm_boss_skills(self, pm: Any, scene: int, player: tuple, targets: list) -> None:
         """只读扫描附近精英的施法消息和攻击动作，不控制角色。"""
@@ -9410,6 +10222,8 @@ class FeatureSession:
                 self._phase = SessionPhase.READY
             if self._phase in (SessionPhase.WAITING_ROLE, SessionPhase.INITIALIZING):
                 self._phase = SessionPhase.READY
+        if previous and previous != new_map and self._bigmap_mark_map == previous:
+            self._submit("points", "清除旧地图标注", lambda: self._clear_bigmap_annotations(previous))
         # 资源名已知时立即缓存碰撞范围；未知则留到瞬移前按需读取。
         if self._map_resource_name and self._map_bounds is None:
             self._map_bounds = self._bounds_for_resource(self._map_resource_name)
@@ -9519,12 +10333,6 @@ class FeatureSession:
                     raise RuntimeError("会话正在关闭")
                 if self._trading_worker is not None and self._trading_worker.is_alive():
                     raise RuntimeError("交易行查询正在进行")
-                if (self._sweep_diagnostic_only and self._sweep_thread is not None
-                        and self._sweep_thread.is_alive()):
-                    raise RuntimeError("串行诊断运行中，请先结束诊断再操作交易行")
-                if (name not in ("交易行搜索", "交易行全页搜索") and self._sweep_thread is not None
-                        and self._sweep_thread.is_alive() and not self._sweep_stop.is_set()):
-                    raise RuntimeError("扫货运行中，请先关闭扫货再手动操作交易行")
                 self._trading_worker = threading.Thread(
                     target=self._run_trading_operation, args=(name, fn),
                     name=f"xyjz-trading-{self.pid}", daemon=True,
@@ -9959,6 +10767,17 @@ class FeatureSession:
         }
 
     def _summary(self, name: str, result: dict[str, Any]) -> str:
+        if name == "大地图标注":
+            if result.get("empty"):
+                return "当前地图没有已采集的怪物簇、矿点或门点"
+            counts = (f"怪物簇 {result.get('monster', 0)}、矿点 {result.get('mineral', 0)}、"
+                      f"绿门 {result.get('green_gate', 0)}、蓝门 {result.get('blue_gate', 0)}")
+            if result.get("other_gate"):
+                counts += f"、其他门 {result['other_gate']}"
+            omitted = int(result.get("omitted") or 0)
+            return f"已标注：{counts}" + (f"（另有 {omitted} 个超过显示上限）" if omitted else "")
+        if name in ("清除地图标注", "清除旧地图标注"):
+            return "已清除采集点标注" if result.get("cleared") else "没有需要清除的采集点标注"
         if name == "交易行购买":
             return f"购买回执：{result.get('name', '')}，请求 {result.get('requested_count', 0)}，成功 {result.get('bought_count', 0)}"
         if name == "大地图瞬移" and result.get("height_source"):

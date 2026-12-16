@@ -1,7 +1,8 @@
 """野矿与会话的适配：沿用客户端寻路、坐骑、反击和共享保障。"""
 import math
 
-from app.core.session import SessionPhase, FARM_WAYPOINT_PREFETCH_DISTANCE
+from app.core.session import (SessionPhase, FARM_MOUNT_TICK_INTERVAL,
+                              FARM_MOUNT_WANDER_DISTANCE, FARM_WAYPOINT_PREFETCH_DISTANCE)
 from tools.live_combat import parsed_entities
 from tools.mail_object_reader import _read, _read_i64, _read_ptr
 from tools.mining_catalog import mineral_categories, mineral_route
@@ -22,6 +23,7 @@ class SessionMiningIO:
         self.categories = mineral_categories()
         self.by_config = {cid: name for name, ids in self.categories.items() for cid in ids}
         self.mount = FarmMount(host._pm, host._bridge, host._stop, self.log)
+        self.mount_at = 0.0
         self.was_countering = False
 
     def allowed(self):
@@ -73,7 +75,7 @@ class SessionMiningIO:
         return dict(scene=scene, hero=hero, hero_id=hero_id, position=h._position,
                     map_id=int(context["map_id"]), line=int(context.get("line") or 0),
                     alive=dead == b"\x00", bag_free=bag_free, harvest=harvest,
-                    snapshot=snapshot, guard=guard, observed_at=now)
+                    snapshot=snapshot, guard=guard, observed_at=snapshot.observed_at)
 
     def observe(self, point, frame):
         mine = None
@@ -113,7 +115,7 @@ class SessionMiningIO:
     def halt(self, *, force=False):
         route = self.route
         self.invalidate_route()
-        if not route or self.host._stop.is_set():
+        if (not route and not force) or self.host._stop.is_set():
             return
         if not force:
             self.allowed()
@@ -164,9 +166,17 @@ class SessionMiningIO:
         from tools.live_pathing import step_move_toward, resolve_move_manager, move_command_accepted, reset_scene_cache
         h, player, scene, hero = self.host, frame["position"], frame["scene"], frame["hero"]
         remaining = math.hypot(target[0] - player[0], target[2] - player[2])
-        if remaining > 45 or self.mount.pending:
+        if self.mount.pending:
             self.mount.tick(scene, hero, now)
             if self.mount.pending:
+                # 旧的客户端移动命令仍会持续执行；停止一次以免走动打断上马读条。
+                self.halt(force=True)
+                return "moving"
+        elif remaining > FARM_MOUNT_WANDER_DISTANCE and now >= self.mount_at:
+            self.mount_at = now + FARM_MOUNT_TICK_INTERVAL
+            self.mount.tick(scene, hero, now)
+            if self.mount.pending:
+                self.halt(force=True)
                 return "moving"
         state = self.route
         if state:

@@ -4,7 +4,7 @@
 
 #define XYJZ_BRIDGE_MAGIC 0x5A4A5958u
 #define XYJZ_BRIDGE_PROTOCOL_VERSION 10u
-#define XYJZ_BRIDGE_BUILD_ID 2026121502u
+#define XYJZ_BRIDGE_BUILD_ID 2026121606u
 #define XYJZ_PACKET_MAX_PAYLOAD 8192u
 #define XYJZ_PACKET_EVENT_CAPACITY 512u
 
@@ -42,6 +42,13 @@ enum XyjzBridgeCommand : uint32_t {
   XYJZ_CMD_PAUSE_AUTO_ATTACK = 1u << 29,
   XYJZ_CMD_DUNGEON_DOOR = 1u << 30,
   XYJZ_CMD_TRADING_BUY = 1u << 31,
+  // Capability bits are fully allocated; these commands are gated by BUILD_ID.
+  XYJZ_CMD_UI_STATE = 33,
+  XYJZ_CMD_UI_LOGIN = 34,
+  XYJZ_CMD_UI_CLOSE_NOTICE = 35,
+  XYJZ_CMD_UI_SELECT_ROLE = 36,
+  XYJZ_CMD_UI_OPEN_LOGIN = 37,
+  XYJZ_CMD_UI_START_GAME = 38,
 };
 
 enum XyjzBridgeStatus : int32_t {

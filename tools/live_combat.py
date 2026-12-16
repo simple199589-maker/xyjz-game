@@ -295,6 +295,80 @@ def is_player_unit(fields: dict[str, Any]) -> bool:
 
 PROPERTY_CUR_HP = 11012
 PROPERTY_MAX_HP = 11011
+PROPERTY_MONSTER_TYPE = 12081
+ELITE_MONSTER_TYPES = frozenset({2, 3})  # Sining.MonsterType.Elite / Boss
+
+
+def _read_monster_type(pm: Any, dictionary: int, *, config: bool) -> int | None:
+    """读取 int→int/long 属性；零值与读取失败严格区分。"""
+    import struct
+    from tools.mail_object_reader import _read, _read_i32, _read_ptr
+
+    if not dictionary:
+        return None
+    entries = _read_ptr(pm, dictionary + 24)
+    count = _read_i32(pm, dictionary + 32)
+    length = _read_i32(pm, entries + 24) if entries else None
+    if count is None or length is None or not 0 <= count <= length <= 4096:
+        return None
+    stride = 16 if config else 24
+    raw = _read(pm, entries + 32, count * stride)
+    if raw is None or len(raw) != count * stride:
+        return None
+    for offset in range(0, len(raw), stride):
+        hash_code, _, key = struct.unpack_from('<iii', raw, offset)
+        if hash_code >= 0 and key == PROPERTY_MONSTER_TYPE:
+            value = struct.unpack_from('<i' if config else '<q', raw,
+                                       offset + (12 if config else 16))[0]
+            return value if 0 <= value <= 7 else None
+    return None
+
+
+def read_config_monster_type(pm: Any, config_address: int) -> int | None:
+    """已校验 UnitConfig 的 Attr+40；不使用旧离线配置编号推断。"""
+    from tools.mail_object_reader import _read_ptr
+
+    try:
+        return _read_monster_type(pm, _read_ptr(pm, config_address + 40), config=True)
+    except Exception:
+        return None
+
+
+def read_unit_monster_type(pm: Any, unit_address: int) -> int | None:
+    """当前单位真实分类；实时属性缺失时读取该单位的当前客户端配置。"""
+    from tools.mail_object_reader import _read_ptr
+    from tools.task_live_reader import il2cpp_class_name
+
+    if not unit_address:
+        return None
+    try:
+        if il2cpp_class_name(pm, _read_ptr(pm, unit_address)) != 'Sining.Unit':
+            return None
+        component = find_properties_component(pm, unit_address)
+        if component:
+            value = _read_monster_type(pm, _read_ptr(pm, component + 80), config=False)
+            if value is not None:
+                return value
+        config = _read_ptr(pm, unit_address + 192)
+        if config and il2cpp_class_name(pm, _read_ptr(pm, config)) == 'Sining.UnitConfig':
+            return read_config_monster_type(pm, config)
+    except Exception:
+        pass
+    return None
+
+
+def is_live_elite(pm: Any, fields: dict[str, Any]) -> bool:
+    """仅精英(2)和 Boss(3)取得精英候选资格；未知、经验怪均不补判。"""
+    monster_type = fields.get('monster_type')
+    if monster_type is None:
+        try:
+            address = int(str(fields.get('unit_address') or '0'), 0)
+        except (TypeError, ValueError):
+            return False
+        monster_type = read_unit_monster_type(pm, address)
+    return type(monster_type) is int and monster_type in ELITE_MONSTER_TYPES
+
+
 # Unit 地址 → UPropertiesComponent 地址；按进程隔离，单位回收时校验父指针后失效。
 _PROPERTIES_CACHE: dict[tuple[int, int], int] = {}
 

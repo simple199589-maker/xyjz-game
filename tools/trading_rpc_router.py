@@ -46,6 +46,9 @@ class TradingRpcRouter:
         self._failure = None
         self._owns_capture = False
         self._release_when_idle = False
+        # Background tasks borrow one listener.  Never stop a healthy capture
+        # merely because a second task starts or because one task exits.
+        self._capture_leases = 0
         self._stop = threading.Event()
         self._diag_lock = threading.Lock()
         self._diag_sent = {}
@@ -154,34 +157,48 @@ class TradingRpcRouter:
                 self._stop.clear()
 
     def restart_for_sweep(self) -> bool:
-        """Renew capture between runs without discarding any in-flight RPC."""
+        """Acquire one lease on the shared response listener."""
         with self._send_lock:
+            failed = False
             with self._lock:
                 if self._closed:
                     raise RuntimeError('交易行监听已关闭')
-                if self._pending:
-                    self._release_when_idle = False
-                    return False  # A manual search just started; share its live listener.
-            self._stop_listener()
-            with self._lock:
-                recovered = self._start(recover_stale=True)
+                self._capture_leases += 1
                 self._release_when_idle = False
-                return bool(recovered)
+            try:
+                # _start is a no-op when a manual query or another task already
+                # owns a healthy listener, so all concurrent RPCs share it.
+                self._start(recover_stale=True)
+            except Exception:
+                failed = True
+                raise
+            finally:
+                if failed:
+                    with self._lock:
+                        self._capture_leases = max(0, self._capture_leases - 1)
+            return True
 
     def release_for_sweep(self) -> None:
-        """Turn off capture now, or as soon as any concurrent manual RPC finishes."""
+        """Release one task lease; stop capture only after the final lease."""
+        stop_now = False
         with self._send_lock:
             with self._lock:
                 if self._closed:
                     return
-                self._release_when_idle = True
-                if self._pending:
+                if self._capture_leases <= 0:
                     return
-            self._stop_listener()
+                self._capture_leases -= 1
+                if self._capture_leases:
+                    return
+                self._release_when_idle = True
+                stop_now = not self._pending
+            if stop_now:
+                self._stop_listener()
 
     def _release_idle_capture(self):
         def ready():
-            return self._release_when_idle and not (self._closed or self._pending) and self._owns_capture
+            return (self._capture_leases == 0 and self._release_when_idle
+                    and not (self._closed or self._pending) and self._owns_capture)
 
         with self._lock:
             if not ready():

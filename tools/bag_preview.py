@@ -91,10 +91,10 @@ def _layout(bridge: Any, name: str, expected: dict[str, int]) -> int:
 
 class BagReader:
     """同一连接复用反射和配置；每次仍重读装备词条及锁定状态。"""
-    def __init__(self, pm: Any, bridge: Any) -> None:
+    def __init__(self, pm: Any, bridge: Any, *, reflection: str | None = None) -> None:
         self.pm = pm
         self.bridge = bridge
-        self.layout = layout_from_reflection(bridge.task_reflect())
+        self.layout = layout_from_reflection(reflection if reflection is not None else bridge.task_reflect())
         _layout(bridge, 'Sining.Scene', {'SceneEntitiesDict': 96, '<HeroUnit>k__BackingField': 104})
         _layout(bridge, 'Sining.Unit', {'Id': 16, '<IsDisposed>k__BackingField': 32,
                                       'scene': 56, '<UnitName>k__BackingField': 112,
@@ -112,6 +112,22 @@ class BagReader:
             _layout(bridge, 'Sining.ItemEquipProperItem', {'<Config>k__BackingField': 88}),
             _layout(bridge, 'Sining.NumericConfig', {'<Id>k__BackingField': 16, '<LanguageFlag>k__BackingField': 40}),
         )
+        # Equip.UnblockingState 是客户端封印状态；字段名/偏移以当前运行时反射为准。
+        # 旧版桥或反射缺字段时保留 None，调用方必须按“状态未知”处理。
+        self.equip_seal_offset: int | None = None
+        try:
+            equip_data = json.loads(bridge.reflect_class('Sining.Equip'))
+            for field in equip_data.get('fields') or ():
+                name = str(field.get('name') or '').strip()
+                if name.startswith('<') and '>k__BackingField' in name:
+                    name = name[1:name.index('>')]
+                if name == 'UnblockingState' and not field.get('static'):
+                    offset = int(field.get('offset') or -1)
+                    if 0 <= offset <= 0x400:
+                        self.equip_seal_offset = offset
+                    break
+        except (AttributeError, RuntimeError, ValueError, TypeError, json.JSONDecodeError):
+            pass
         self._names: dict[int, str] | None = None
         self._numeric_names: dict[tuple[int, int], str] = {}
 
@@ -186,6 +202,11 @@ def inspect_bag(pm: Any, bridge: Any, scene: int, keep: tuple[str, ...] = DEFAUL
             raise RuntimeError(f'背包第 {slot + 1} 格装备信息不完整')
         attrs = []
         error = ''
+        sealed = None
+        if reader.equip_seal_offset is not None:
+            seal_state = _read_i32(pm, equip + reader.equip_seal_offset)
+            if seal_state in (0, 1, 2, 3):
+                sealed = seal_state in (1, 2)
         try:
             if _read_ptr(pm, equip) != equip_class:
                 raise RuntimeError('装备对象无效')
@@ -205,12 +226,64 @@ def inspect_bag(pm: Any, bridge: Any, scene: int, keep: tuple[str, ...] = DEFAUL
         matched = match_keep_attributes(attrs, keep)
         result.append({'slot': slot + 1, 'item_id': item_id, 'item_address': item, 'config_id': cid,
                        'name': names.get(cid) or '', 'quality': quality, 'locked': locked == b'\x01',
-                       'attributes': attrs, 'matched': matched,
+                       'sealed': sealed, 'attributes': attrs, 'matched': matched,
                        'decision': '待检查' if error else ('保留' if matched or locked == b'\x01' else '未匹配'),
                        'error': error})
     if (not _valid_game_scene(pm, scene, layout) or _read_ptr(pm, bags[0] + 96) != listing
             or _list_pointers(pm, listing, 600) != items):
         raise RuntimeError('读取期间场景或背包已变化')
+    return result
+
+
+def read_bag_inventory(pm: Any, bridge: Any, scene: int, *, reader: "BagReader | None" = None) -> list[dict[str, Any]]:
+    """读取背包内所有商品的 ID、配置 ID、数量和锁定标记，并验证快照未变化。"""
+    import struct
+    from tools.task_live_reader import _valid_game_scene
+
+    reader = reader or BagReader(pm, bridge)
+    if reader.pm is not pm or reader.bridge is not bridge:
+        raise ValueError("读取器与进程连接不匹配")
+    if not _valid_game_scene(pm, scene, reader.layout):
+        raise RuntimeError("场景不可用或已切换")
+    item_class = reader.classes[0]
+    component = find_scene_component(pm, scene, "Sining.ContainerComponent")
+    dictionary = _read_ptr(pm, component + 88) if component else 0
+    entries = _read_ptr(pm, dictionary + 24) if dictionary else 0
+    count = _read_i32(pm, dictionary + 32) if dictionary else None
+    length = _read_i64(pm, entries + 24) if entries else None
+    if count is None or length is None or not 0 <= count <= length <= 4096:
+        raise RuntimeError("背包容器不可读取")
+    raw = _read(pm, entries + 32, count * 24) if count else b""
+    if raw is None or len(raw) != count * 24:
+        raise RuntimeError("背包容器读取不完整")
+    bags = [struct.unpack_from("<Q", raw, i * 24 + 16)[0] for i in range(count)
+            if struct.unpack_from("<i", raw, i * 24)[0] >= 0
+            and struct.unpack_from("<q", raw, i * 24 + 8)[0] == 1]
+    if len(bags) != 1 or bags[0] < 0x10000:
+        raise RuntimeError("背包容器未就绪")
+    bag = bags[0]
+    listing = _read_ptr(pm, bag + 96)
+    items = _list_pointers(pm, listing, 600)
+    result = []
+    for slot, item in enumerate(items):
+        if not item:
+            continue
+        if _read_ptr(pm, item) != item_class:
+            raise RuntimeError(f"背包第 {slot + 1} 格对象无效")
+        item_id = _read_i64(pm, item + 16)
+        config_id = _read_i32(pm, item + 84)
+        item_count = _read_i32(pm, item + 88)
+        locked = _read(pm, item + 144, 1)
+        if not item_id or item_id <= 0 or not config_id or config_id <= 0 or not item_count or item_count <= 0:
+            raise RuntimeError(f"背包第 {slot + 1} 格商品信息不完整")
+        if locked not in (b"\x00", b"\x01"):
+            raise RuntimeError(f"背包第 {slot + 1} 格锁定状态不可读取")
+        result.append({"slot": slot + 1, "item_id": item_id, "config_id": config_id,
+                       "name": reader.names.get(config_id, ""), "count": item_count,
+                       "locked": locked == b"\x01"})
+    if (not _valid_game_scene(pm, scene, reader.layout) or _read_ptr(pm, bag + 96) != listing
+            or _list_pointers(pm, listing, 600) != items):
+        raise RuntimeError("读取期间场景或背包已变化")
     return result
 
 

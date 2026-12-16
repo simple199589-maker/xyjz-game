@@ -3923,6 +3923,728 @@ static bool DoorBool(void* boxed) {
   __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// ── 登录 / 公告 / 选角 UI 控制 ───────────────────────────────────────────
+// Current UI layout is tied to the 2026121601 client. These commands are gated by
+// bridge build ID so stale DLLs cannot interpret a changed component layout.
+static bool ReadManagedStringLayout(void* managed_string, int32_t* length,
+                                    const wchar_t** chars) {
+  __try {
+    *length = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(managed_string) + 16);
+    *chars = reinterpret_cast<const wchar_t*>(static_cast<uint8_t*>(managed_string) + 20);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+static std::string ReadManagedUtf8(void* managed_string, size_t max_chars = 4096) {
+  if (!managed_string) return {};
+  int32_t length = 0;
+  const wchar_t* chars = nullptr;
+  if (!ReadManagedStringLayout(managed_string, &length, &chars)) return {};
+  if (length <= 0 || !chars) return {};
+  const int32_t limited = static_cast<int32_t>(
+      static_cast<size_t>(length) < max_chars ? static_cast<size_t>(length) : max_chars);
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, chars, limited, nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string output(static_cast<size_t>(needed), '\0');
+  if (!WideCharToMultiByte(CP_UTF8, 0, chars, limited, &output[0], needed, nullptr, nullptr)) {
+    return {};
+  }
+  return output;
+}
+
+static bool ReadPointerField(void* object, size_t offset, void** value) {
+  if (!object || !value) return false;
+  __try {
+    *value = *reinterpret_cast<void**>(static_cast<uint8_t*>(object) + offset);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    *value = nullptr;
+    return false;
+  }
+}
+
+static bool ReadPointerArrayValue(void** values, int32_t index, void** value) {
+  if (!values || index < 0 || !value) return false;
+  __try {
+    *value = values[index];
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    *value = nullptr;
+    return false;
+  }
+}
+
+static void AppendJsonEscaped(std::string* output, const std::string& value) {
+  if (!output) return;
+  for (unsigned char ch : value) {
+    switch (ch) {
+      case '"': output->append("\\\""); break;
+      case '\\': output->append("\\\\"); break;
+      case '\b': output->append("\\b"); break;
+      case '\f': output->append("\\f"); break;
+      case '\n': output->append("\\n"); break;
+      case '\r': output->append("\\r"); break;
+      case '\t': output->append("\\t"); break;
+      default:
+        if (ch < 0x20) {
+          char escaped[8] = {};
+          sprintf_s(escaped, sizeof(escaped), "\\u%04X", static_cast<unsigned>(ch));
+          output->append(escaped);
+        } else {
+          output->push_back(static_cast<char>(ch));
+        }
+    }
+  }
+}
+
+static std::string StripFairyMarkup(const std::string& value) {
+  std::string output;
+  output.reserve(value.size());
+  for (size_t index = 0; index < value.size();) {
+    if (value[index] == '[') {
+      const size_t close = value.find(']', index + 1);
+      if (close != std::string::npos) {
+        index = close + 1;
+        continue;
+      }
+    }
+    output.push_back(value[index++]);
+  }
+  return output;
+}
+
+static bool UINodeLive(Il2CppApi* api, void* node, bool* ok) {
+  if (!api || !node || !ok || !*ok) return false;
+  void* klass = ReadObjectClass(node);
+  void* visible_method = FindMethod(api, klass, "get_visible", 0);
+  if (visible_method && !DoorBool(DoorInvoke(api, visible_method, node, nullptr, ok))) return false;
+  void* stage_method = FindMethod(api, klass, "get_onStage", 0);
+  if (stage_method && !DoorBool(DoorInvoke(api, stage_method, node, nullptr, ok))) return false;
+  return *ok;
+}
+
+static void* GetUISceneByName(Il2CppApi* api, void* domain, const char* scene_name,
+                              void** ui_root, bool* ok) {
+  if (ui_root) *ui_root = nullptr;
+  if (!api || !domain || !scene_name || !ok || !*ok || !api->string_new) return nullptr;
+  void* ui_class = FindRuntimeClass(api, domain, "UIComponent", "Sining");
+  void* instance = ui_class
+      ? DoorInvoke(api, FindMethod(api, ui_class, "get_Instance", 0), nullptr, nullptr, ok)
+      : nullptr;
+  void* name = instance ? api->string_new(scene_name) : nullptr;
+  void* lookup = instance ? FindMethod(api, ui_class, "GetUISceneByName", 1) : nullptr;
+  void* args[] = {name};
+  void* scene = lookup ? DoorInvoke(api, lookup, instance, args, ok) : nullptr;
+  if (!*ok || !scene) return nullptr;
+  void* root = DoorInvoke(api, FindMethod(api, ReadObjectClass(scene), "GetUIRoot", 0),
+                          scene, nullptr, ok);
+  if (!*ok || !root || !UINodeLive(api, root, ok)) return nullptr;
+  if (ui_root) *ui_root = root;
+  return scene;
+}
+
+static std::string ReadUIText(Il2CppApi* api, void* text_node, bool* ok) {
+  if (!api || !text_node || !ok || !*ok) return {};
+  void* text = DoorInvoke(api, FindMethod(api, ReadObjectClass(text_node), "get_text", 0),
+                          text_node, nullptr, ok);
+  return *ok ? ReadManagedUtf8(text) : std::string();
+}
+
+struct UIRoleRow {
+  void* object = nullptr;
+  int64_t role_id = 0;
+  int32_t sex = 0;
+  int32_t vitality = 0;
+  int32_t realm = 0;
+  int32_t icon = 0;
+  int32_t icon_frame = 0;
+  bool to_be_delete = false;
+  std::string name;
+};
+
+struct RawUIRoleRow {
+  void* name_string = nullptr;
+  int64_t role_id = 0;
+  int32_t sex = 0;
+  int32_t vitality = 0;
+  int32_t realm = 0;
+  int32_t icon = 0;
+  int32_t icon_frame = 0;
+  bool to_be_delete = false;
+};
+
+struct UIRoleSnapshot {
+  std::vector<UIRoleRow> roles;
+  std::vector<void*> role_items;
+  void* selected = nullptr;
+  size_t selected_index = static_cast<size_t>(-1);
+};
+
+static bool ReadManagedList(Il2CppApi* api, void* list, void*** values,
+                            int32_t* count, void* expected_class) {
+  if (!api || !list || !values || !count) return false;
+  __try {
+    void* items = *reinterpret_cast<void**>(static_cast<uint8_t*>(list) + 16);
+    const int32_t size = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(list) + 24);
+    if (!items || size < 0 || size > 64) return false;
+    if (expected_class && ReadObjectClass(list) != expected_class) return false;
+    *values = reinterpret_cast<void**>(static_cast<uint8_t*>(items) + 32);
+    *count = size;
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+static bool ReadRawRoleRow(void* role, void* role_class, RawUIRoleRow* row) {
+  if (!role || !role_class || !row) return false;
+  __try {
+    if (ReadObjectClass(role) != role_class) return false;
+    row->role_id = *reinterpret_cast<int64_t*>(static_cast<uint8_t*>(role) + 16);
+    row->name_string = *reinterpret_cast<void**>(static_cast<uint8_t*>(role) + 80);
+    row->sex = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(role) + 88);
+    row->vitality = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(role) + 92);
+    row->realm = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(role) + 96);
+    row->icon = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(role) + 100);
+    row->icon_frame = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(role) + 104);
+    row->to_be_delete = *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(role) + 108) != 0;
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+static bool ReadRoleSnapshot(Il2CppApi* api, void* domain, void* scene,
+                             UIRoleSnapshot* snapshot) {
+  if (!api || !domain || !scene || !snapshot) return false;
+  void* role_class = FindRuntimeClass(api, domain, "GameRoleItem", "Sining");
+  void* item_class = FindRuntimeClass(api, domain, "UI_create_role_item", "z_UISelectRole");
+  if (!role_class) return false;
+  void* role_list = nullptr;
+  void* item_list = nullptr;
+  if (!ReadPointerField(scene, 160, &role_list) ||
+      !ReadPointerField(scene, 152, &item_list) ||
+      !ReadPointerField(scene, 168, &snapshot->selected)) return false;
+  void** role_values = nullptr;
+  int32_t role_count = 0;
+  if (!ReadManagedList(api, role_list, &role_values, &role_count, nullptr)) return false;
+  void** item_values = nullptr;
+  int32_t item_count = 0;
+  if (item_list && !ReadManagedList(api, item_list, &item_values, &item_count, nullptr)) {
+    item_count = 0;
+  }
+  snapshot->roles.reserve(static_cast<size_t>(role_count));
+  snapshot->role_items.reserve(static_cast<size_t>(role_count));
+  for (int32_t index = 0; index < role_count; ++index) {
+    void* role = nullptr;
+    UIRoleRow row;
+    if (!ReadPointerArrayValue(role_values, index, &role)) continue;
+    RawUIRoleRow raw;
+    if (!ReadRawRoleRow(role, role_class, &raw)) continue;
+    row.object = role;
+    row.role_id = raw.role_id;
+    row.name = ReadManagedUtf8(raw.name_string);
+    row.sex = raw.sex;
+    row.vitality = raw.vitality;
+    row.realm = raw.realm;
+    row.icon = raw.icon;
+    row.icon_frame = raw.icon_frame;
+    row.to_be_delete = raw.to_be_delete;
+    if (role == snapshot->selected) snapshot->selected_index = snapshot->roles.size();
+    snapshot->roles.push_back(std::move(row));
+    void* item = nullptr;
+    if (item_class && index < item_count) ReadPointerArrayValue(item_values, index, &item);
+    snapshot->role_items.push_back(item);
+  }
+  return true;
+}
+
+static const char* DetectUIStage(Il2CppApi* api, void* domain, void** notice_scene,
+                                 void** role_scene, bool* ok) {
+  if (notice_scene) *notice_scene = nullptr;
+  if (role_scene) *role_scene = nullptr;
+  void* notice = GetUISceneByName(api, domain, "UIGameNoticeScene", nullptr, ok);
+  if (*ok && notice) {
+    if (notice_scene) *notice_scene = notice;
+    return "notice";
+  }
+  void* roles = GetUISceneByName(api, domain, "UISelectRoleScene", nullptr, ok);
+  if (*ok && roles) {
+    if (role_scene) *role_scene = roles;
+    return "role_select";
+  }
+  void* login = GetUISceneByName(api, domain, "UILoginGameSceneByUserName", nullptr, ok);
+  if (*ok && login) return "login";
+  void* server = GetUISceneByName(api, domain, "UISelectGameServerScene", nullptr, ok);
+  if (*ok && server) return "server_select";
+  // UILoginMainScene hosts both the illustrated title page (注册/登录) and
+  // the post-login server list (区服/开始游戏) in one root component. Read
+  // which exclusive button is live instead of guessing from the scene name.
+  void* main_root = nullptr;
+  void* title = GetUISceneByName(api, domain, "UILoginMainScene", &main_root, ok);
+  if (*ok && title && main_root) {
+    void* login_button = nullptr;
+    void* start_button = nullptr;
+    if (ReadPointerField(main_root, 640, &login_button) &&
+        ReadPointerField(main_root, 696, &start_button)) {
+      const bool login_live = UINodeLive(api, login_button, ok);
+      const bool start_live = *ok && UINodeLive(api, start_button, ok);
+      if (login_live) return "title";
+      if (start_live) return "server_select";
+    }
+  }
+  // UI scenes above are absent on the title screen and during normal gameplay.
+  // GameApp.IsEnterMainGame (+9) distinguishes those states; treating every
+  // unmatched frame as "game" made the title screen look entered before login.
+  void* app = GetGameAppInstance(api);
+  bool entered_game = false;
+  if (app) {
+    __try {
+      entered_game = *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(app) + 9) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      entered_game = false;
+    }
+  }
+  return entered_game ? "game" : "loading";
+}
+
+static bool InvokeUIState() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui state rejected: game main thread unavailable");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SetNote("ui state unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SetNote("ui state unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* notice_scene = nullptr;
+  void* role_scene = nullptr;
+  const char* stage = DetectUIStage(&api, domain, &notice_scene, &role_scene, &ok);
+  std::string notice_title;
+  std::string notice_time;
+  if (notice_scene) {
+    void* title_node = nullptr;
+    void* time_node = nullptr;
+    ok = ReadPointerField(notice_scene, 176, &title_node) &&
+         ReadPointerField(notice_scene, 160, &time_node);
+    if (ok) notice_title = StripFairyMarkup(ReadUIText(&api, title_node, &ok));
+    if (ok) notice_time = StripFairyMarkup(ReadUIText(&api, time_node, &ok));
+  }
+  UIRoleSnapshot roles;
+  if (ok && role_scene && !ReadRoleSnapshot(&api, domain, role_scene, &roles)) ok = false;
+  if (!ok) {
+    BridgeDetachThread(api, thread);
+    SetNote("ui state: FairyGUI scene became unstable");
+    return false;
+  }
+
+  std::string title_json;
+  std::string time_json;
+  std::string selected_json;
+  AppendJsonEscaped(&title_json, notice_title);
+  AppendJsonEscaped(&time_json, notice_time);
+  if (roles.selected_index < roles.roles.size()) {
+    AppendJsonEscaped(&selected_json, roles.roles[roles.selected_index].name);
+  }
+  AppendResponse("{\"stage\":\"%s\",\"notice_title\":\"%s\","
+                 "\"notice_time\":\"%s\",\"selected_role\":\"%s\",\"roles\":[",
+                 stage, title_json.c_str(), time_json.c_str(), selected_json.c_str());
+  for (size_t index = 0; index < roles.roles.size(); ++index) {
+    const auto& row = roles.roles[index];
+    std::string name_json;
+    AppendJsonEscaped(&name_json, row.name);
+    AppendResponse("%s{\"index\":%zu,\"role_id\":%lld,\"name\":\"%s\","
+                   "\"sex\":%d,\"vitality\":%d,\"realm\":%d,\"icon\":%d,"
+                   "\"icon_frame\":%d,\"to_be_delete\":%s,\"selected\":%s}",
+                   index ? "," : "", index, static_cast<long long>(row.role_id),
+                   name_json.c_str(), row.sex, row.vitality, row.realm, row.icon,
+                   row.icon_frame, row.to_be_delete ? "true" : "false",
+                   roles.selected_index == index ? "true" : "false");
+  }
+  AppendResponse("],\"notice_visible\":%s,\"role_select_visible\":%s}",
+                 notice_scene ? "true" : "false", role_scene ? "true" : "false");
+  BridgeDetachThread(api, thread);
+  SetNote("ui state read completed");
+  return true;
+}
+
+static bool InvokeUILogin() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui login rejected: game main thread unavailable");
+    return false;
+  }
+  char credentials[192] = {};
+  CopySharedNote(credentials, sizeof(credentials));
+  SecureZeroMemory(g_shared->note, sizeof(g_shared->note));
+  char* separator = strchr(credentials, '\x1f');
+  if (!separator) {
+    SecureZeroMemory(credentials, sizeof(credentials));
+    SetNote("ui login rejected: malformed credentials payload");
+    return false;
+  }
+  *separator = '\0';
+  const char* account = credentials;
+  const char* password = separator + 1;
+  if (!*account || !*password) {
+    SecureZeroMemory(credentials, sizeof(credentials));
+    SetNote("ui login rejected: empty account or password");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SecureZeroMemory(credentials, sizeof(credentials));
+    SetNote("ui login unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SecureZeroMemory(credentials, sizeof(credentials));
+    SetNote("ui login unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* root = nullptr;
+  void* scene = GetUISceneByName(&api, domain, "UILoginGameSceneByUserName", &root, &ok);
+  void* input_class = ok ? FindRuntimeClass(&api, domain, "GTextInput", "FairyGUI") : nullptr;
+  void* user = nullptr;
+  void* secret = nullptr;
+  void* button = nullptr;
+  if (scene && root) {
+    ok = ReadPointerField(root, 576, &user) &&
+         ReadPointerField(root, 592, &secret) &&
+         ReadPointerField(root, 640, &button);
+  } else {
+    ok = false;
+  }
+  void* set_text = ok ? FindMethod(&api, input_class, "set_text", 1) : nullptr;
+  void* login_event = ok
+      ? FindMethod(&api, ReadObjectClass(scene), "OnLoginGameEvent", 1)
+      : nullptr;
+  if (!ok || !input_class || !user || !secret || !button || !set_text ||
+      !login_event || !api.string_new || !UINodeLive(&api, button, &ok)) {
+    BridgeDetachThread(api, thread);
+    SecureZeroMemory(credentials, sizeof(credentials));
+    SetNote("ui login: required controls are unavailable");
+    return false;
+  }
+  void* account_string = api.string_new(account);
+  void* password_string = api.string_new(password);
+  void* user_args[] = {account_string};
+  void* password_args[] = {password_string};
+  DoorInvoke(&api, set_text, user, user_args, &ok);
+  if (ok) DoorInvoke(&api, set_text, secret, password_args, &ok);
+  account_string = nullptr;
+  password_string = nullptr;
+  // Verify both GTextInput input widgets, whose _text field at +0x228 is authoritative.
+  std::string account_value;
+  std::string password_value;
+  if (ok) {
+    void* account_widget = nullptr;
+    void* password_widget = nullptr;
+    void* account_text = nullptr;
+    void* password_text = nullptr;
+    ok = ReadPointerField(user, 464, &account_widget) &&
+         ReadPointerField(secret, 464, &password_widget) &&
+         ReadPointerField(account_widget, 552, &account_text) &&
+         ReadPointerField(password_widget, 552, &password_text);
+    if (ok) account_value = ReadManagedUtf8(account_text);
+    if (ok) password_value = ReadManagedUtf8(password_text);
+  }
+  const size_t account_length = strlen(account);
+  const size_t password_length = strlen(password);
+  const bool filled = ok && account_value.size() == account_length &&
+      password_value.size() == password_length &&
+      memcmp(account_value.data(), account, account_length) == 0 &&
+      memcmp(password_value.data(), password, password_length) == 0;
+  SecureZeroMemory(credentials, sizeof(credentials));
+  bool clicked = false;
+  if (ok && filled) {
+    // FireClick returning normally did not reliably prove that the bound
+    // handler was reached. The reflected method is the button's concrete
+    // login handler; invoke it once with a null EventContext because the
+    // handler does not use event metadata.
+    void* event_context = nullptr;
+    void* event_args[] = {event_context};
+    DoorInvoke(&api, login_event, scene, event_args, &ok);
+    clicked = ok;
+  }
+  if (!account_value.empty()) SecureZeroMemory(&account_value[0], account_value.size());
+  if (!password_value.empty()) SecureZeroMemory(&password_value[0], password_value.size());
+  account_value.clear();
+  password_value.clear();
+  BridgeDetachThread(api, thread);
+  if (!ok || !filled) {
+    SetNote(clicked ? "ui login click dispatched" : "ui login: component fill failed");
+    return false;
+  }
+  AppendResponse("{\"stage\":\"login\",\"account_length\":%zu,"
+                 "\"password_length\":%zu,\"filled\":true,\"clicked\":%s}",
+                 account_length, password_length, clicked ? "true" : "false");
+  SetNote("ui login event dispatched");
+  return clicked;
+}
+
+static bool InvokeUIOpenLogin() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui title login rejected: game main thread unavailable");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SetNote("ui title login unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SetNote("ui title login unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* root = nullptr;
+  void* scene = GetUISceneByName(&api, domain, "UILoginMainScene", &root, &ok);
+  void* button = nullptr;
+  if (scene && root) {
+    // z_UILogin.UI_Login_Main.m_btn_login (+640). The title screen exposes
+    // 注册 and 登录 as separate buttons; invoke the login button directly so
+    // text matching and screen coordinates are unnecessary.
+    ok = ReadPointerField(root, 640, &button);
+  } else {
+    ok = false;
+  }
+  void* button_class = ok ? FindRuntimeClass(&api, domain, "GButton", "FairyGUI") : nullptr;
+  void* fire_click = ok ? FindMethod(&api, button_class, "FireClick", 2) : nullptr;
+  bool clicked = false;
+  if (ok && button && fire_click && UINodeLive(&api, button, &ok)) {
+    bool down_effect = false, click_call = true;
+    void* args[] = {&down_effect, &click_call};
+    DoorInvoke(&api, fire_click, button, args, &ok);
+    clicked = ok;
+  }
+  BridgeDetachThread(api, thread);
+  if (!clicked) {
+    SetNote(ok ? "ui title login: login button is unavailable"
+               : "ui title login: title scene is not ready");
+    return false;
+  }
+  AppendResponse("{\"stage_before\":\"title\",\"clicked\":true}");
+  SetNote("ui title login click dispatched");
+  return true;
+}
+
+static bool InvokeUIStartGame() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui start game rejected: game main thread unavailable");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SetNote("ui start game unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SetNote("ui start game unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* root = nullptr;
+  void* scene = GetUISceneByName(&api, domain, "UILoginMainScene", &root, &ok);
+  void* button = nullptr;
+  if (scene && root) {
+    // z_UILogin.UI_Login_Main.m_btn_start_game (+696), shown exclusively on
+    // the post-login server page after 登录 gives way to 开始游戏.
+    ok = ReadPointerField(root, 696, &button);
+  } else {
+    ok = false;
+  }
+  void* start_event = ok && scene
+      ? FindMethod(&api, ReadObjectClass(scene), "OnStartGameEvent", 1)
+      : nullptr;
+  bool clicked = false;
+  if (ok && button && start_event && UINodeLive(&api, button, &ok)) {
+    // Invoke the concrete handler bound to m_btn_start_game instead of
+    // relying on FairyGUI's FireClick dispatch path.
+    void* event_context = nullptr;
+    void* args[] = {event_context};
+    DoorInvoke(&api, start_event, scene, args, &ok);
+    clicked = ok;
+  }
+  BridgeDetachThread(api, thread);
+  if (!clicked) {
+    SetNote(ok ? "ui start game: start button is unavailable"
+               : "ui start game: server page is not ready");
+    return false;
+  }
+  AppendResponse("{\"stage_before\":\"server_select\",\"clicked\":true}");
+  SetNote("ui start game event dispatched");
+  return true;
+}
+
+static bool InvokeUICloseNotice() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui notice rejected: game main thread unavailable");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SetNote("ui notice unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SetNote("ui notice unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* scene = GetUISceneByName(&api, domain, "UIGameNoticeScene", nullptr, &ok);
+  void* close = nullptr;
+  void* title_node = nullptr;
+  if (scene) {
+    ok = ReadPointerField(scene, 184, &close) &&
+         ReadPointerField(scene, 176, &title_node);
+  } else {
+    ok = false;
+  }
+  std::string title = StripFairyMarkup(ReadUIText(&api, title_node, &ok));
+  void* button_class = ok ? FindRuntimeClass(&api, domain, "GButton", "FairyGUI") : nullptr;
+  void* fire_click = ok ? FindMethod(&api, button_class, "FireClick", 2) : nullptr;
+  bool clicked = false;
+  if (ok && close && fire_click) {
+    bool down_effect = false, click_call = true;
+    void* args[] = {&down_effect, &click_call};
+    DoorInvoke(&api, fire_click, close, args, &ok);
+    clicked = ok;
+  }
+  BridgeDetachThread(api, thread);
+  if (!clicked) {
+    SetNote("ui notice: close button unavailable");
+    return false;
+  }
+  std::string title_json;
+  AppendJsonEscaped(&title_json, title);
+  AppendResponse("{\"stage_before\":\"notice\",\"notice_title\":\"%s\",\"clicked\":true}",
+                 title_json.c_str());
+  SetNote("ui notice close dispatched");
+  return true;
+}
+
+static bool InvokeUISelectRole() {
+  ClearResponse();
+  if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("ui role action rejected: game main thread unavailable");
+    return false;
+  }
+  const uint32_t mode = g_shared->argument2;
+  char selector[192] = {};
+  if (mode == 0) CopySharedNote(selector, sizeof(selector));
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SecureZeroMemory(selector, sizeof(selector));
+    SetNote("ui role action unavailable: il2cpp exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SecureZeroMemory(selector, sizeof(selector));
+    SetNote("ui role action unavailable: il2cpp thread attach failed");
+    return false;
+  }
+  bool ok = true;
+  void* scene = GetUISceneByName(&api, domain, "UISelectRoleScene", nullptr, &ok);
+  UIRoleSnapshot snapshot;
+  if (!scene || !ReadRoleSnapshot(&api, domain, scene, &snapshot)) {
+    BridgeDetachThread(api, thread);
+    SecureZeroMemory(selector, sizeof(selector));
+    SetNote("ui role action: role selection scene not ready");
+    return false;
+  }
+  if (mode == 1) {
+    void* begin = FindMethod(&api, ReadObjectClass(scene), "BeginGameEvent", 0);
+    if (!begin) {
+      BridgeDetachThread(api, thread);
+      SetNote("ui enter game: BeginGameEvent unavailable");
+      return false;
+    }
+    DoorInvoke(&api, begin, scene, nullptr, &ok);
+    BridgeDetachThread(api, thread);
+    if (!ok) {
+      SetNote("ui enter game: current role was rejected");
+      return false;
+    }
+    AppendResponse("{\"dispatched\":true,\"mode\":\"enter_game\"}");
+    SetNote("ui enter game dispatched");
+    return true;
+  }
+
+  size_t target = static_cast<size_t>(-1);
+  if (mode == 0 && selector[0]) {
+    for (size_t index = 0; index < snapshot.roles.size(); ++index) {
+      if (snapshot.roles[index].name == selector) {
+        if (target != static_cast<size_t>(-1)) {
+          target = static_cast<size_t>(-2);
+          break;
+        }
+        target = index;
+      }
+    }
+  } else if (mode == 0) {
+    const uint64_t requested = g_shared->argument0;
+    if (requested < snapshot.roles.size()) target = static_cast<size_t>(requested);
+  }
+  SecureZeroMemory(selector, sizeof(selector));
+  if (target == static_cast<size_t>(-2)) {
+    BridgeDetachThread(api, thread);
+    SetNote("ui select role: role name is ambiguous");
+    return false;
+  }
+  if (target >= snapshot.roles.size() || target >= snapshot.role_items.size() ||
+      !snapshot.role_items[target]) {
+    BridgeDetachThread(api, thread);
+    SetNote("ui select role: role was not found");
+    return false;
+  }
+  void* click = FindMethod(&api, ReadObjectClass(scene), "OnRoleOnClickEvent", 1);
+  void* args[] = {snapshot.role_items[target]};
+  if (!click) ok = false;
+  if (ok) DoorInvoke(&api, click, scene, args, &ok);
+  UIRoleSnapshot after;
+  const bool verified = ok && ReadRoleSnapshot(&api, domain, scene, &after) &&
+      after.selected == snapshot.roles[target].object;
+  BridgeDetachThread(api, thread);
+  if (!ok || !verified) {
+    SetNote("ui select role: click was not reflected by the scene");
+    return false;
+  }
+  std::string name_json;
+  AppendJsonEscaped(&name_json, snapshot.roles[target].name);
+  AppendResponse("{\"selected\":true,\"index\":%zu,\"role_id\":%lld,"
+                 "\"name\":\"%s\",\"method\":\"OnRoleOnClickEvent\"}",
+                 target, static_cast<long long>(snapshot.roles[target].role_id),
+                 name_json.c_str());
+  SetNote("ui select role dispatched");
+  return true;
+}
+
 static bool DoorEnterTitle(void* text, int action = 0) {
   __try {
     if (!text) return false;
@@ -5336,6 +6058,215 @@ static bool InvokeMailClaimAll() {
   return true;
 }
 
+static bool InvokeTradingTakeoutAll() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL) {
+    SetNote("trading takeout rejected: invalid scene");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  void* method = message ? FindMethod(&api, message, "TradingBankRequestBagManyTakeout", 1) : nullptr;
+  bool ok = method && scene_class && api.method_get_param && api.class_from_type &&
+      api.class_from_type(api.method_get_param(method, 0)) == scene_class;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  if (ok) {
+    void* arguments[] = {scene};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      SetTradingExceptionNote(api, "trading takeout raised managed exception", exception,
+          "Sining.TradingBankMessage.TradingBankRequestBagManyTakeout", "runtime_invoke",
+          "batch_takeout_all", started, ended);
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!g_shared->note[0]) SetNote("trading takeout method unavailable or signature changed");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1}");
+  SetNote("trading batch takeout dispatched; mailbox and bag state must be verified");
+  return true;
+}
+
+static bool InvokeTradingListItem() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  int64_t item_id = static_cast<int64_t>(g_shared->argument1);
+  int32_t count = 0, price = 0, price_version = 0, min_sell = 0;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL || item_id <= 0 ||
+      sscanf_s(g_shared->note, "%d,%d,%d,%d", &count, &price, &price_version, &min_sell) != 4 ||
+      count <= 0 || price <= 0 || price_version < 0 || min_sell <= 0 || min_sell > count) {
+    SetNote("trading list rejected: invalid parameters");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  void* method = nullptr;
+  if (message && api.method_get_param && api.type_get_name) {
+    void* iter = nullptr;
+    while (void* candidate = api.class_get_methods(message, &iter)) {
+      const char* name = api.method_get_name(candidate);
+      if (!name || strcmp(name, "TradingBankRequestShangJiaItem") != 0 ||
+          api.method_get_param_count(candidate) != 7) continue;
+      const char* expected[] = {"Sining.Scene", "System.Int64", "System.Int32", "System.Int32",
+                                "System.Int32", "System.Int32"};
+      bool match = true;
+      for (uint32_t i = 0; match && i < 6; ++i) {
+        const void* type = api.method_get_param(candidate, i);
+        const char* actual = type ? api.type_get_name(type) : nullptr;
+        match = actual && strcmp(actual, expected[i]) == 0;
+      }
+      const void* callback_type = api.method_get_param(candidate, 6);
+      const char* callback_name = callback_type ? api.type_get_name(callback_type) : nullptr;
+      if (match && callback_name && strstr(callback_name, "System.Action<")) {
+        method = candidate;
+        break;
+      }
+    }
+  }
+  bool ok = method && scene_class;
+  bool managed_exception_reported = false;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  if (ok) {
+    void* arguments[] = {scene, &item_id, &count, &price, &price_version, &min_sell, nullptr};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      char request[128] = {};
+      snprintf(request, sizeof(request), "item_id=%lld count=%d price=%d price_version=%d min_sell=%d",
+          item_id, count, price, price_version, min_sell);
+      SetTradingExceptionNote(api, "trading list raised managed exception", exception,
+          "Sining.TradingBankMessage.TradingBankRequestShangJiaItem", "runtime_invoke",
+          request, started, ended);
+      managed_exception_reported = true;
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!managed_exception_reported) SetNote("trading list method unavailable or signature changed");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1}");
+  SetNote("trading listing dispatched; verify bag and listing state before retry");
+  return true;
+}
+
+static bool InvokeTradingDecompose() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  const int64_t item_id = static_cast<int64_t>(g_shared->argument1);
+  int32_t action_id = 0;
+  int64_t npc_id = 0;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL || item_id <= 0 ||
+      sscanf_s(g_shared->note, "%d,%lld", &action_id, &npc_id) != 2 ||
+      action_id != 4400 || npc_id <= 0) {
+    SetNote("trading decompose rejected: invalid scene, item or Baohe identity");
+    return false;
+  }
+  if (!g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
+    SetNote("trading decompose rejected: game main thread unavailable");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "StrengthenMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  void* method = nullptr;
+  if (message && api.method_get_param && api.type_get_name) {
+    void* iter = nullptr;
+    while (void* candidate = api.class_get_methods(message, &iter)) {
+      const char* name = api.method_get_name(candidate);
+      if (!name || strcmp(name, "Decompose") != 0 ||
+          api.method_get_param_count(candidate) != 5) continue;
+      const char* expected[] = {"Sining.Scene", "System.Collections.Generic.List<System.Int64>",
+                                "System.Int32", "System.Int64"};
+      bool match = true;
+      for (uint32_t i = 0; match && i < 4; ++i) {
+        const void* type = api.method_get_param(candidate, i);
+        const char* actual = type ? api.type_get_name(type) : nullptr;
+        match = actual && strcmp(actual, expected[i]) == 0;
+      }
+      const void* callback_type = api.method_get_param(candidate, 4);
+      const char* callback_name = callback_type ? api.type_get_name(callback_type) : nullptr;
+      if (match && callback_name && strstr(callback_name, "System.Action<")) {
+        method = candidate;
+        break;
+      }
+    }
+  }
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  bool ok = method && scene_class && api.class_from_type && api.object_new;
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  void* item_list = nullptr;
+  if (ok) {
+    void* list_class = api.class_from_type(api.method_get_param(method, 1));
+    item_list = list_class ? api.object_new(list_class) : nullptr;
+    void* ctor = list_class ? FindMethod(&api, list_class, ".ctor", 0) : nullptr;
+    void* add = list_class ? FindMethod(&api, list_class, "Add", 1) : nullptr;
+    ok = item_list && ctor && add;
+    if (ok) {
+      DoorInvoke(&api, ctor, item_list, nullptr, &ok);
+      void* add_args[] = {const_cast<int64_t*>(&item_id)};
+      if (ok) DoorInvoke(&api, add, item_list, add_args, &ok);
+    }
+  }
+  bool managed_exception_reported = false;
+  if (ok) {
+    void* arguments[] = {scene, item_list, &action_id, &npc_id, nullptr};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      char request[128] = {};
+      snprintf(request, sizeof(request), "item_id=%lld action_id=%d npc_id=%lld",
+          static_cast<long long>(item_id), action_id, static_cast<long long>(npc_id));
+      SetTradingExceptionNote(api, "trading decompose raised managed exception", exception,
+          "Sining.StrengthenMessage.Decompose", "runtime_invoke", request, started, ended);
+      managed_exception_reported = true;
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!managed_exception_reported) SetNote("trading decompose method or list signature unavailable");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1,\"item_id\":%lld}", static_cast<long long>(item_id));
+  SetNote("trading decompose dispatched; verify the item disappeared from bag before retry");
+  return true;
+}
+
 static bool InvokeChangeMapLine() {
   if (!g_shared || !g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
     SetNote("change line: game main thread unavailable"); return false;
@@ -5766,6 +6697,9 @@ static bool InvokeDealAction() {
 }
 
 static bool InvokeDungeonDoor() {
+  if (g_shared && g_shared->argument2 == 24) return InvokeTradingTakeoutAll();
+  if (g_shared && g_shared->argument2 == 25) return InvokeTradingListItem();
+  if (g_shared && g_shared->argument2 == 26) return InvokeTradingDecompose();
   if (g_shared && g_shared->argument2 >= 20 && g_shared->argument2 <= 23) {
     return InvokeDealAction();
   }
@@ -7183,6 +8117,8 @@ static uint32_t g_main_pending_command = 0;
 static volatile LONG g_main_pending_seq = 0;
 static bool g_main_cmd_result = false;
 
+#include "bigmap_marks.inc"
+
 static bool NeedsMainThreadDispatch(uint32_t command) {
   switch (command) {
     case XYJZ_CMD_UNIT_SET_POSITION:
@@ -7201,6 +8137,12 @@ static bool NeedsMainThreadDispatch(uint32_t command) {
     case XYJZ_CMD_COMBAT_MODE:
     case XYJZ_CMD_ITEM_USE:
     case XYJZ_CMD_PAUSE_AUTO_ATTACK:
+    case XYJZ_CMD_UI_STATE:
+    case XYJZ_CMD_UI_LOGIN:
+    case XYJZ_CMD_UI_CLOSE_NOTICE:
+    case XYJZ_CMD_UI_SELECT_ROLE:
+    case XYJZ_CMD_UI_OPEN_LOGIN:
+    case XYJZ_CMD_UI_START_GAME:
       return true;
     default:
       return false;
@@ -7439,7 +8381,8 @@ static void ExecuteBridgeCommand(uint32_t command) {
       g_shared->result = dispatched ? 0 : -5;
       g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
     } else if (command == XYJZ_CMD_MARKERS_SET) {
-      const bool dispatched = InvokeMarkersSet();
+      const bool dispatched = g_shared->argument0 == kBigMapMarkKind
+          ? InvokeBigMapMarks() : InvokeMarkersSet();
       g_shared->result = dispatched ? 0 : -5;
       g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
     } else if (command == XYJZ_CMD_MARKERS_CLEAR) {
@@ -7502,6 +8445,30 @@ static void ExecuteBridgeCommand(uint32_t command) {
       const bool dispatched = InvokeObstaclesClear();
       g_shared->result = dispatched ? 0 : -5;
       g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_STATE) {
+      const bool read = InvokeUIState();
+      g_shared->result = read ? 0 : -5;
+      g_shared->status = read ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_LOGIN) {
+      const bool dispatched = InvokeUILogin();
+      g_shared->result = dispatched ? 0 : -5;
+      g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_CLOSE_NOTICE) {
+      const bool dispatched = InvokeUICloseNotice();
+      g_shared->result = dispatched ? 0 : -5;
+      g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_SELECT_ROLE) {
+      const bool dispatched = InvokeUISelectRole();
+      g_shared->result = dispatched ? 0 : -5;
+      g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_OPEN_LOGIN) {
+      const bool dispatched = InvokeUIOpenLogin();
+      g_shared->result = dispatched ? 0 : -5;
+      g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_UI_START_GAME) {
+      const bool dispatched = InvokeUIStartGame();
+      g_shared->result = dispatched ? 0 : -5;
+      g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
     } else {
       SetNote("unsupported command");
       g_shared->result = -1;
@@ -7545,7 +8512,8 @@ static DWORD WINAPI CommandThread(void*) {
       const uint32_t command = g_shared->command;
       // Unity 实例接口不能在命令线程直接调用：投递到游戏主线程执行后再回执。
       const bool trading_main_query = command == XYJZ_CMD_TRADING_SEARCH && g_shared->argument2 == 1;
-      if (trading_main_query || NeedsMainThreadDispatch(command)) {
+      const bool bigmap_main = command == XYJZ_CMD_MARKERS_SET && g_shared->argument0 == kBigMapMarkKind;
+      if (trading_main_query || bigmap_main || NeedsMainThreadDispatch(command)) {
         const int dispatch = QueueMainCommand(command, seq);
         if (dispatch != 0) {
           if (dispatch < 0 && g_shared) {
@@ -7557,13 +8525,31 @@ static DWORD WINAPI CommandThread(void*) {
           Sleep(10);
           continue;
         }
+        if (bigmap_main) {
+          g_shared->result = -10;
+          g_shared->status = XYJZ_STATUS_ERROR;
+          SetNote("scene map render rejected: game main thread unavailable");
+          g_shared->ack_seq = seq;
+          continue;
+        }
         // 装备操作的容器遍历和派发必须在游戏线程；窗口不可用时拒绝，
         // 不允许落回命令线程执行。其他已有命令仍沿用原行为。
-        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14)))) {
+        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25 || g_shared->argument2 == 26))) {
           g_shared->result = -10;
           g_shared->status = XYJZ_STATUS_ERROR;
           SetNote(trading_main_query ? "trading diagnostic rejected: game main thread unavailable"
                                      : "equipment operation rejected: game main thread unavailable");
+          g_shared->ack_seq = seq;
+          Sleep(10);
+          continue;
+        }
+        if (command == XYJZ_CMD_UI_STATE || command == XYJZ_CMD_UI_LOGIN ||
+            command == XYJZ_CMD_UI_CLOSE_NOTICE || command == XYJZ_CMD_UI_SELECT_ROLE ||
+            command == XYJZ_CMD_UI_OPEN_LOGIN || command == XYJZ_CMD_UI_START_GAME) {
+          g_shared->result = -10;
+          g_shared->status = XYJZ_STATUS_ERROR;
+          SecureZeroMemory(g_shared->note, sizeof(g_shared->note));
+          SetNote("ui operation rejected: game main thread unavailable");
           g_shared->ack_seq = seq;
           Sleep(10);
           continue;
@@ -7698,6 +8684,30 @@ static DWORD WINAPI CommandThread(void*) {
           g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
         } else if (command == XYJZ_CMD_OBSTACLES_CLEAR) {
           const bool dispatched = InvokeObstaclesClear();
+          g_shared->result = dispatched ? 0 : -5;
+          g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_STATE) {
+          const bool read = InvokeUIState();
+          g_shared->result = read ? 0 : -5;
+          g_shared->status = read ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_LOGIN) {
+          const bool dispatched = InvokeUILogin();
+          g_shared->result = dispatched ? 0 : -5;
+          g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_CLOSE_NOTICE) {
+          const bool dispatched = InvokeUICloseNotice();
+          g_shared->result = dispatched ? 0 : -5;
+          g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_SELECT_ROLE) {
+          const bool dispatched = InvokeUISelectRole();
+          g_shared->result = dispatched ? 0 : -5;
+          g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_OPEN_LOGIN) {
+          const bool dispatched = InvokeUIOpenLogin();
+          g_shared->result = dispatched ? 0 : -5;
+          g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_UI_START_GAME) {
+          const bool dispatched = InvokeUIStartGame();
           g_shared->result = dispatched ? 0 : -5;
           g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
         } else {

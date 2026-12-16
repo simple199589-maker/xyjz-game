@@ -223,7 +223,8 @@ def _typed_unit_ids(pm: Any, component: int) -> list[int]:
     return result
 
 
-def _read_live_units(pm: Any, component: int, layout: RuntimeLayout) -> list[dict[str, Any]]:
+def _read_live_units(pm: Any, component: int, layout: RuntimeLayout, *,
+                     excluded: set[int] | None = None) -> list[dict[str, Any]]:
     units = _read_ptr(pm, component + 80)
     rows: dict[int, dict[str, Any]] = {}
     unit_entries = _dictionary_entries(pm, units)
@@ -231,7 +232,7 @@ def _read_live_units(pm: Any, component: int, layout: RuntimeLayout) -> list[dic
     # Typed IDs previously only appended entries already present in this
     # dictionary. Deduplicate object addresses before doing any remote reads.
     visited: set[int] = set()
-    configs: dict[int, tuple[str, int, int]] = {}
+    configs: dict[int, tuple[str, int, int, int | None]] = {}
     classes: dict[int, str] = {}
     names: dict[int, str] = {}
 
@@ -253,7 +254,14 @@ def _read_live_units(pm: Any, component: int, layout: RuntimeLayout) -> list[dic
         # Entity.Id is the current server identity; only publish it when that
         # key still resolves to this object in the same snapshot.
         unit_id = struct.unpack_from("<q", unit, 16)[0]
-        if unit[32] == 1 or unit_id <= 0 or unit_by_id.get(unit_id) != address:
+        if unit[32] == 1 or (unit_id > 0 and unit_by_id.get(unit_id) != address):
+            # UnitComponent can retain disposed instances and obsolete pooled
+            # identities. They were read successfully and cannot be live targets;
+            # do not confuse their deliberate exclusion with a partial read.
+            if excluded is not None:
+                excluded.add(address)
+            continue
+        if unit_id <= 0:
             continue
         position = struct.unpack_from("<3f", unit, 160)
         if not all(math.isfinite(v) and abs(v) <= 1_000_000 for v in position):
@@ -269,10 +277,13 @@ def _read_live_units(pm: Any, component: int, layout: RuntimeLayout) -> list[dic
                 classes[cls] = il2cpp_class_name(pm, cls)
             if classes[cls] != layout.unit_config_name:
                 continue
+            from tools.live_combat import read_config_monster_type
+            config_type = struct.unpack_from("<i", data, 20)[0]
             configs[config] = (name_at(struct.unpack_from("<Q", data, 136)[0]),
-                               struct.unpack_from("<i", data, 20)[0],
-                               struct.unpack_from("<i", data, 152)[0])
-        config_name, config_type, action_id = configs[config]
+                               config_type,
+                               struct.unpack_from("<i", data, 152)[0],
+                               read_config_monster_type(pm, config) if config_type == 3 else None)
+        config_name, config_type, action_id, monster_type = configs[config]
         name = name_at(struct.unpack_from("<Q", unit, 112)[0])
         unit_type = struct.unpack_from("<i", unit, 80)[0]
         config_id = struct.unpack_from("<i", unit, 188)[0]
@@ -303,6 +314,7 @@ def _read_live_units(pm: Any, component: int, layout: RuntimeLayout) -> list[dic
                         "config_id": config_id,
                         "unit_type": unit_type,
                         "config_type": config_type,
+                        "monster_type": monster_type,
                         "kind": kind,
                         "unit_action_id": action_id,
                         "position": position,
@@ -394,7 +406,8 @@ def read_bound_task_state(
     hero = _read_ptr(pm, scene + 104)
     dictionary = _read_ptr(pm, unit_component + 80)
     before = _dictionary_entries(pm, dictionary)
-    entities = _read_live_units(pm, unit_component, layout)
+    excluded: set[int] = set()
+    entities = _read_live_units(pm, unit_component, layout, excluded=excluded)
     after = _dictionary_entries(pm, dictionary)
     # A map switch can rebuild the player/components during a scan. Never
     # publish that mixed snapshot as the next map's nearby units.
@@ -404,10 +417,15 @@ def read_bound_task_state(
         return None
     addresses = {_as_address(row.get("address")) for row in entities}
     # 单位列表的沉默读取失败不能成为“附近没有目标”的证据。
-    complete = bool(hero in addresses and before == after and before
-                    and _read_ptr(pm, unit_component + 80) == dictionary
-                    and all(address in addresses for _, address in before))
+    stable = bool(before == after and before
+                  and _read_ptr(pm, unit_component + 80) == dictionary)
+    missing = {address for _, address in before} - addresses - excluded
+    complete = bool(hero in addresses and stable and not missing)
     note = "使用已验证的当前地图 UnitComponent 缓存快速读取"
+    if not complete:
+        reason = ("角色单位未读全" if hero not in addresses else
+                  "单位列表读取时变化" if not stable else f"{len(missing)} 个单位读取未完成")
+        note += f"；{reason}"
     return LiveTaskRead(
         [],
         entities,

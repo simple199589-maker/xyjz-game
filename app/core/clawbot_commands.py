@@ -24,6 +24,9 @@ HELP = (
     "  （只统计微信开启的挂机、副本刷到的道具）\n"
     "附近 大家好 / 区域 收人了 / 世界 收人 / 私聊 张三 你好\n"
     "发 大家好（不带频道默认附近）/ 发私聊 张三 你好\n"
+    "私聊格式：发私聊 对方角色名 消息内容（名字和内容用空格分开）\n"
+    "回复私聊 在吗？（回复当前号最近收到的私聊）；发私聊 ？ 也可回复\n"
+    "  指定名字需已有游戏私聊记录，也可用对方 unit_id；多开可加角色名前缀\n"
     "多开：张三 状态 / 张三还有多少牌子 / 张三 世界 收人（不带名字=主号）\n"
     "一句话开多个：开挂机和扫货 / 关挂机和扫货\n"
     "每隔1分钟在世界发一次 收人 / 停止发言\n"
@@ -126,6 +129,10 @@ def _send_command(raw: str) -> dict | None:
     repeat = _send_repeat_command(raw)
     if repeat:
         return repeat
+    reply = re.fullmatch(_LEAD + r"(?:回复|回)(?:私聊|密聊)[\s:：,，]*(?P<text>.*)", raw)
+    if reply:
+        return {"tool": "send_chat", "channel": "private", "to": "",
+                "text": reply.group("text").strip()}
     for channel, patterns in _SEND_CHANNEL_PATTERNS:
         for pattern in patterns:
             match = pattern.match(raw)
@@ -133,8 +140,8 @@ def _send_command(raw: str) -> dict | None:
                 text = _clean_send_text(match.group("text"))
                 if text:
                     return {"tool": "send_chat", "channel": channel, "text": text}
-    for pattern in (_SEND_PRIVATE_GIVE_RE, _SEND_PRIVATE_TELL_RE,
-                    _SEND_PRIVATE_PLAIN_RE, _SEND_PRIVATE_TO_RE):
+    for pattern in (_SEND_PRIVATE_GIVE_RE, _SEND_PRIVATE_PLAIN_RE,
+                    _SEND_PRIVATE_TELL_RE, _SEND_PRIVATE_TO_RE):
         match = pattern.match(raw)
         if match:
             to = match.group("to").strip()
@@ -142,6 +149,10 @@ def _send_command(raw: str) -> dict | None:
             if to and text:
                 return {"tool": "send_chat", "channel": "private",
                         "to": to, "text": text}
+    private = re.fullmatch(_LEAD + r"发?(?:私聊|密聊)[\s:：,，]*(?P<text>.*)", raw)
+    if private:
+        return {"tool": "send_chat", "channel": "private", "to": "",
+                "text": private.group("text").strip()}
     match = _SEND_DEFAULT_RE.match(raw)
     if match:
         text = _clean_send_text(match.group("text"))
@@ -436,6 +447,8 @@ def parse_command(text: str) -> dict:
     plain = re.sub(r"\s+", "", raw)
     if not plain:
         return {"tool": "unknown"}
+    if plain.lower() in ("帮助", "help", "指令", "命令", "私聊帮助", "发送帮助", "发消息帮助"):
+        return {"tool": "help"}
     send = _send_command(raw)
     if send:
         return send
@@ -454,8 +467,6 @@ def parse_command(text: str) -> dict:
     if re.search(r"(?:另外|另一|其他|别的|所有|全部|各个).{0,3}(?:号|角色|实例)", plain):
         if any(word in plain for word in ("状态", "怎么样", "情况", "呢", "吗")):
             return {"tool": "status_all"}
-    if plain in ("帮助", "help", "指令", "命令"):
-        return {"tool": "help"}
     # 「恢复挂机」不能落到单条开关（那里没有开关词，只会提示），单独识别成解除避让。
     if any(word in plain for word in ("解除避让", "恢复挂机", "恢复打怪",
                                       "继续打怪", "别站街", "恢复攻击", "恢复战斗")):
@@ -730,68 +741,125 @@ def _options_text(options: list[tuple[dict, str]]) -> str:
     return " · ".join(parts)
 
 
-class CommandHost:
-    """常驻长轮询微信指令，执行结果发回同一会话。"""
+class _SharedPoller:
+    """全进程唯一的长轮询线程：多开时所有面板共用，避免同一个游标被抢。"""
 
-    def __init__(self, panel) -> None:
-        self.panel = panel
-        self._stop = threading.Event()
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._hosts: list["CommandHost"] = []
         self._thread: threading.Thread | None = None
-        self._pending: tuple[float, list[tuple[dict, str]], str] | None = None
 
-    def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._loop, daemon=True,
-            name=f"clawbot-command-{self.panel.session.pid}")
-        self._thread.start()
+    def hosts(self) -> list["CommandHost"]:
+        with self._lock:
+            return list(self._hosts)
 
-    def stop(self) -> None:
-        self._stop.set()
+    def attach(self, host: "CommandHost") -> None:
+        with self._lock:
+            if host not in self._hosts:
+                self._hosts.append(host)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name="clawbot-poll")
+                self._thread.start()
 
-    def _loop(self) -> None:
+    def detach(self, host: "CommandHost") -> None:
+        with self._lock:
+            if host in self._hosts:
+                self._hosts.remove(host)
+
+    def primary(self) -> "CommandHost | None":
+        with self._lock:
+            return self._hosts[0] if self._hosts else None
+
+    def _run(self) -> None:
         from tools import clawbot
-        while not self._stop.is_set():
+
+        while True:
+            if self.primary() is None:
+                time.sleep(0.2)
+                continue
             try:
                 binding = clawbot.fetch_updates(timeout=35)
             except Exception:  # noqa: BLE001
                 time.sleep(5)
                 continue
             for text in binding.pop("_incoming", []):
-                reply, category, target = self._execute(text)
-                panel = target or self.panel
+                handler = self.primary()
+                if handler is None:
+                    break
                 try:
-                    from app.core.logging import disk_operation_log
-                    head = (reply or "").splitlines()[0] if reply else ""
-                    disk_operation_log(
-                        "ClawBot指令",
-                        f"[{self._panel_owner(panel)}] 收到：{text!r} → 【{category}】{head}")
-                except Exception:  # noqa: BLE001
+                    handler.handle_text(text)
+                except Exception:  # noqa: BLE001 — 单条指令失败不影响后续
                     pass
-                if not reply:
-                    continue
-                role = ""
-                try:
-                    role = panel.session.snapshot().role_name or ""
-                except Exception:  # noqa: BLE001
-                    pass
-                text = clawbot.format_notice(category, role=role, body=reply)
+
+
+_POLLER = _SharedPoller()
+
+
+def stop_all_command_hosts() -> None:
+    """微信指令总开关关闭时，所有面板的拉取一起停。"""
+    for host in _POLLER.hosts():
+        host.stop()
+
+
+class CommandHost:
+    """常驻长轮询微信指令，执行结果发回同一会话。
+
+    同一个进程里只保留一条拉取线程：多开时每个面板都会建一个 CommandHost，
+    如果各自拉取，会用同一个 ``get_updates_buf`` 抢消息 —— 同一句话被执行多次，
+    旧消息也会被反复读出来。
+    """
+
+    def __init__(self, panel) -> None:
+        self.panel = panel
+        self._stop = threading.Event()
+        self._pending: tuple[float, list[tuple[dict, str]], str] | None = None
+
+    def start(self) -> None:
+        _POLLER.attach(self)
+
+    def stop(self) -> None:
+        self._stop.set()
+        _POLLER.detach(self)
+
+    def handle_text(self, text: str) -> None:
+        """执行一条入站消息并把结果发回同一会话（由共享拉取线程调用）。"""
+        if self._stop.is_set():
+            return
+        from tools import clawbot
+        reply, category, target = self._execute(text)
+        panel = target or self.panel
+        try:
+            from app.core.logging import disk_operation_log
+            head = (reply or "").splitlines()[0] if reply else ""
+            disk_operation_log(
+                "ClawBot指令",
+                f"[{self._panel_owner(panel)}] 收到：{text!r} → 【{category}】{head}")
+        except Exception:  # noqa: BLE001
+            pass
+        if not reply:
+            return
+        role = ""
+        try:
+            role = panel.session.snapshot().role_name or ""
+        except Exception:  # noqa: BLE001
+            pass
+        text = clawbot.format_notice(category, role=role, body=reply)
+        shot = None
+        if category == "状态" and verbose_diagnostics():
+            # 源码调试时用对应窗口的截图检查状态回复。
+            try:
+                from tools import clawbot_shot
+                shot = clawbot_shot.capture_shot(panel.session.pid, tag="status")
+            except Exception:  # noqa: BLE001
                 shot = None
-                if category == "状态" and verbose_diagnostics():
-                    # 源码调试时用对应窗口的截图检查状态回复。
-                    try:
-                        from tools import clawbot_shot
-                        shot = clawbot_shot.capture_shot(panel.session.pid, tag="status")
-                    except Exception:  # noqa: BLE001
-                        shot = None
-                try:
-                    if shot is not None:
-                        clawbot.send_text_and_image(text, shot)
-                    else:
-                        clawbot.send_text(text)
-                except Exception:  # noqa: BLE001
-                    pass
+        try:
+            if shot is not None:
+                clawbot.send_text_and_image(text, shot)
+            else:
+                clawbot.send_text(text)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _execute(self, text: str) -> tuple[str, str, Any]:
         pending = self._pending
@@ -930,8 +998,11 @@ class CommandHost:
         return panels[0] if panels else None
 
     def _interpret_body(self, text: str) -> tuple[dict, bool]:
-        """微信消息先用模型清洗理解；模型不可用或认不出时退回规则解析。"""
+        """明确聊天句式直接用规则；其它消息由模型理解并与规则校对。"""
         rule = parse_command(text)
+        if rule.get("tool") in ("send_chat", "help"):
+            # 收件人、频道、原文和循环次数都由明确句式决定，不让模型改写。
+            return rule, False
         try:
             from tools import llm_decision
             model_result = llm_decision.interpret_command(text)
@@ -956,15 +1027,6 @@ class CommandHost:
                 # 开关挂机/副本/扫货/任务也是固定句式：模型容易把“开启副本”
                 # 当成统计，或者把开关方向弄反，规则命中时以规则为准。
                 return rule, False
-            if (rule.get("tool") == "send_chat"
-                    and model_result.get("tool") == "send_chat"):
-                # 要发的内容以模型清洗结果为准；循环间隔模型经常漏，漏了等于只发一次，
-                # 这里用规则解析出来的间隔补上。
-                merged = dict(model_result)
-                for key in ("interval_seconds", "times"):
-                    if not merged.get(key) and rule.get(key):
-                        merged[key] = rule[key]
-                return merged, False
             if model_result.get("tool") not in (None, "", "unknown"):
                 # 规则也独立得出同一个动作：说明是固定句式，直接执行不用二次确认。
                 same = (rule.get("tool") == model_result.get("tool")
@@ -998,8 +1060,15 @@ class CommandHost:
             finally:
                 event.set()
 
+        # ``tkinter.after`` 在其他线程调用时仍会同步等待 Tcl 主线程；若
+        # 主线程正在处理长事件，调用者会卡在 after() 里，下面的 timeout
+        # 根本来不及生效。复用宿主的线程安全队列，由 Tk 主循环统一执行。
+        host = getattr(panel, "_host", None)
+        post_main = getattr(host, "_post_main", None)
+        if not callable(post_main):
+            return "面板不可用：主线程任务队列未就绪"
         try:
-            panel.after(0, invoke)
+            post_main(invoke)
         except Exception as exc:  # noqa: BLE001
             return f"面板不可用：{exc}"
         event.wait(timeout)
