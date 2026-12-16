@@ -53,10 +53,29 @@ def _copy_missing(source: Path, target: Path) -> bool:
         Path(temp).unlink(missing_ok=True)
 
 
-def import_legacy(source: Path, destination: Path | None = None) -> ImportResult:
-    """Read only named settings from the selected directory and its old _internal."""
-    source = source.resolve(strict=True)
-    destination = (destination or local_root()).resolve()
+def _settings_root(source: Path) -> Path:
+    """Accept the data folder itself as well as its runtime, reports or config folder."""
+    if source.name.casefold() == "reports" and source.parent.name.casefold() == "runtime":
+        return source.parent.parent
+    if source.name.casefold() in {"runtime", "config"}:
+        return source.parent
+    return source
+
+
+def _only_portable_child(source: Path) -> Path | None:
+    """Look one level inside an extracted release without guessing between installs."""
+    candidates = []
+    for child in source.iterdir():
+        if not _plain(child, directory=True):
+            continue
+        if any(_plain(exe, directory=False) for exe in child.glob("XYJZHelper*.exe")):
+            candidates.append(child)
+            if len(candidates) > 1:
+                return None
+    return candidates[0] if candidates else None
+
+
+def _import_from_root(source: Path, destination: Path) -> ImportResult:
     result = ImportResult()
     for relative in _FILES:
         for root in (source, source / "_internal"):
@@ -83,3 +102,17 @@ def import_legacy(source: Path, destination: Path | None = None) -> ImportResult
                 result.errors += 1
                 break
     return result
+
+
+def import_legacy(source: Path, destination: Path | None = None) -> ImportResult:
+    """Read only named settings from a single old installation; never overwrite."""
+    source = source.resolve(strict=True)
+    destination = (destination or local_root()).resolve()
+    result = _import_from_root(source, destination)
+    if result.copied or result.kept or result.errors:
+        return result
+    root = _settings_root(source)
+    if root != source:
+        return _import_from_root(root, destination)
+    child = _only_portable_child(source)
+    return _import_from_root(child, destination) if child is not None else result

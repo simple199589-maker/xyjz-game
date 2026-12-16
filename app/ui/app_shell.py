@@ -317,11 +317,20 @@ class AppShell(tk.Tk):
             messagebox.showerror("打开模型与运行时目录", str(exc), parent=self)
 
     def _import_settings(self) -> None:
-        directory = filedialog.askdirectory(title="选择旧版助手 EXE 所在的文件夹", parent=self)
+        directory = filedialog.askdirectory(title="选择旧版助手或旧配置所在的文件夹", parent=self)
         if not directory:
             return
         try:
             result = import_legacy(Path(directory))
+            if not (result.copied or result.kept or result.errors):
+                messagebox.showwarning(
+                    "导入旧版配置",
+                    f"在所选位置没找到可导入的旧配置：\n{directory}\n\n"
+                    "请选旧版助手 EXE 所在的文件夹，或包含旧配置的 runtime\\reports 文件夹。"
+                    "如果上一级有多个旧版，请直接选要迁移的那个。",
+                    parent=self,
+                )
+                return
             messagebox.showinfo(
                 "导入旧版配置",
                 f"已导入 {result.copied} 项，保留现有配置 {result.kept} 项，失败 {result.errors} 项。"
