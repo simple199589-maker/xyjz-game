@@ -4116,6 +4116,51 @@ static bool ReadRawRoleRow(void* role, void* role_class, RawUIRoleRow* row) {
   }
 }
 
+static void AddRoleButtonCandidate(std::vector<void*>* buttons,
+                                   void* button, void* item_class) {
+  if (!buttons || !button || !item_class) return;
+  if (ReadObjectClass(button) != item_class) return;
+  for (void* existing : *buttons) {
+    if (existing == button) return;
+  }
+  buttons->push_back(button);
+}
+
+static bool ResolveRoleButtons(Il2CppApi* api, void* domain, void* scene,
+                               void* item_list, void* item_class,
+                               std::vector<void*>* buttons) {
+  if (!api || !domain || !scene || !item_class || !buttons) return false;
+  // The live scene exposes three fixed FairyGUI buttons on
+  // UI_SelectRole_Main. Use those buttons as the primary source so selection
+  // never depends on the ItemRoles list having been populated yet.
+  void* root_class = FindRuntimeClass(api, domain, "UI_SelectRole_Main", "z_UISelectRole");
+  void* root = nullptr;
+  if (root_class && ReadPointerField(scene, 144, &root) && root &&
+      ReadObjectClass(root) == root_class) {
+    const size_t offsets[] = {664, 672, 680};
+    for (size_t offset : offsets) {
+      void* button = nullptr;
+      if (ReadPointerField(root, offset, &button)) {
+        AddRoleButtonCandidate(buttons, button, item_class);
+      }
+    }
+  }
+
+  // Retain ItemRoles as a secondary source for a future client build that
+  // starts populating the list. Duplicates are ignored above.
+  void** item_values = nullptr;
+  int32_t item_count = 0;
+  if (item_list && ReadManagedList(api, item_list, &item_values, &item_count, nullptr)) {
+    for (int32_t index = 0; index < item_count; ++index) {
+      void* button = nullptr;
+      if (ReadPointerArrayValue(item_values, index, &button)) {
+        AddRoleButtonCandidate(buttons, button, item_class);
+      }
+    }
+  }
+  return true;
+}
+
 static bool ReadRoleSnapshot(Il2CppApi* api, void* domain, void* scene,
                              UIRoleSnapshot* snapshot) {
   if (!api || !domain || !scene || !snapshot) return false;
@@ -4130,11 +4175,8 @@ static bool ReadRoleSnapshot(Il2CppApi* api, void* domain, void* scene,
   void** role_values = nullptr;
   int32_t role_count = 0;
   if (!ReadManagedList(api, role_list, &role_values, &role_count, nullptr)) return false;
-  void** item_values = nullptr;
-  int32_t item_count = 0;
-  if (item_list && !ReadManagedList(api, item_list, &item_values, &item_count, nullptr)) {
-    item_count = 0;
-  }
+  std::vector<void*> buttons;
+  ResolveRoleButtons(api, domain, scene, item_list, item_class, &buttons);
   snapshot->roles.reserve(static_cast<size_t>(role_count));
   snapshot->role_items.reserve(static_cast<size_t>(role_count));
   for (int32_t index = 0; index < role_count; ++index) {
@@ -4154,9 +4196,36 @@ static bool ReadRoleSnapshot(Il2CppApi* api, void* domain, void* scene,
     row.to_be_delete = raw.to_be_delete;
     if (role == snapshot->selected) snapshot->selected_index = snapshot->roles.size();
     snapshot->roles.push_back(std::move(row));
-    void* item = nullptr;
-    if (item_class && index < item_count) ReadPointerArrayValue(item_values, index, &item);
-    snapshot->role_items.push_back(item);
+    snapshot->role_items.push_back(nullptr);
+  }
+
+  // Prefer the exact GameRoleItem reference stored in the button's data
+  // field. This keeps the mapping correct if a future UI reorders the slots.
+  std::vector<bool> used(buttons.size(), false);
+  for (size_t role_index = 0; role_index < snapshot->roles.size(); ++role_index) {
+    for (size_t button_index = 0; button_index < buttons.size(); ++button_index) {
+      if (used[button_index]) continue;
+      void* data = nullptr;
+      if (ReadPointerField(buttons[button_index], 40, &data) &&
+          data == snapshot->roles[role_index].object) {
+        snapshot->role_items[role_index] = buttons[button_index];
+        used[button_index] = true;
+        break;
+      }
+    }
+  }
+  // The live client assigns visible buttons to CurrentShowRole in display
+  // order. Use that order for any remaining rows whose data is not a direct
+  // role reference (or when the client rebuilds the button without assigning
+  // GObject.data).
+  size_t next_button = 0;
+  for (size_t role_index = 0; role_index < snapshot->roles.size(); ++role_index) {
+    if (snapshot->role_items[role_index]) continue;
+    while (next_button < buttons.size() && used[next_button]) ++next_button;
+    if (next_button < buttons.size()) {
+      snapshot->role_items[role_index] = buttons[next_button];
+      used[next_button] = true;
+    }
   }
   return true;
 }
@@ -4196,18 +4265,15 @@ static const char* DetectUIStage(Il2CppApi* api, void* domain, void** notice_sce
     }
   }
   // UI scenes above are absent on the title screen and during normal gameplay.
-  // GameApp.IsEnterMainGame (+9) distinguishes those states; treating every
-  // unmatched frame as "game" made the title screen look entered before login.
-  void* app = GetGameAppInstance(api);
-  bool entered_game = false;
-  if (app) {
-    __try {
-      entered_game = *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(app) + 9) != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      entered_game = false;
-    }
+  // GameApp.IsEnterMainGame is a static bool, so reading it through an
+  // instance offset always returned false even in the live game scene.
+  void* app_class = FindRuntimeClass(api, domain, "GameApp", "Sining");
+  void* enter_getter = app_class ? FindMethod(api, app_class, "get_IsEnterMainGame", 0) : nullptr;
+  if (enter_getter) {
+    void* boxed = DoorInvoke(api, enter_getter, nullptr, nullptr, ok);
+    if (*ok && DoorBool(boxed)) return "game";
   }
-  return entered_game ? "game" : "loading";
+  return "loading";
 }
 
 static bool InvokeUIState() {
@@ -4272,8 +4338,14 @@ static bool InvokeUIState() {
                    row.icon_frame, row.to_be_delete ? "true" : "false",
                    roles.selected_index == index ? "true" : "false");
   }
-  AppendResponse("],\"notice_visible\":%s,\"role_select_visible\":%s}",
-                 notice_scene ? "true" : "false", role_scene ? "true" : "false");
+  size_t available_role_buttons = 0;
+  for (void* button : roles.role_items) {
+    if (button) ++available_role_buttons;
+  }
+  AppendResponse("],\"notice_visible\":%s,\"role_select_visible\":%s,"
+                 "\"role_action_count\":%zu}",
+                 notice_scene ? "true" : "false", role_scene ? "true" : "false",
+                 available_role_buttons);
   BridgeDetachThread(api, thread);
   SetNote("ui state read completed");
   return true;
@@ -4554,8 +4626,14 @@ static bool InvokeUISelectRole() {
     return false;
   }
   const uint32_t mode = g_shared->argument2;
+  const bool select_by_index = g_shared->argument1 == 1;
+  const bool select_by_name = g_shared->argument1 == 0;
+  if (mode != 0 && mode != 1) {
+    SetNote("ui role action: selector mode is invalid");
+    return false;
+  }
   char selector[192] = {};
-  if (mode == 0) CopySharedNote(selector, sizeof(selector));
+  if (mode == 0 && select_by_name) CopySharedNote(selector, sizeof(selector));
   Il2CppApi api{};
   if (!LoadIl2Cpp(&api)) {
     SecureZeroMemory(selector, sizeof(selector));
@@ -4596,8 +4674,14 @@ static bool InvokeUISelectRole() {
     return true;
   }
 
+  if (!select_by_name && !select_by_index) {
+    BridgeDetachThread(api, thread);
+    SetNote("ui select role: selector mode is invalid");
+    return false;
+  }
+
   size_t target = static_cast<size_t>(-1);
-  if (mode == 0 && selector[0]) {
+  if (select_by_name) {
     for (size_t index = 0; index < snapshot.roles.size(); ++index) {
       if (snapshot.roles[index].name == selector) {
         if (target != static_cast<size_t>(-1)) {
@@ -4607,7 +4691,7 @@ static bool InvokeUISelectRole() {
         target = index;
       }
     }
-  } else if (mode == 0) {
+  } else {
     const uint64_t requested = g_shared->argument0;
     if (requested < snapshot.roles.size()) target = static_cast<size_t>(requested);
   }
@@ -4617,8 +4701,25 @@ static bool InvokeUISelectRole() {
     SetNote("ui select role: role name is ambiguous");
     return false;
   }
-  if (target >= snapshot.roles.size() || target >= snapshot.role_items.size() ||
-      !snapshot.role_items[target]) {
+  if (target >= snapshot.roles.size()) {
+    BridgeDetachThread(api, thread);
+    SetNote("ui select role: role was not found");
+    return false;
+  }
+  const bool has_role_button = target < snapshot.role_items.size() &&
+      snapshot.role_items[target] != nullptr;
+  if (snapshot.selected_index == target && !has_role_button) {
+    std::string name_json;
+    AppendJsonEscaped(&name_json, snapshot.roles[target].name);
+    BridgeDetachThread(api, thread);
+    AppendResponse("{\"selected\":true,\"index\":%zu,\"role_id\":%lld,"
+                   "\"name\":\"%s\",\"method\":\"already_selected\"}",
+                   target, static_cast<long long>(snapshot.roles[target].role_id),
+                   name_json.c_str());
+    SetNote("ui select role already selected");
+    return true;
+  }
+  if (!has_role_button) {
     BridgeDetachThread(api, thread);
     SetNote("ui select role: role was not found");
     return false;
@@ -5864,12 +5965,15 @@ static bool InvokeBattleSynthesis() {
                 sscanf_s(g_shared->note, "%d", &count) != 1) || (bind != 0 && bind != 1)) return false;
   int max_count = 0;
   switch (config) {
-    case 331003: case 331004: case 331005: case 331006: case 331007: max_count = 6; break;
-    case 331008: max_count = 5; break;
+    // 积分券商品：具体限购由 Python 侧按客户端配置校验，这里只校验已知商品并放宽上限，
+    // 避免游戏限购调整后桥接仍用旧上限把合法数量拒掉。
+    case 331003: case 331004: case 331005: case 331006: case 331007:
+    case 331008: case 331012: case 331013:
     case 333001: case 333002: case 333003: case 333004: case 333005:
     case 333006: case 333007: case 333008: case 333009: case 333010:
     case 334001: case 334002: case 334003: case 334004: case 334005:
-    case 334006: case 334007: case 334008: case 334009: case 334010: max_count = 999; break;
+    case 334006: case 334007: case 334008: case 334009: case 334010:
+    case 334011: case 334012: case 334013: max_count = 999; break;
     case 661003: case 661004: case 661005: case 661006: case 661007: max_count = 6; break;
     case 661008: max_count = 5; break;
     case 661017: case 661018: max_count = 37; break;
@@ -6102,15 +6206,158 @@ static bool InvokeTradingTakeoutAll() {
   return true;
 }
 
+static uint32_t g_item_price_receiver = 0;
+static uint32_t g_item_price_callback = 0;
+
+static bool InvokeTradingItemPrice(bool poll) {
+  if (!g_shared) return false;
+  ClearResponse();
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api) || !api.class_from_type || !api.gchandle_new || !api.gchandle_free) {
+    SetNote("trading item price: runtime APIs unavailable");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* receiver_class = FindRuntimeClass(&api, domain, "H_C2Trading_GetTradingItemAvePrice", "Sining");
+  void* response_class = FindRuntimeClass(&api, domain, "H_Trading2C_GetTradingItemAvePrice", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  bool layout = receiver_class && response_class && scene_class &&
+    HasFieldOffset(&api, receiver_class, "<ResponseType>k__BackingField", 16) &&
+    HasFieldOffset(&api, response_class, "<ErrorCode>k__BackingField", 24) &&
+    HasFieldOffset(&api, response_class, "<Price>k__BackingField", 28) &&
+    HasFieldOffset(&api, response_class, "<Version>k__BackingField", 32);
+  using HandleTarget = void* (*)(uint32_t);
+  HMODULE game = GetModuleHandleW(L"GameAssembly.dll");
+  auto get_target = game ? Resolve<HandleTarget>(game, "il2cpp_gchandle_get_target") : nullptr;
+  if (!layout || !get_target) {
+    BridgeDetachThread(api, thread);
+    SetNote("trading item price: response layout unavailable");
+    return false;
+  }
+  if (poll) {
+    if (!g_item_price_receiver) {
+      AppendResponse("{\"state\":\"idle\"}");
+      BridgeDetachThread(api, thread);
+      SetNote("trading item price: no outstanding request");
+      return true;
+    }
+    void* receiver = get_target(g_item_price_receiver);
+    void* response = nullptr;
+    int32_t error = -1, price = 0, version = 0;
+    __try {
+      if (receiver && ReadObjectClass(receiver) == receiver_class)
+        response = *reinterpret_cast<void**>(static_cast<uint8_t*>(receiver) + 16);
+      if (response && ReadObjectClass(response) == response_class) {
+        error = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(response) + 24);
+        price = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(response) + 28);
+        version = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(response) + 32);
+      } else {
+        response = nullptr;
+      }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { response = nullptr; }
+    if (!response) {
+      AppendResponse("{\"state\":\"pending\"}");
+      BridgeDetachThread(api, thread);
+      return true;
+    }
+    api.gchandle_free(g_item_price_callback);
+    api.gchandle_free(g_item_price_receiver);
+    g_item_price_callback = 0;
+    g_item_price_receiver = 0;
+    AppendResponse("{\"state\":\"responded\",\"error_code\":%d,\"price\":%d,\"version\":%d}",
+                   error, price, version);
+    BridgeDetachThread(api, thread);
+    SetNote("trading item price responded");
+    return true;
+  }
+  const uint64_t scene_bits = g_shared->argument0;
+  const int32_t config_id = static_cast<int32_t>(g_shared->argument1);
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL || config_id <= 0) {
+    BridgeDetachThread(api, thread);
+    SetNote("trading item price rejected: invalid parameters");
+    return false;
+  }
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  bool scene_valid = false;
+  __try { scene_valid = scene && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { scene_valid = false; }
+  void* message_class = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* delegate_class = FindRuntimeClass(&api, domain, "Delegate", "System");
+  void* method = nullptr;
+  if (scene_valid && message_class && api.method_get_param && api.type_get_name) {
+    void* iter = nullptr;
+    while (void* candidate = api.class_get_methods(message_class, &iter)) {
+      const char* name = api.method_get_name(candidate);
+      if (!name || strcmp(name, "TradingBankRequestItemPrice") != 0 ||
+          api.method_get_param_count(candidate) != 3) continue;
+      const void* scene_type = api.method_get_param(candidate, 0);
+      const void* config_type = api.method_get_param(candidate, 1);
+      const void* callback_type = api.method_get_param(candidate, 2);
+      const char* scene_name = scene_type ? api.type_get_name(scene_type) : nullptr;
+      const char* config_name = config_type ? api.type_get_name(config_type) : nullptr;
+      const char* callback_name = callback_type ? api.type_get_name(callback_type) : nullptr;
+      if (scene_name && strcmp(scene_name, "Sining.Scene") == 0 &&
+          config_name && strcmp(config_name, "System.Int32") == 0 &&
+          callback_name && strncmp(callback_name, "System.Action", 13) == 0) {
+        method = candidate;
+        break;
+      }
+    }
+  }
+  const char* create_types[] = {"System.Type", "System.Object", "System.String"};
+  void* create = delegate_class
+    ? FindTypedMethod(&api, delegate_class, "CreateDelegate", create_types, 3)
+    : nullptr;
+  const void* callback_type = method ? api.method_get_param(method, 2) : nullptr;
+  void* type_obj = callback_type ? api.type_get_object(callback_type) : nullptr;
+  const char* response_arg[] = {"Sining.H_Trading2C_GetTradingItemAvePrice"};
+  void* setter = response_class ? FindTypedMethod(&api, receiver_class, "set_ResponseType", response_arg, 1) : nullptr;
+  if (!scene_valid || !method || !create || !type_obj || !setter) {
+    BridgeDetachThread(api, thread);
+    SetNote("trading item price: method or callback unavailable");
+    return false;
+  }
+  if (g_item_price_callback) api.gchandle_free(g_item_price_callback);
+  if (g_item_price_receiver) api.gchandle_free(g_item_price_receiver);
+  g_item_price_callback = 0;
+  g_item_price_receiver = 0;
+  void* receiver = api.object_new(receiver_class);
+  uint32_t receiver_handle = receiver ? api.gchandle_new(receiver, true) : 0;
+  void* ctor = FindMethod(&api, receiver_class, ".ctor", 0);
+  bool ok = receiver_handle && ctor;
+  if (ok) DoorInvoke(&api, ctor, receiver, nullptr, &ok);
+  void* create_args[] = {type_obj, receiver, api.string_new("set_ResponseType")};
+  void* callback = ok && create_args[2] ? DoorInvoke(&api, create, nullptr, create_args, &ok) : nullptr;
+  uint32_t callback_handle = callback ? api.gchandle_new(callback, true) : 0;
+  if (!ok || !callback_handle) {
+    if (callback_handle) api.gchandle_free(callback_handle);
+    if (receiver_handle) api.gchandle_free(receiver_handle);
+    BridgeDetachThread(api, thread);
+    SetNote("trading item price: callback setup failed");
+    return false;
+  }
+  g_item_price_receiver = receiver_handle;
+  g_item_price_callback = callback_handle;
+  int32_t request_config = config_id;
+  void* args[] = {scene, &request_config, callback};
+  DoorInvoke(&api, method, nullptr, args, &ok);
+  AppendResponse("{\"state\":\"%s\"}", ok ? "dispatched" : "unknown");
+  BridgeDetachThread(api, thread);
+  SetNote(ok ? "trading item price request dispatched" : "trading item price invoke failed");
+  return true;
+}
+
 static bool InvokeTradingListItem() {
   if (!g_shared) return false;
   ClearResponse();
   const uint64_t scene_bits = g_shared->argument0;
   int64_t item_id = static_cast<int64_t>(g_shared->argument1);
-  int32_t count = 0, price = 0, price_version = 0, min_sell = 0;
+  int32_t count = 0, price = 0, price_version = 0, dynamic_price = 0;
   if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL || item_id <= 0 ||
-      sscanf_s(g_shared->note, "%d,%d,%d,%d", &count, &price, &price_version, &min_sell) != 4 ||
-      count <= 0 || price <= 0 || price_version < 0 || min_sell <= 0 || min_sell > count) {
+      sscanf_s(g_shared->note, "%d,%d,%d,%d", &count, &price, &price_version, &dynamic_price) != 4 ||
+      count <= 0 || price <= 0 || price_version < 0 || dynamic_price < 0 || dynamic_price > 1) {
     SetNote("trading list rejected: invalid parameters");
     return false;
   }
@@ -6122,6 +6369,7 @@ static bool InvokeTradingListItem() {
   void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
   void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
   void* method = nullptr;
+  bool dynamic_price_is_bool = false;
   if (message && api.method_get_param && api.type_get_name) {
     void* iter = nullptr;
     while (void* candidate = api.class_get_methods(message, &iter)) {
@@ -6129,17 +6377,23 @@ static bool InvokeTradingListItem() {
       if (!name || strcmp(name, "TradingBankRequestShangJiaItem") != 0 ||
           api.method_get_param_count(candidate) != 7) continue;
       const char* expected[] = {"Sining.Scene", "System.Int64", "System.Int32", "System.Int32",
-                                "System.Int32", "System.Int32"};
+                                "System.Int32"};
       bool match = true;
-      for (uint32_t i = 0; match && i < 6; ++i) {
+      for (uint32_t i = 0; match && i < 5; ++i) {
         const void* type = api.method_get_param(candidate, i);
         const char* actual = type ? api.type_get_name(type) : nullptr;
         match = actual && strcmp(actual, expected[i]) == 0;
       }
+      const void* dynamic_price_type = match ? api.method_get_param(candidate, 5) : nullptr;
+      const char* dynamic_price_name = dynamic_price_type ? api.type_get_name(dynamic_price_type) : nullptr;
+      const bool bool_param = dynamic_price_name && strcmp(dynamic_price_name, "System.Boolean") == 0;
+      const bool int_param = dynamic_price_name && strcmp(dynamic_price_name, "System.Int32") == 0;
+      match = match && (bool_param || int_param);
       const void* callback_type = api.method_get_param(candidate, 6);
       const char* callback_name = callback_type ? api.type_get_name(callback_type) : nullptr;
-      if (match && callback_name && strstr(callback_name, "System.Action<")) {
+      if (match && callback_name && strncmp(callback_name, "System.Action", 13) == 0) {
         method = candidate;
+        dynamic_price_is_bool = bool_param;
         break;
       }
     }
@@ -6150,15 +6404,22 @@ static bool InvokeTradingListItem() {
   __try { ok = ok && ReadObjectClass(scene) == scene_class; }
   __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
   if (ok) {
-    void* arguments[] = {scene, &item_id, &count, &price, &price_version, &min_sell, nullptr};
+    // 新签名第 6 参是 IsDynamicPrice：true 时服务端按平均价×PriceFloor 自动定价，
+    // 会忽略传入的 price。按指定价格上架必须传 false。
+    uint8_t dynamic_price_flag = dynamic_price ? 1 : 0;
+    int32_t legacy_min_sell = 1;
+    void* arguments[] = {scene, &item_id, &count, &price, &price_version,
+                         dynamic_price_is_bool ? static_cast<void*>(&dynamic_price_flag)
+                                               : static_cast<void*>(&legacy_min_sell),
+                         nullptr};
     void* exception = nullptr;
     const auto started = TradingUtcFileTime();
     api.runtime_invoke(method, nullptr, arguments, &exception);
     const auto ended = TradingUtcFileTime();
     if (exception) {
       char request[128] = {};
-      snprintf(request, sizeof(request), "item_id=%lld count=%d price=%d price_version=%d min_sell=%d",
-          item_id, count, price, price_version, min_sell);
+      snprintf(request, sizeof(request), "item_id=%lld count=%d price=%d price_version=%d dynamic_price=%d",
+          item_id, count, price, price_version, dynamic_price);
       SetTradingExceptionNote(api, "trading list raised managed exception", exception,
           "Sining.TradingBankMessage.TradingBankRequestShangJiaItem", "runtime_invoke",
           request, started, ended);
@@ -6173,97 +6434,6 @@ static bool InvokeTradingListItem() {
   }
   AppendResponse("{\"dispatched\":1}");
   SetNote("trading listing dispatched; verify bag and listing state before retry");
-  return true;
-}
-
-static bool InvokeTradingDecompose() {
-  if (!g_shared) return false;
-  ClearResponse();
-  const uint64_t scene_bits = g_shared->argument0;
-  const int64_t item_id = static_cast<int64_t>(g_shared->argument1);
-  int32_t action_id = 0;
-  int64_t npc_id = 0;
-  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL || item_id <= 0 ||
-      sscanf_s(g_shared->note, "%d,%lld", &action_id, &npc_id) != 2 ||
-      action_id != 4400 || npc_id <= 0) {
-    SetNote("trading decompose rejected: invalid scene, item or Baohe identity");
-    return false;
-  }
-  if (!g_main_thread_id || GetCurrentThreadId() != g_main_thread_id) {
-    SetNote("trading decompose rejected: game main thread unavailable");
-    return false;
-  }
-  Il2CppApi api{};
-  if (!LoadIl2Cpp(&api)) return false;
-  void* domain = api.domain_get();
-  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
-  if (!thread) return false;
-  void* message = FindRuntimeClass(&api, domain, "StrengthenMessage", "Sining");
-  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
-  void* method = nullptr;
-  if (message && api.method_get_param && api.type_get_name) {
-    void* iter = nullptr;
-    while (void* candidate = api.class_get_methods(message, &iter)) {
-      const char* name = api.method_get_name(candidate);
-      if (!name || strcmp(name, "Decompose") != 0 ||
-          api.method_get_param_count(candidate) != 5) continue;
-      const char* expected[] = {"Sining.Scene", "System.Collections.Generic.List<System.Int64>",
-                                "System.Int32", "System.Int64"};
-      bool match = true;
-      for (uint32_t i = 0; match && i < 4; ++i) {
-        const void* type = api.method_get_param(candidate, i);
-        const char* actual = type ? api.type_get_name(type) : nullptr;
-        match = actual && strcmp(actual, expected[i]) == 0;
-      }
-      const void* callback_type = api.method_get_param(candidate, 4);
-      const char* callback_name = callback_type ? api.type_get_name(callback_type) : nullptr;
-      if (match && callback_name && strstr(callback_name, "System.Action<")) {
-        method = candidate;
-        break;
-      }
-    }
-  }
-  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
-  bool ok = method && scene_class && api.class_from_type && api.object_new;
-  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
-  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
-  void* item_list = nullptr;
-  if (ok) {
-    void* list_class = api.class_from_type(api.method_get_param(method, 1));
-    item_list = list_class ? api.object_new(list_class) : nullptr;
-    void* ctor = list_class ? FindMethod(&api, list_class, ".ctor", 0) : nullptr;
-    void* add = list_class ? FindMethod(&api, list_class, "Add", 1) : nullptr;
-    ok = item_list && ctor && add;
-    if (ok) {
-      DoorInvoke(&api, ctor, item_list, nullptr, &ok);
-      void* add_args[] = {const_cast<int64_t*>(&item_id)};
-      if (ok) DoorInvoke(&api, add, item_list, add_args, &ok);
-    }
-  }
-  bool managed_exception_reported = false;
-  if (ok) {
-    void* arguments[] = {scene, item_list, &action_id, &npc_id, nullptr};
-    void* exception = nullptr;
-    const auto started = TradingUtcFileTime();
-    api.runtime_invoke(method, nullptr, arguments, &exception);
-    const auto ended = TradingUtcFileTime();
-    if (exception) {
-      char request[128] = {};
-      snprintf(request, sizeof(request), "item_id=%lld action_id=%d npc_id=%lld",
-          static_cast<long long>(item_id), action_id, static_cast<long long>(npc_id));
-      SetTradingExceptionNote(api, "trading decompose raised managed exception", exception,
-          "Sining.StrengthenMessage.Decompose", "runtime_invoke", request, started, ended);
-      managed_exception_reported = true;
-      ok = false;
-    }
-  }
-  BridgeDetachThread(api, thread);
-  if (!ok) {
-    if (!managed_exception_reported) SetNote("trading decompose method or list signature unavailable");
-    return false;
-  }
-  AppendResponse("{\"dispatched\":1,\"item_id\":%lld}", static_cast<long long>(item_id));
-  SetNote("trading decompose dispatched; verify the item disappeared from bag before retry");
   return true;
 }
 
@@ -6699,7 +6869,8 @@ static bool InvokeDealAction() {
 static bool InvokeDungeonDoor() {
   if (g_shared && g_shared->argument2 == 24) return InvokeTradingTakeoutAll();
   if (g_shared && g_shared->argument2 == 25) return InvokeTradingListItem();
-  if (g_shared && g_shared->argument2 == 26) return InvokeTradingDecompose();
+  if (g_shared && g_shared->argument2 == 26) return InvokeTradingItemPrice(false);
+  if (g_shared && g_shared->argument2 == 27) return InvokeTradingItemPrice(true);
   if (g_shared && g_shared->argument2 >= 20 && g_shared->argument2 <= 23) {
     return InvokeDealAction();
   }
@@ -8534,7 +8705,7 @@ static DWORD WINAPI CommandThread(void*) {
         }
         // 装备操作的容器遍历和派发必须在游戏线程；窗口不可用时拒绝，
         // 不允许落回命令线程执行。其他已有命令仍沿用原行为。
-        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25 || g_shared->argument2 == 26))) {
+        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25))) {
           g_shared->result = -10;
           g_shared->status = XYJZ_STATUS_ERROR;
           SetNote(trading_main_query ? "trading diagnostic rejected: game main thread unavailable"

@@ -4,6 +4,8 @@ from functools import lru_cache
 from time import monotonic
 
 UI_POLL_DELAY_MS = 500
+UI_STABLE_DELAY_MS = 1000
+UI_STABLE_CHECKS = 3
 UI_WAIT_SECONDS = 180.0
 ROLE_INDEX_MIN = 1
 ROLE_INDEX_MAX = 3
@@ -291,9 +293,21 @@ def login_via_bridge(row, verify, *, timeout=UI_WAIT_SECONDS):
         if not entered.get('dispatched'):
             raise ValueError('桥接未能派发进入游戏')
         yield 800, '已派发进入游戏，等待场景加载'
-        yield from _wait_ui_stage(
+        state = yield from _wait_ui_stage(
             bridge, verify, {'game'}, deadline,
             '等待进入游戏（区服维护或拒绝进入时会保持原界面）')
+        # Entering the game scene is followed by local loading/setup. Do not
+        # report completion or trigger account-side actions until repeated
+        # observations confirm that the game stage has stayed stable.
+        stable_checks = 0
+        while stable_checks < UI_STABLE_CHECKS:
+            yield (
+                UI_STABLE_DELAY_MS,
+                f'已进入游戏，确认界面稳定（{stable_checks + 1}/{UI_STABLE_CHECKS}）',
+            )
+            state = yield from _wait_ui_stage(
+                bridge, verify, {'game'}, deadline, '等待游戏界面稳定')
+            stable_checks += 1
         yield 1500, '已进入游戏'
     finally:
         bridge.close()

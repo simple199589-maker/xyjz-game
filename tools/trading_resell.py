@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -49,9 +50,6 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
     target_count = parse_positive_int(raw.get("target_count", -1), "上架数量", allow_unlimited=True)
     price_ratio = _percentage(raw.get("price_ratio", 100), "最低价比例") if price_mode == "market" else Decimal(100)
     fixed_price = parse_positive_int(raw.get("fixed_price", 1), "手动上架价格") if price_mode == "fixed" else 0
-    cost_price = int(raw.get("cost_price", 0) or 0)
-    if cost_price < 0 or cost_price > 0x7FFFFFFF:
-        raise ValueError("成本单价无效")
     money_type = int(raw.get("money_type", 0) or 0)
     if not 0 <= money_type <= 0x7FFFFFFF:
         raise ValueError("商品货币类型无效")
@@ -66,7 +64,13 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(pending, dict):
             raise ValueError("待确认上架记录无效")
         try:
-            pending = {"item_id": parse_positive_int(pending.get("item_id"), "待确认物品编号"),
+            try:
+                item_id = int(str(pending.get("item_id")).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError("待确认物品编号无效") from exc
+            if not 1 <= item_id <= 0x7FFF_FFFF_FFFF_FFFF:
+                raise ValueError("待确认物品编号无效")
+            pending = {"item_id": item_id,
                        "count": parse_positive_int(pending.get("count"), "待确认数量"),
                        "price": parse_positive_int(pending.get("price"), "待确认价格")}
         except ValueError as exc:
@@ -81,7 +85,6 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
         "price_mode": price_mode,
         "price_ratio": float(price_ratio),
         "fixed_price": fixed_price,
-        "cost_price": cost_price,
         "target_count": target_count,
         "remaining_count": remaining,
         "pending_listing": pending,
@@ -174,3 +177,194 @@ def available_to_list(*, item_count: int, remaining_count: int) -> int:
     if remaining == 0:
         return 0
     return count if remaining == -1 else min(count, remaining)
+
+
+_SALE_ITEM_RE = re.compile(r"(?<!未)成功出售\s*(.+?)\s*[xX×]\s*(\d+)")
+_SALE_MARK_RE = re.compile(r"(?<!未)成功出售")
+_SALE_ITEM_COUNT_RE = re.compile(r"(\d+)\s*个交易行物品")
+_SALE_TOTAL_RES = (
+    re.compile(r"总共获得\s*(\d+)\s*九州通宝"),
+    re.compile(r"总共获得\s*九州通宝\s*[xX×]?\s*(\d+)"),
+)
+_SALE_TAX_RES = (
+    re.compile(r"收取交易税\s*(\d+)\s*九州通宝"),
+    re.compile(r"收取交易税\s*九州通宝\s*[xX×]?\s*(\d+)"),
+)
+_MAIL_COLOR_RE = re.compile(r"\[/?color(?:=[^\]]*)?\]", re.IGNORECASE)
+
+
+def _strip_mail_markup(text: str) -> str:
+    return _MAIL_COLOR_RE.sub("", str(text or ""))
+
+
+def _clean_sold_name(name: str) -> str:
+    value = _strip_mail_markup(name).strip()
+    while len(value) >= 2 and value.startswith("[") and value.endswith("]"):
+        value = value[1:-1].strip()
+    while len(value) >= 2 and value.startswith("【") and value.endswith("】"):
+        value = value[1:-1].strip()
+    return value
+
+
+def parse_sale_mail(*, title: str, content: str, money: int = 0) -> dict[str, Any] | None:
+    """解析交易行售出邮件，返回售出商品、订单金额、交易税和实际入账通宝。"""
+    title = _strip_mail_markup(title).strip()
+    content = _strip_mail_markup(content)
+    has_sale_phrase = "出售成功" in title or bool(_SALE_MARK_RE.search(content))
+    has_settlement = ("交易税" in content or "总共获得" in content) and "九州通宝" in content
+    if not has_sale_phrase and not has_settlement:
+        return None
+    items = []
+    for match in _SALE_ITEM_RE.finditer(content):
+        name = _clean_sold_name(match.group(1))
+        count = int(match.group(2))
+        if name and count > 0:
+            items.append({"name": name, "count": count})
+    if not items:
+        count_match = _SALE_ITEM_COUNT_RE.search(content)
+        if count_match and int(count_match.group(1)) > 0:
+            items.append({"name": "交易行物品", "count": int(count_match.group(1))})
+    order_total = sum(
+        int(value) for pattern in _SALE_TOTAL_RES for value in pattern.findall(content))
+    tax = sum(int(value) for pattern in _SALE_TAX_RES for value in pattern.findall(content))
+    credited = int(money or 0)
+    if credited <= 0:
+        if order_total > 0:
+            credited = max(order_total - tax, 0)
+        else:
+            credited = 0
+    if credited <= 0 and order_total <= 0:
+        return None
+    return {
+        "title": title,
+        "items": items,
+        "order_total": order_total,
+        "tax": tax,
+        "income": credited,
+    }
+
+
+def sales_stats_path(settings_path: Path) -> Path:
+    return Path(settings_path).with_name("trading_resell_sales.json")
+
+
+def _empty_sales_stats() -> dict[str, Any]:
+    return {
+        "processed_mail_ids": [],
+        "sold_items": {},
+        "item_count": 0,
+        "income_total": 0,
+        "order_total": 0,
+        "tax_total": 0,
+    }
+
+
+def load_sales_stats(path: Path) -> dict[str, Any]:
+    stats = _empty_sales_stats()
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return stats
+    if not isinstance(raw, dict):
+        return stats
+    ids = raw.get("processed_mail_ids")
+    if isinstance(ids, list):
+        stats["processed_mail_ids"] = [str(value) for value in ids if value]
+    sold = raw.get("sold_items")
+    if isinstance(sold, dict):
+        stats["sold_items"] = {str(name): int(count) for name, count in sold.items()
+                               if int(count) > 0}
+    for key in ("item_count", "income_total", "order_total", "tax_total"):
+        try:
+            stats[key] = max(0, int(raw.get(key) or 0))
+        except (TypeError, ValueError):
+            stats[key] = 0
+    if stats["item_count"] > 0 and stats["income_total"] <= 0:
+        return _empty_sales_stats()
+    return stats
+
+
+def _save_sales_stats(path: Path, stats: dict[str, Any]) -> None:
+    with _lock:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+
+
+def reset_sales_stats(path: Path | None) -> dict[str, Any]:
+    """清空售出统计；低吸高抛每次启动都从 0 开始统计。"""
+    stats = _empty_sales_stats()
+    if path is not None:
+        _save_sales_stats(path, stats)
+    return stats
+
+
+def record_sale_mails(path: Path | None, details: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """从已领取邮件中解析新的售出记录并累计统计；同一邮件只统计一次。"""
+    stats = load_sales_stats(path) if path is not None else _empty_sales_stats()
+    processed = set(stats["processed_mail_ids"])
+    new_ids: list[str] = []
+    new_sold: dict[str, int] = {}
+    new_records: list[dict[str, Any]] = []
+    new_count = new_income = new_order = new_tax = 0
+    for row in details:
+        if int(row.get("state") or 0) != 4:
+            continue
+        mail_id = str(row.get("mail_id") or "").strip()
+        if not mail_id or mail_id in processed:
+            continue
+        parsed = parse_sale_mail(
+            title=str(row.get("title") or ""),
+            content=str(row.get("content") or ""),
+            money=int(row.get("money") or 0),
+        )
+        if parsed is None:
+            continue
+        processed.add(mail_id)
+        new_ids.append(mail_id)
+        record_income = int(parsed.get("income") or 0)
+        record_order = int(parsed.get("order_total") or 0)
+        record_tax = int(parsed.get("tax") or 0)
+        new_income += record_income
+        new_order += record_order
+        new_tax += record_tax
+        parsed_items = parsed.get("items") or [{"name": parsed.get("title") or "交易行商品", "count": 1}]
+        record_items = []
+        for sold in parsed_items:
+            name = str(sold.get("name") or "").strip() or "交易行商品"
+            count = int(sold.get("count") or 0)
+            if count <= 0:
+                continue
+            record_items.append({"name": name, "count": count})
+            new_sold[name] = new_sold.get(name, 0) + count
+            new_count += count
+            stats["sold_items"][name] = int(stats["sold_items"].get(name, 0)) + count
+        new_records.append({
+            "mail_id": int(row.get("mail_id") or 0),
+            "title": str(parsed.get("title") or ""),
+            "items": record_items,
+            "income": record_income,
+            "order_total": record_order,
+            "tax": record_tax,
+        })
+    if not new_ids:
+        return stats, None
+    stats["processed_mail_ids"].extend(new_ids)
+    stats["processed_mail_ids"] = stats["processed_mail_ids"][-2000:]
+    stats["item_count"] = int(stats.get("item_count") or 0) + new_count
+    stats["income_total"] = int(stats.get("income_total") or 0) + new_income
+    stats["order_total"] = int(stats.get("order_total") or 0) + new_order
+    stats["tax_total"] = int(stats.get("tax_total") or 0) + new_tax
+    if path is not None:
+        _save_sales_stats(path, stats)
+    summary = {
+        "sold_items": new_sold,
+        "item_count": new_count,
+        "income": new_income,
+        "order_total": new_order,
+        "tax": new_tax,
+        "records": new_records,
+    }
+    return stats, summary

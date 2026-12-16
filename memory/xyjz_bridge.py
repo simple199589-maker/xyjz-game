@@ -18,9 +18,8 @@ from tools import trading_diagnostics as trading_trace
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121606
-UI_CONTROL_BUILD = 2026121606
-TRADING_DECOMPOSE_BUILD = 2026121601
+BUILD_ID = 2026121613
+UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
 CHAT_SEND_BUILD = 2026121002
@@ -1424,7 +1423,8 @@ class XyjzBridge:
             if not 0 <= selected < 32:
                 raise ValueError("角色索引必须在 0 到 31 之间")
             note = None
-            arguments = (selected, 0, 0)
+            # argument1 明确表示按零基序号选择，不再依赖共享 note 文本判断。
+            arguments = (selected, 1, 0)
         return self._ui_json(CMD_UI_SELECT_ROLE, timeout=timeout,
                              label="选择角色", arguments=arguments, note=note)
 
@@ -1571,10 +1571,10 @@ class XyjzBridge:
         if self.build_id < 2026112905:
             raise RuntimeError("当前桥接缺少积分券兑换接口，请重启游戏")
         self._require_capability(CAP_DUNGEON_DOOR, "积分券兑换")
+        from tools.privilege_catalog import load_privilege_catalog
+        # 限购以客户端配置为准（每天重置），不再使用写死的旧上限。
+        limits = {int(row["id"]): int(row["limit"]) for row in load_privilege_catalog()}
         scene, config, qty = int(scene_address), int(config_id), int(count)
-        limits = {**{i: 6 for i in range(331003, 331008)}, 331008: 5,
-                  **{i: 999 for i in range(333001, 333011)},
-                  **{i: 999 for i in range(334001, 334011)}}
         if not 0x10000 <= scene < 0x0000800000000000 or config not in limits or not 1 <= qty <= limits[config]:
             raise ValueError("积分券兑换场景、商品或数量无效")
         return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="积分券兑换",
@@ -1916,40 +1916,49 @@ class XyjzBridge:
                               arguments=(scene, 0, 24))
 
     def trading_list_item(self, *, scene_address: int, item_id: int, count: int,
-                          price: int, price_version: int, min_sell: int = 1,
+                          price: int, price_version: int, dynamic_price: bool = False,
                           timeout: float = 10.0) -> str:
-        """提交一次交易行上架；派发状态不代表服务端已接受，不能据此自动重发。"""
-        if self.build_id < 2026121506:
+        """提交一次交易行上架；派发状态不代表服务端已接受，不能据此自动重发。
+
+        dynamic_price=True 表示按游戏最低价动态定价（服务端会忽略传入 price）；
+        需要按指定 price 上架时必须保持 False。
+        """
+        if self.build_id < 2026121613:
             raise RuntimeError("交易行上架需要新版 bridge，请重新编译并重启游戏")
         self._require_capability(CAP_DUNGEON_DOOR, "交易行上架")
-        scene, item, quantity, asking, version, minimum = map(
-            int, (scene_address, item_id, count, price, price_version, min_sell))
+        scene, item, quantity, asking, version = map(
+            int, (scene_address, item_id, count, price, price_version))
+        flag = 1 if dynamic_price else 0
         if not 0x10000 <= scene < 0x0000800000000000 or not 0 < item <= 0x7fffffffffffffff:
             raise ValueError("上架场景或物品编号无效")
         if not 1 <= quantity <= 0x7fffffff or not 1 <= asking <= 0x7fffffff:
             raise ValueError("上架数量或价格无效")
-        if not 0 <= version <= 0x7fffffff or not 1 <= minimum <= quantity:
-            raise ValueError("上架价格版本或最小购买数量无效")
+        if not 0 <= version <= 0x7fffffff:
+            raise ValueError("上架价格版本无效")
         return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行上架派发结果",
                               arguments=(scene, item, 25),
-                              note=f"{quantity},{asking},{version},{minimum}".encode("ascii"))
+                              note=f"{quantity},{asking},{version},{flag}".encode("ascii"))
 
-    def trading_decompose(self, *, scene_address: int, item_id: int, npc_id: int,
-                          action_id: int = 4400, timeout: float = 10.0) -> str:
-        """派发单件装备分解；派发结果不代表服务端已完成，调用方须核对背包。"""
-        if self.build_id < TRADING_DECOMPOSE_BUILD:
-            raise RuntimeError("装备分解需要新版 bridge，请重新编译并重启游戏和助手")
-        self._require_capability(CAP_DUNGEON_DOOR, "装备分解")
-        scene, item, npc, action = map(int, (scene_address, item_id, npc_id, action_id))
-        if not 0x10000 <= scene < 0x0000800000000000:
-            raise ValueError("装备分解场景地址无效")
-        if not 0 < item <= 0x7fffffffffffffff or not 0 < npc <= 0x7fffffffffffffff:
-            raise ValueError("装备或宝和单位编号无效")
-        if action != 4400:
-            raise ValueError("宝和分解动作编号无效")
-        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="装备分解派发结果",
-                              arguments=(scene, item, 26),
-                              note=f"{action},{npc}".encode("ascii"))
+    def trading_item_price(self, *, scene_address: int, config_id: int,
+                           timeout: float = 10.0) -> str:
+        """请求当前物品均价与价格版本；随后用 trading_item_price_status 轮询响应。"""
+        if self.build_id < 2026121611:
+            raise RuntimeError("交易行均价查询需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行均价查询")
+        scene = int(scene_address)
+        config = int(config_id)
+        if not 0x10000 <= scene < 0x0000800000000000 or not 1 <= config <= 0x7fffffff:
+            raise ValueError("交易行均价查询参数无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行均价查询",
+                              arguments=(scene, config, 26))
+
+    def trading_item_price_status(self, *, timeout: float = 10.0) -> str:
+        """读取交易行均价查询的响应状态。"""
+        if self.build_id < 2026121611:
+            raise RuntimeError("交易行均价查询需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行均价查询结果")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行均价查询结果",
+                              arguments=(0, 0, 27))
 
     @trading_trace.bridge_entry
     def trading_item_detail(self, *, scene_address: int, config_id: int, money_type: int,
@@ -2123,6 +2132,12 @@ class XyjzBridge:
                                request_payload, len(request_payload))
             if note is not None:
                 shared.note = note
+            else:
+                ctypes.memset(
+                    ctypes.addressof(shared) + _Shared.note.offset,
+                    0,
+                    _Shared.note.size,
+                )
             self._sequence = max(self._sequence + 1, int(shared.seq) + 1)
             sequence = self._sequence
             if trading_command:

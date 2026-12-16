@@ -46,6 +46,10 @@ class MailLayout:
     mail_items: int
     main_scene_component: int
     mail_items_type: str
+    mail_item_info: int = 0
+    mail_info_class: int = 0
+    mail_info_money: int = 0
+    mail_info_items: int = 0
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,25 @@ def _field(item: dict[str, Any], name: str) -> dict[str, Any]:
     return value
 
 
+def _optional_class(data: dict[str, Any], name: str) -> dict[str, Any] | None:
+    classes = data.get("assemblies")
+    if not isinstance(classes, list):
+        return None
+    item = next((entry for entry in classes if isinstance(entry, dict) and entry.get("class") == name), None)
+    return item if isinstance(item, dict) and item.get("class_address") else None
+
+
+def _optional_field(item: dict[str, Any], name: str) -> int:
+    value = next(
+        (entry for entry in item.get("fields", []) if isinstance(entry, dict) and entry.get("name") == name),
+        None,
+    )
+    try:
+        return int(_to_int(value["offset"])) if isinstance(value, dict) and "offset" in value else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def layout_from_reflection(raw: str) -> MailLayout:
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -90,6 +113,7 @@ def layout_from_reflection(raw: str) -> MailLayout:
     component = _class(data, MAIL_COMPONENT_CLASS)
     main_scene = _class(data, MAIL_MAIN_SCENE_CLASS)
     items_field = _field(component, "<MailItems>k__BackingField")
+    info = _optional_class(data, "MailItemInfo")
     return MailLayout(
         mail_item_class=_to_int(item["class_address"]),
         mail_component_class=_to_int(component["class_address"]),
@@ -101,6 +125,10 @@ def layout_from_reflection(raw: str) -> MailLayout:
         mail_items=_to_int(items_field["offset"]),
         main_scene_component=_to_int(_field(main_scene, "<MailComponent>k__BackingField")["offset"]),
         mail_items_type=str(items_field.get("type") or ""),
+        mail_item_info=_optional_field(item, "<MailItemInfo>k__BackingField"),
+        mail_info_class=_to_int(info["class_address"]) if info else 0,
+        mail_info_money=_optional_field(info, "<Money>k__BackingField") if info else 0,
+        mail_info_items=_optional_field(info, "<Items>k__BackingField") if info else 0,
     )
 
 

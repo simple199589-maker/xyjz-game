@@ -36,6 +36,7 @@ _GATE_POSITIONS_LOCK = threading.RLock()
 # 对话已发出去却一直读不到「进入」按钮：多半是没门票或条件不够。
 # 不能无限重试，等这么久就停下来告诉用户原因。
 ENTER_OPTION_TIMEOUT = 20.0
+DOOR_SNAPSHOT_GRACE = 4.0     # 已确认的门短暂卸载时保留路线的时间（秒）
 # 退本回到大地图后的冷却：场景就绪后等这么久再开始下一次进本。
 EXIT_COOLDOWN_SECONDS = 6.0
 
@@ -504,6 +505,7 @@ class DungeonRun:
     pull_confirmed_at: float | None = None
     door: dict[str, Any] | None = None
     door_scene: int = 0
+    door_missing_since: float | None = None
     door_opened: bool = False
     # 对话发出后开始计时：等「进入」按钮出现的时间上限。
     enter_wait_at: float = 0.0
@@ -662,6 +664,7 @@ class DungeonRun:
             self.last_failed_door = self.door_key(self.door)
         self.door = None
         self.door_scene = 0
+        self.door_missing_since = None
         self.door_opened = False
         self.enter_wait_at = 0.0
         self.door_path.clear()
@@ -891,6 +894,7 @@ class DungeonRun:
             self.ready_at = 0
             self.door = None
             self.door_scene = 0
+            self.door_missing_since = None
             self.door_opened = False
             self.entry_origin_map = None
             self.door_path.clear()
@@ -943,6 +947,7 @@ class DungeonRun:
             elif host.current_map_id() == self.entry_origin_map:
                 self.door = None
                 self.door_scene = 0
+                self.door_missing_since = None
                 self.door_opened = False
                 self.door_path.clear()
                 self.door_path_index = self.door_plan_attempt = 0
@@ -2220,17 +2225,38 @@ class DungeonRun:
             self.note_gate_positions(host, candidates)
             self.door = min(candidates, key=lambda item: (self.door_key(item[1]) == self.last_failed_door, item[0]))[1]
             self.door_scene = snapshot.scene_address
-            # 先保留本轮搜索进度；门短暂卸载/消失后继续搜未查区域。
-            # 真正进本再退本时由场景切换逻辑重置整轮搜索。
+            self.door_missing_since = None
+            # 保留本轮搜索进度；已确认的门短暂缺项时先按最后真实位置
+            # 继续接近，超过宽限才清门换下一个候选。真正进本再退本时
+            # 由场景切换逻辑重置整轮搜索。
             self.gate_observations.clear()
             self._clear_gate_queue()
             self.publish(host, f"自动进门：靠近最近传送门 {self.door.get('config_name', '')}")
         door = next((fields for row in snapshot.entities if
                      self.door_key(fields := json.loads(row["fields"])) == self.door_key(self.door)), None)
-        if door is None or door.get("is_dead") or door.get("is_disposed"):
-            self.reset_door(now, skip=True)
-            self.publish(host, "自动进门：入口已消失，重新扫描可用传送门")
-            return
+        door_live = door is not None and not door.get("is_dead") and not door.get("is_disposed")
+        if not door_live:
+            # 客户端按角色位置裁剪场景单位，绕障或短暂切页时，已确认的门
+            # 会有一两帧不在快照中。立即 reset_door 会清掉当前路线和整轮
+            # 找门搜索进度，导致找到门后再回头重扫。先按最后真实位置继续
+            # 赶路，但不可见的门绝不发起对话或进入点击。
+            if self.door_missing_since is None:
+                self.door_missing_since = now
+                # 门离开快照后，之前的对话界面不再可信；恢复为可交互后
+                # 重新发起一次对话，不能拿旧提示直接点“进入”。
+                self.door_opened = False
+                self.publish(
+                    host,
+                    f"自动进门：入口暂不可见，保留当前路线等待快照恢复（最多 {DOOR_SNAPSHOT_GRACE:g} 秒）",
+                )
+            if now - self.door_missing_since > DOOR_SNAPSHOT_GRACE:
+                self.reset_door(now, skip=True)
+                self.publish(host, "自动进门：入口持续消失，重新扫描可用传送门")
+                return
+            door = self.door
+        elif self.door_missing_since is not None:
+            self.door_missing_since = None
+            self.publish(host, "自动进门：入口重新可见，继续当前路线")
         pos = door["position"]
         if (self.door_path and not self.door_path_escape
                 and math.dist(self.door_path[-1], (float(pos[0]), float(pos[2]))) > 1.9):
@@ -2257,6 +2283,10 @@ class DungeonRun:
                 self.move_at = now
                 return
             self.door_walk(host, pos, now)
+            return
+        if not door_live:
+            # 已到记忆中门的位置，但门尚未恢复可交互，原地等下一份快照。
+            self.move_at = now
             return
         if not self.door_opened:
             host._bridge.dungeon_door(scene_address=host._scene_address,

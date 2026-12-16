@@ -7,8 +7,9 @@ from common.paths import local_root
 
 PATH = local_root(Path(__file__).resolve().parents[2]) / "runtime" / "reports" / "hotkeys.json"
 LABELS = {"panel": "显示或隐藏面板", "forward": "向前传送", "speed": "速度开关",
-          "pk_toggle": "锁人开关", "pk_list": "锁最近的名单玩家", "pk_free": "锁最近的玩家",
-          "pk_cancel": "清掉当前选中（锁人继续）"}
+          "pk_toggle": "锁人开关", "pk_list": "在名单内切换锁人目标",
+          "pk_free": "切换到附近任意玩家（含名单外）",
+          "pk_cancel": "清掉当前选中（按 Tab 重新锁定）"}
 SPECIAL = {"TAB": 0x09, "DEL": 0x2e, "DELETE": 0x2e, "SPACE": 0x20, "ESC": 0x1b, "ESCAPE": 0x1b}
 
 def defaults(toggle_key=0x7b):

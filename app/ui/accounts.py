@@ -21,6 +21,7 @@ STORE = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'XYJZHelper' / 'ac
 NAMES = {name.casefold() for name in PROCESS_NAMES}
 WM_CLOSE = 0x0010
 SW_HIDE = 0
+SW_MINIMIZE = 6
 SW_RESTORE = 9
 CHECKED = '☑'
 UNCHECKED = '☐'
@@ -90,7 +91,7 @@ def checked(binding):
 
 
 def window_action(binding, action):
-    """Hide, restore, or request a graceful close of a validated game window."""
+    """Hide, minimize, restore, or request a graceful close of a game window."""
     proc = checked(binding)
     hwnd = int(binding[2])
     u = _user32()
@@ -102,6 +103,8 @@ def window_action(binding, action):
     u.PostMessageW.restype = wt.BOOL
     if action == 'hide':
         u.ShowWindow(wt.HWND(hwnd), SW_HIDE)
+    elif action == 'minimize':
+        u.ShowWindow(wt.HWND(hwnd), SW_MINIMIZE)
     elif action == 'show':
         u.ShowWindow(wt.HWND(hwnd), SW_RESTORE)
         u.SetForegroundWindow(wt.HWND(hwnd))
@@ -203,10 +206,11 @@ class Editor(simpledialog.Dialog):
 
 
 class AccountWindow(tk.Toplevel):
-    def __init__(self, parent):
+    def __init__(self, parent, *, start_panel=None):
         data = json.loads(protect(STORE.read_bytes(), True)) if STORE.exists() else {}
         super().__init__(parent)
         self.title('侠义九州 · 账号管理')
+        self._start_panel_callback = start_panel
         self.rows = data.get('rows', {})
         for row in self.rows.values():
             row.pop('target', None)
@@ -442,7 +446,7 @@ class AccountWindow(tk.Toplevel):
         elif action == '登录':
             self.login_account(key)
         elif action in ('隐藏', '显示', '关闭'):
-            self.manage_window(key, action)
+            self.manage_window(key, {'隐藏': 'hide', '显示': 'show', '关闭': 'close'}[action])
 
     def add(self):
         if self.queue:
@@ -574,11 +578,17 @@ class AccountWindow(tk.Toplevel):
                 self.queue.pop(0)
                 self._logged_in.add(key)
             if self.queue:
+                if key:
+                    self._after_login(key)
                 self.launch()
             else:
                 self.stop()
                 if key:
-                    self.note.configure(text=f"{self.rows[key].get('user', '')} 已登录")
+                    issues = self._after_login(key)
+                    note = f"{self.rows[key].get('user', '')} 已登录"
+                    if issues:
+                        note += '；' + '；'.join(issues)
+                    self.note.configure(text=note)
                     self.refresh()
                 else:
                     self._update_batch_controls()
@@ -597,6 +607,31 @@ class AccountWindow(tk.Toplevel):
         self._steps = steps
         self.job = self.after(delay, self.run_steps, steps)
         self._update_batch_controls()
+
+    def _after_login(self, key):
+        """Start the hidden script panel and minimize the logged-in game."""
+        row = self.rows.get(key) or {}
+        binding = row.get('binding')
+        if not (isinstance(binding, list) and len(binding) >= 3):
+            return ['游戏窗口信息不可用']
+        issues = []
+        starter = getattr(self, '_start_panel_callback', None)
+        if callable(starter):
+            try:
+                starter(int(binding[0]))
+            except Exception as exc:
+                from app.core.logging import disk_log_exception
+
+                disk_log_exception('自动登录启动脚本面板', exc)
+                issues.append(f'脚本面板启动失败：{exc}')
+        try:
+            window_action(binding, 'minimize')
+        except Exception as exc:
+            from app.core.logging import disk_log_exception
+
+            disk_log_exception('自动登录最小化游戏窗口', exc)
+            issues.append(f'游戏窗口最小化失败：{exc}')
+        return issues
 
     def steps(self, row):
         pid, created, _ = row['binding']

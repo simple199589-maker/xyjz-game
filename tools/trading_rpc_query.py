@@ -195,14 +195,18 @@ def parse_search_response(body: bytes, *, page: int, names: dict[int, str], prop
         if 7 in item:
             equip = _decode(_bytes(item, 7))
             # EquipMsg.GuiShu (14) 是 OpInt32；客户端将其赋给
-            # UnblockingState，图标对状态 1、2 显示“封”。缺失时不猜测。
+            # UnblockingState，图标对状态 1、2 显示“封”。
+            # proto3 会省略默认值 0：装备记录存在而字段 14 缺失时就是未封。
+            sealed = False
             if 14 in equip:
                 try:
                     seal_state = _scalar(_decode(_bytes(equip, 14)), 1)
                     if seal_state in (0, 1, 2, 3):
                         sealed = seal_state in (1, 2)
+                    else:
+                        sealed = None
                 except ValueError:
-                    pass
+                    sealed = None
             keys = []
             for key_wire, value in equip.get(1, []):
                 if key_wire == 0:

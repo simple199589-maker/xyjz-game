@@ -316,13 +316,20 @@ class AppShell(tk.Tk):
     def _tray_accounts(self, icon: Any, item: Any) -> None:
         self._actions.put(self._open_accounts)
 
+    def _start_script_panel(self, pid: int) -> None:
+        host = self._host
+        if host is None:
+            raise RuntimeError('脚本会话宿主尚未启动')
+        host.start_panel(pid, show=False)
+
     def _open_accounts(self) -> None:
         from app.ui.accounts import AccountWindow
 
         try:
             window = getattr(self, "_accounts", None)
             if window is None or not window.winfo_exists():
-                self._accounts = window = AccountWindow(self)
+                self._accounts = window = AccountWindow(
+                    self, start_panel=self._start_script_panel)
             window.deiconify()
             window.lift()
             window.focus_force()

@@ -50,6 +50,23 @@ class LiveTaskRead:
     observer_address: int = 0
 
 
+@dataclass(frozen=True)
+class _TypedUnitIndex:
+    """Best-effort snapshot of ``UnitComponent.UnitsTypesDict``.
+
+    The map's ``Units`` dictionary is the source of object addresses, while
+    this index stores the same live IDs grouped by ``UnitType``.  It is kept
+    separately so a missing master-dictionary entry cannot silently turn into
+    a complete, empty scene snapshot.
+    """
+
+    dictionary: int
+    entries: tuple[tuple[int, int], ...]
+    lists: tuple[tuple[int, int, int], ...]
+    ids: frozenset[int]
+    error: str = ""
+
+
 def _as_address(value: object) -> int:
     try:
         return int(str(value), 0)
@@ -201,26 +218,55 @@ def _dictionary_entries(pm: Any, dictionary: int) -> list[tuple[int, int]]:
     return result
 
 
-def _typed_unit_ids(pm: Any, component: int) -> list[int]:
-    """Read the current ``UnitsTypesDict`` lists as Int64 unit IDs.
+def _read_typed_unit_index(pm: Any, component: int) -> _TypedUnitIndex:
+    """Read and validate the current ``UnitsTypesDict`` lists.
 
     ``UnitComponent.UnitsTypesDict`` is a ``OneToManyList<UnitType, Int64>``.
     Its list values are IDs, not object pointers; treating them as Unit
     references was the source of the previous missing NPC/monster rows.
     """
     typed = _read_ptr(pm, component + 88)
-    result: list[int] = []
-    for _unit_type, listing in _dictionary_entries(pm, typed):
+    if not typed:
+        return _TypedUnitIndex(0, (), (), frozenset(), "单位类型索引不可读取")
+    entries = tuple(_dictionary_entries(pm, typed))
+    if not entries:
+        return _TypedUnitIndex(typed, entries, (), frozenset(), "单位类型索引为空")
+    lists: list[tuple[int, int, int]] = []
+    ids: set[int] = set()
+    error = ""
+    for _unit_type, listing in entries:
         items = _read_ptr(pm, listing + 0x10)
         count = _read_i32(pm, listing + 0x18)
         length = _array_length(pm, items)
         if not items or count is None or not 0 <= count <= length <= 4096:
+            error = "单位类型列表读取不完整"
             continue
-        for index in range(count):
-            raw = _read(pm, items + 0x20 + index * 8, 8)
-            if raw and len(raw) == 8:
-                result.append(struct.unpack("<q", raw)[0])
-    return result
+        lists.append((listing, items, count))
+        if not count:
+            continue
+        raw = _read(pm, items + 0x20, count * 8)
+        if raw is None or len(raw) != count * 8:
+            error = "单位类型列表内容读取不完整"
+            continue
+        for offset in range(0, len(raw), 8):
+            unit_id = struct.unpack_from("<q", raw, offset)[0]
+            if unit_id <= 0:
+                error = "单位类型列表包含无效编号"
+                continue
+            ids.add(unit_id)
+    # A list can be rebuilt while these small remote reads are in progress.
+    # Do not publish a mixed type index as negative search evidence.
+    if _read_ptr(pm, component + 88) != typed or tuple(_dictionary_entries(pm, typed)) != entries:
+        error = "单位类型索引读取时变化"
+    return _TypedUnitIndex(typed, entries, tuple(lists), frozenset(ids), error)
+
+
+def _typed_unit_ids(pm: Any, component: int) -> list[int]:
+    """Return current typed-index unit IDs for diagnostic callers."""
+    index = _read_typed_unit_index(pm, component)
+    if index.error:
+        return []
+    return sorted(index.ids)
 
 
 def _read_live_units(pm: Any, component: int, layout: RuntimeLayout, *,
@@ -406,9 +452,11 @@ def read_bound_task_state(
     hero = _read_ptr(pm, scene + 104)
     dictionary = _read_ptr(pm, unit_component + 80)
     before = _dictionary_entries(pm, dictionary)
+    typed_before = _read_typed_unit_index(pm, unit_component)
     excluded: set[int] = set()
     entities = _read_live_units(pm, unit_component, layout, excluded=excluded)
     after = _dictionary_entries(pm, dictionary)
+    typed_after = _read_typed_unit_index(pm, unit_component)
     # A map switch can rebuild the player/components during a scan. Never
     # publish that mixed snapshot as the next map's nearby units.
     if (_read_ptr(pm, scene + 104) != hero
@@ -420,11 +468,41 @@ def read_bound_task_state(
     stable = bool(before == after and before
                   and _read_ptr(pm, unit_component + 80) == dictionary)
     missing = {address for _, address in before} - addresses - excluded
-    complete = bool(hero in addresses and stable and not missing)
+    # ``Units`` supplies object addresses, but only the type index can expose
+    # that an ID was expected while its master-dictionary row was missed.
+    # Rejecting that mismatch prevents a partial DTO from becoming evidence
+    # that a visible mine is absent.
+    unit_ids = {unit_id for unit_id, _address in before}
+    published_ids = {int(row["id"]) for row in entities}
+    # Excluded rows are normally filtered before publication, so derive their
+    # IDs from the master dictionary when available.
+    excluded_ids = {unit_id for unit_id, address in before if address in excluded}
+    typed_missing = set(typed_before.ids) - unit_ids
+    typed_unpublished = set(typed_before.ids) - published_ids - excluded_ids
+    typed_stable = bool(
+        not typed_before.error
+        and typed_before == typed_after
+        and typed_before.dictionary
+        and _read_ptr(pm, unit_component + 88) == typed_before.dictionary
+    )
+    complete = bool(hero in addresses and stable and not missing
+                    and typed_stable and not typed_missing and not typed_unpublished)
     note = "使用已验证的当前地图 UnitComponent 缓存快速读取"
     if not complete:
-        reason = ("角色单位未读全" if hero not in addresses else
-                  "单位列表读取时变化" if not stable else f"{len(missing)} 个单位读取未完成")
+        if hero not in addresses:
+            reason = "角色单位未读全"
+        elif not stable:
+            reason = "单位列表读取时变化"
+        elif missing:
+            reason = f"{len(missing)} 个单位读取未完成"
+        elif typed_before.error or typed_after.error:
+            reason = typed_before.error or typed_after.error
+        elif not typed_stable:
+            reason = "单位类型索引读取时变化"
+        elif typed_missing:
+            reason = f"{len(typed_missing)} 个类型索引单位未出现在 Units"
+        else:
+            reason = f"{len(typed_unpublished)} 个类型索引单位未读全"
         note += f"；{reason}"
     return LiveTaskRead(
         [],

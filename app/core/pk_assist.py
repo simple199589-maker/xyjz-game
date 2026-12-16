@@ -55,10 +55,16 @@ class PkAssist:
         self._last_note_text = ""
         self._last_target_logged = 0
         self._dismissed = 0
+        # Esc 清掉当前选中后保持清空，直到再次 Tab/Shift+Tab 或重新开启锁人。
+        self._cleared = False
+        self._epoch = 0
+        self._select_lock = threading.Lock()
 
     def configure(self, enabled, names, radius):
         with self._lock:
             self.enabled = bool(enabled)
+            self._cleared = False
+            self._epoch += 1
             if not self.enabled:
                 self._cycles.clear()
                 self._free_target = 0
@@ -82,18 +88,28 @@ class PkAssist:
     def cycle(self, *, free=False):
         with self._lock:
             self._dismissed = 0
+            self._cleared = False
+            self._epoch += 1
             self._cycles.append(bool(free))
             self._wake.set()
 
     def cancel(self):
-        """Esc：清掉游戏里的选中光标，只跳过这个目标，不暂停锁人。"""
-        target = self._clear_game_selection()
+        """Esc：清掉游戏里的选中光标并保持清空，直到再次 Tab/Shift+Tab 才重新锁定。"""
         with self._lock:
-            self._dismissed = target
+            self._epoch += 1
+            self._cleared = True
+            previous = self._last_target_logged
             self._cycles.clear()
             self._free_target = 0
             self._last_target_logged = 0
-        self.session._log("PK辅助", "已清掉当前选中，锁人继续")
+            self._dismissed = previous
+        # 和正在下发的选中串行：取消要落在最后一次选中之后，否则会被立刻选回去。
+        with self._select_lock:
+            target = self._clear_game_selection()
+            with self._lock:
+                if target:
+                    self._dismissed = target
+        self.session._log("PK辅助", "已清掉当前选中，按 Tab 重新锁定")
 
     def _clear_game_selection(self) -> int:
         """把选中指针清零，返回被清掉的目标地址（没有选中时返回 0）。"""
@@ -123,13 +139,15 @@ class PkAssist:
             with self._lock:
                 self._wake.clear()
                 enabled = self.enabled
-                dismissed = self._dismissed
+                cleared = self._cleared
                 names, radius = list(self.names), self.radius
                 cycle = self._cycles.pop(0) if self._cycles else None
                 if self._cycles:
                     self._wake.set()
                 free_target = self._free_target
-            if not enabled:
+                epoch = self._epoch
+            if not enabled or cleared:
+                # Esc 清掉选中后不再自动补选，等用户按 Tab/Shift+Tab 重新锁定。
                 self._wake.wait(0.2)
                 continue
             try:
@@ -139,72 +157,73 @@ class PkAssist:
                     if snapshot:
                         scene = int(snapshot.scene_address or 0)
                         hero = int(_read_ptr(session._pm, scene + 104) or 0) if scene else 0
-                        choices = candidates(snapshot.entities, names, session._position,
-                                             radius, free=cycle is True,
-                                             nearest=cycle is False,
-                                             exclude_address=hero)
-                        # Esc 清掉的选中：只要人还在范围内就一直跳过，不重新锁他。
-                        dismissed_active = False
-                        if dismissed:
-                            nearby_all = candidates(snapshot.entities, names, session._position,
-                                                    radius, free=True, exclude_address=hero)
-                            dismissed_active = any(row[3] == dismissed for row in nearby_all)
-                            if dismissed_active:
-                                choices = [row for row in choices if row[3] != dismissed]
-                            else:
-                                with self._lock:
-                                    if self._dismissed == dismissed:
-                                        self._dismissed = 0
-                        free_choices = candidates(snapshot.entities, names, session._position,
-                                                  radius, free=True,
-                                                  exclude_address=hero) if free_target and cycle is None else []
+                        if cycle is True:
+                            # Shift+Tab：自由切换附近任意玩家（最近的优先）。
+                            choices = candidates(snapshot.entities, names, session._position,
+                                                 radius, free=True, exclude_address=hero)
+                        else:
+                            # 锁人只锁名单内目标；Tab 也只在名单内切换。
+                            choices = candidates(snapshot.entities, names, session._position,
+                                                 radius, nearest=True, exclude_address=hero)
                         component = find_select_component(session._pm, snapshot.scene_address)
                         if not component:
                             self._note("未找到场景选中组件，无法锁人")
                         if component:
                             current = _read_ptr(session._pm, component + 88)
+                            free_choices = candidates(snapshot.entities, names, session._position,
+                                                      radius, free=True,
+                                                      exclude_address=hero) if free_target and cycle is None else []
                             hold_free = (cycle is None and free_target == current
                                          and any(row[3] == current for row in free_choices))
-                            if hold_free:
-                                choices = []
-                            if not choices and not hold_free and cycle is None:
-                                # 名单里暂时没人，就锁范围内最近的玩家，别站着不动。
-                                choices = candidates(snapshot.entities, names, session._position,
-                                                     radius, free=True, exclude_address=hero)
-                                if dismissed_active:
-                                    choices = [row for row in choices if row[3] != dismissed]
-                                if choices:
-                                    self._note(f"名单内暂无目标，改锁最近的 {choices[0][4]}")
-                            if not choices:
-                                if not hold_free:
-                                    nearby = candidates(snapshot.entities, names, session._position,
-                                                        radius, free=True, exclude_address=hero)
-                                    if nearby:
-                                        shown = "、".join(row[4] for row in nearby[:5])
-                                        self._note(f"范围内没有可锁的玩家，附近有：{shown}")
-                                self._wake.wait(0.2)
-                                continue
-                            indexes = [i for i, row in enumerate(choices) if row[3] == current]
+                            choice = None
                             if cycle is False:
-                                # Tab：没选中名单目标时锁最近的，已在名单里就切下一个。
-                                choice = (choices[(indexes[0] + 1) % len(choices)]
-                                          if indexes else choices[0])
-                            elif cycle is not None:
-                                choice = choices[(indexes[0] + 1) % len(choices)] if indexes else choices[0]
-                            elif indexes:
+                                # Tab：没选中名单目标时锁最近的名单玩家，已在名单里就切下一个。
+                                indexes = [i for i, row in enumerate(choices) if row[3] == current]
+                                if choices:
+                                    choice = (choices[(indexes[0] + 1) % len(choices)]
+                                              if indexes else choices[0])
+                            elif cycle is True:
+                                # Shift+Tab：自由切换，切到下一个附近玩家并保持。
+                                indexes = [i for i, row in enumerate(choices) if row[3] == current]
+                                if choices:
+                                    choice = (choices[(indexes[0] + 1) % len(choices)]
+                                              if indexes else choices[0])
+                            elif hold_free:
                                 choice = None
-                            else:
-                                choice = choices[0]
+                            elif not any(row[3] == current for row in choices):
+                                # 当前是名单内目标就不动；否则锁名单里的第一个。
+                                choice = choices[0] if choices else None
                             if choice is not None:
-                                with self._lock:
-                                    still_enabled = self.enabled and names == self.names and radius == self.radius
-                                if still_enabled:
-                                    session._bridge.select_unit(component_address=component, unit_address=choice[3], attack=False)
-                                    if choice[3] != self._last_target_logged:
-                                        self._last_target_logged = choice[3]
-                                        session._log("PK辅助", f"已选中 {choice[4]}")
+                                selected = False
+                                with self._select_lock:
                                     with self._lock:
-                                        self._free_target = choice[3] if cycle is True else 0
+                                        still_enabled = (self.enabled and not self._cleared
+                                                         and self._epoch == epoch
+                                                         and names == self.names
+                                                         and radius == self.radius)
+                                    if still_enabled:
+                                        session._bridge.select_unit(component_address=component,
+                                                                    unit_address=choice[3],
+                                                                    attack=False)
+                                        selected = True
+                                        with self._lock:
+                                            self._free_target = choice[3] if cycle is True else 0
+                                            if choice[3] != self._last_target_logged:
+                                                self._last_target_logged = choice[3]
+                                                session._log("PK辅助", f"已选中 {choice[4]}")
+                                if not selected:
+                                    self._wake.wait(0.2)
+                                    continue
+                            elif not choices and not hold_free and cycle is None:
+                                if free_target:
+                                    with self._lock:
+                                        if self._free_target == free_target:
+                                            self._free_target = 0
+                                nearby = candidates(snapshot.entities, names, session._position,
+                                                    radius, free=True, exclude_address=hero)
+                                if nearby:
+                                    shown = "、".join(row[4] for row in nearby[:5])
+                                    self._note(f"名单内没有可锁目标，附近有：{shown}")
             except Exception as exc:
                 self.session._log("PK辅助", f"锁人失败：{exc}")
             self._wake.wait(0.2)

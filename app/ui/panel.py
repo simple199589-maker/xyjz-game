@@ -51,15 +51,6 @@ from tools.trading_resell import (load_rules as load_resell_rules,
                                   save_rules as save_resell_rules,
                                   listing_price as resell_listing_price,
                                   profit_preview as resell_profit_preview)
-from tools.trading_disassemble import (load_settings as load_disassemble_settings,
-                                       normalize_settings as normalize_disassemble_settings,
-                                      new_rule as new_disassemble_rule,
-                                       save_settings as save_disassemble_settings,
-                                      clear_rule_pending as clear_disassemble_pending,
-                                       acquire_run_lock as acquire_disassemble_run_lock,
-                                       release_run_lock as release_disassemble_run_lock,
-                                       MONEY_TYPE_TONGBAO, NPC_RADIUS_METERS)
-
 from common.paths import local_root
 
 PANEL_WIDTH = 760
@@ -73,7 +64,6 @@ MAINTENANCE_SETTINGS_PATH = local_root(Path(__file__).resolve().parents[2]) / "r
 TRADING_SWEEP_SETTINGS_PATH = local_root(Path(__file__).resolve().parents[2]) / "runtime" / "reports" / "trading_sweep_settings.json"
 TRADING_SWEEP_OPTIONS_PATH = TRADING_SWEEP_SETTINGS_PATH.with_name("trading_sweep_options.json")
 TRADING_RESELL_SETTINGS_PATH = TRADING_SWEEP_SETTINGS_PATH.with_name("trading_resell_settings.json")
-TRADING_DISASSEMBLE_SETTINGS_PATH = TRADING_SWEEP_SETTINGS_PATH.with_name("trading_disassemble_settings.json")
 
 
 def _wrap_operation_log(text: str) -> list[str]:
@@ -302,8 +292,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         host: Any = None,
         version_label: str = "",
         on_check_updates: Callable[[], None] | None = None,
+        show: bool = True,
     ) -> None:
         super().__init__(master)
+        if not show:
+            self.withdraw()
         # 构造中途失败或单元测试使用轻量会话替身时，销毁流程也必须能安全退出。
         self._clawbot_command_host = None
         self._chat_listener = None
@@ -355,12 +348,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             self._task_schedule = None
         self._sweep_rules = load_rules(TRADING_SWEEP_SETTINGS_PATH)
         self._resell_rules = load_resell_rules(TRADING_RESELL_SETTINGS_PATH)
-        self._disassemble_settings_error = None
-        try:
-            self._disassemble_settings = load_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH)
-        except Exception as exc:
-            self._disassemble_settings = normalize_disassemble_settings()
-            self._disassemble_settings_error = str(exc)
+        self._resell_sales_stats: dict[str, Any] = {}
         self._sweep_interval = load_sweep_interval(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_lane_gap = load_sweep_lane_gap(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_profit_ratio = load_sweep_profit_ratio(TRADING_SWEEP_OPTIONS_PATH)
@@ -370,17 +358,16 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._sweep_refresh_config = None
         self._sweep_config_window = None
         self._resell_config_window = None
-        self._disassemble_config_window = None
-        self._disassemble_config_lock_held = False
+        self._resell_config_status_var = None
         self._trading_purchase_window = None
         self._refresh_trading_purchase_window = None
+        self._trading_resell_window = None
+        self._refresh_trading_resell_window = None
         self._sweep_enabled = False
         self._resell_enabled = False
-        self._disassemble_enabled = False
         self._sweep_stopping = False
         self._sweep_diagnostic_only = False
         self._sweep_round = 0
-        self._sweep_animation_id: str | None = None
         self._sweep_log_records: deque[str] = deque(maxlen=300)
         self._task_log_records: deque[str] = deque(maxlen=300)
         # 自然结束时事件已推过统计，调度停止再把最近一次补进消息里。
@@ -843,7 +830,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         trading_query_page.rowconfigure(2, weight=1)
         trading_task_page.columnconfigure(0, weight=1)
         trading_tabs.add(trading_query_page, text="交易行查询")
-        trading_tabs.add(trading_task_page, text="交易行任务（扫货关 / 转卖关 / 分解关）")
+        trading_tabs.add(trading_task_page, text="交易行任务（扫货关 / 转卖关）")
         self._trading_query_page = trading_query_page
         self._trading_task_page = trading_task_page
 
@@ -2591,9 +2578,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Button(card, text="保存名单和范围", command=self._apply_pk).grid(row=2, column=1, sticky="w", padx=8)
         ttk.Checkbutton(card, text="开启锁人", variable=self._pk_lock_var,
                         command=self._apply_pk).grid(row=3, column=0, columnspan=2, sticky="w", pady=8)
-        ttk.Label(card, text="名单按逗号分隔，默认名单优先；名单里没有目标时锁范围内最近的玩家。"
-                            "Tab 锁最近的名单玩家，Shift+Tab 锁最近的玩家，"
-                            "Esc 清掉当前选中（这个目标先跳过，锁人继续）；"
+        ttk.Label(card, text="名单按逗号分隔，锁人只锁名单内目标；Tab 在名单内切换目标，"
+                            "Shift+Tab 临时切到附近最近的玩家（含名单外）。"
+                            "Esc 清掉当前选中并保持清空，再按 Tab 重新锁定；"
                             "快捷键在设置中修改。+ 添加当前选中玩家，刷新仇人把关系列表里的仇人追加到名单后面。",
                   wraplength=600).grid(row=4, column=0, columnspan=4, sticky="w")
         ttk.Label(card, textvariable=self._pk_status_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
@@ -3143,11 +3130,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ).grid(row=3, column=0, sticky="w", pady=(6, 0))
 
     def _build_trading_tasks(self, parent: tk.Misc) -> None:
-        """三个交易行后台任务共享监听和查询客户端，但各自独立启停。"""
+        """两个交易行后台任务共享监听和查询客户端，但各自独立启停。"""
         parent.columnconfigure(0, weight=1)
         ttk.Label(
             parent,
-            text="三个任务可以同时运行；关闭其中一个不会中断另外两个，手动交易行查询仍可使用。",
+            text="两个任务可以同时运行；关闭其中一个不会中断另一个，手动交易行查询仍可使用。",
             style="Muted.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 6))
 
@@ -3169,7 +3156,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._sweep_diagnostic_menu.add_command(
             label="只读对照：游戏主线程", command=lambda: self._start_trading_serial_diagnostic("main"))
         sweep_status.bind("<Button-3>", lambda event: self._sweep_diagnostic_menu.tk_popup(event.x_root, event.y_root))
-        # Keep the three task cards visually aligned.  These bars stay visible
+        # Keep the task cards visually aligned.  These bars stay visible
         # even while stopped so each task always exposes its latest progress.
         ttk.Style(self).configure("Task.Horizontal.TProgressbar", thickness=20)
         self._sweep_progress = ttk.Progressbar(
@@ -3210,35 +3197,21 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             resell_card, mode="determinate", maximum=100, length=165,
             style="Task.Horizontal.TProgressbar")
         self._resell_progress.grid(row=0, column=3, sticky="w", padx=(10, 0))
+        self._resell_history_font = tkfont.Font(
+            root=self, font=style.lookup("Muted.TLabel", "font") or "TkDefaultFont")
+        self._resell_history_font.configure(underline=True)
+        self._resell_history_label = ttk.Label(
+            resell_card, text="查看售出记录", font=self._resell_history_font,
+            foreground="#1d5b9a", cursor="hand2", takefocus=True)
+        self._resell_history_label.grid(row=0, column=4, sticky="w", padx=(10, 0))
+        for event in ("<Button-1>", "<Return>", "<space>"):
+            self._resell_history_label.bind(event, self._show_trading_resell_history)
         self._resell_summary_var = tk.StringVar(value=self._resell_summary_text())
         ttk.Label(resell_card, textvariable=self._resell_summary_var, style="Muted.TLabel").grid(
             row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
-        disassemble_card = ttk.LabelFrame(parent, text="采购分解", style="Card.TLabelframe", padding=8)
-        disassemble_card.grid(row=3, column=0, sticky="ew")
-        disassemble_card.columnconfigure(4, weight=1)
-        self._disassemble_toggle_btn = ttk.Button(
-            disassemble_card, text="开启采购分解", style="Uniform.TButton",
-            command=self._toggle_trading_disassemble)
-        self._disassemble_toggle_btn.grid(row=0, column=0)
-        self._disassemble_config_btn = ttk.Button(
-            disassemble_card, text="分解配置…", style="Uniform.TButton",
-            command=self._manage_trading_disassemble_config)
-        self._disassemble_config_btn.grid(row=0, column=1, padx=(10, 0))
-        self._disassemble_status_var = tk.StringVar(value=self._disassemble_status_text())
-        ttk.Label(disassemble_card, textvariable=self._disassemble_status_var,
-                  style="Muted.TLabel").grid(row=0, column=2, sticky="w", padx=(10, 0))
-        self._disassemble_progress = ttk.Progressbar(
-            disassemble_card, mode="determinate", maximum=100, length=165,
-            style="Task.Horizontal.TProgressbar")
-        self._disassemble_progress.grid(row=0, column=3, sticky="w", padx=(10, 0))
-        self._disassemble_summary_var = tk.StringVar(value=self._disassemble_summary_text())
-        ttk.Label(disassemble_card, textvariable=self._disassemble_summary_var,
-                  style="Muted.TLabel").grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
         self._set_task_progress(self._sweep_progress, self._sweep_rules)
         self._set_task_progress(self._resell_progress, self._resell_rules)
-        self._set_task_progress(
-            self._disassemble_progress, self._disassemble_settings.get("rules", []))
 
     def _build_remote_operations(self, parent: tk.Misc) -> None:
         tabs = ttk.Notebook(parent)
@@ -4410,9 +4383,83 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         footer.columnconfigure(0, weight=1)
 
         from app.core.build_profile import panel_hotkey
-        self._status_var = tk.StringVar(value=f"等待 {panel_hotkey()} 注入初始化…")
-        self._status_label = ttk.Label(footer, textvariable=self._status_var, style="Status.TLabel")
-        self._status_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        style_font = ttk.Style().lookup("Status.TLabel", "font") or "TkDefaultFont"
+        try:
+            self._status_font = tkfont.Font(font=style_font)
+        except tk.TclError:
+            self._status_font = tkfont.nametofont("TkDefaultFont")
+        self._status_tooltip = None
+        self._status_truncated = False
+        self._status_full_text = f"等待 {panel_hotkey()} 注入初始化…"
+        self._status_var = tk.StringVar(value=self._status_full_text)
+        self._status_label = ttk.Label(footer, textvariable=self._status_var, style="Status.TLabel", anchor="w")
+        self._status_label.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self._status_label.bind("<Configure>", lambda _event: self._refresh_status_display())
+        self._status_label.bind("<Enter>", self._show_status_tooltip)
+        self._status_label.bind("<Leave>", self._hide_status_tooltip)
+
+    def _set_status_text(self, text: str) -> None:
+        self._status_full_text = str(text or "")
+        self._refresh_status_display()
+
+    def _refresh_status_display(self) -> None:
+        if not hasattr(self, "_status_label") or not hasattr(self, "_status_var"):
+            return
+        text = getattr(self, "_status_full_text", "")
+        available = self._status_label.winfo_width()
+        if available <= 1:
+            available = max(self.winfo_width() - 24, 520)
+        available = max(available - 4, 80)
+        if self._status_font.measure(text) <= available:
+            self._status_truncated = False
+            if self._status_var.get() != text:
+                self._status_var.set(text)
+            return
+        ellipsis = "..."
+        low, high = 1, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if self._status_font.measure(text[:middle] + ellipsis) <= available:
+                low = middle
+            else:
+                high = middle - 1
+        display = text[:low].rstrip() + ellipsis
+        self._status_truncated = True
+        if self._status_var.get() != display:
+            self._status_var.set(display)
+
+    def _show_status_tooltip(self, _event: Any = None) -> None:
+        if getattr(self, "_status_tooltip", None) is not None:
+            return
+        full = getattr(self, "_status_full_text", "")
+        if not full or not getattr(self, "_status_truncated", False):
+            return
+        try:
+            tip = tk.Toplevel(self)
+            tip.wm_overrideredirect(True)
+            try:
+                tip.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            label = tk.Label(
+                tip, text=full, justify="left", background="#FFFFE0", foreground="#222222",
+                relief="solid", borderwidth=1, padx=6, pady=4, wraplength=520, font=self._status_font)
+            label.pack()
+            x = max(self._status_label.winfo_rootx(), 0)
+            y = max(self._status_label.winfo_rooty() - 42, 0)
+            tip.wm_geometry(f"+{x}+{y}")
+            self._status_tooltip = tip
+        except tk.TclError:
+            self._status_tooltip = None
+
+    def _hide_status_tooltip(self, _event: Any = None) -> None:
+        tip = getattr(self, "_status_tooltip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
+            self._status_tooltip = None
 
     def _build_log_card(self, parent: tk.Misc) -> None:
         card = ttk.Frame(parent)
@@ -5017,13 +5064,19 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         label = "只读诊断" if self._sweep_diagnostic_only else "扫货"
         self._sweep_status_var.set(f"{label}运行中（第 {self._sweep_round} 轮）" if enabled else f"扫货配置：{len(self._sweep_rules)} 条")
         self._sweep_summary_var.set(self._sweep_summary_text())
-        if enabled and not was_enabled:
-            self._sweep_progress["value"] = 0
-            self._advance_sweep_progress()
-        elif not enabled:
-            if self._sweep_animation_id is not None:
-                self.after_cancel(self._sweep_animation_id)
-                self._sweep_animation_id = None
+        if enabled:
+            try:
+                self._sweep_progress.configure(mode="indeterminate")
+                self._sweep_progress.start(15)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self._sweep_progress.stop()
+            except tk.TclError:
+                pass
+            self._sweep_progress.configure(mode="determinate")
+            self._set_task_progress(self._sweep_progress, self._sweep_rules)
         if self._sweep_refresh_config is not None and enabled != was_enabled:
             self._sweep_refresh_config()
         self._update_trading_task_tab()
@@ -5072,12 +5125,19 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         window.deiconify()
         window.focus_set()
 
-    def _advance_sweep_progress(self) -> None:
-        if not self._sweep_enabled:
-            self._sweep_animation_id = None
+    def _show_trading_resell_history(self, _event: Any = None) -> None:
+        if self._trading_resell_window is not None and self._trading_resell_window.winfo_exists():
+            self._trading_resell_window.lift()
+            self._trading_resell_window.focus_set()
             return
-        self._sweep_progress["value"] = (float(self._sweep_progress["value"]) + 2) % 100
-        self._sweep_animation_id = self.after(40, self._advance_sweep_progress)
+        from app.ui.trading_history_dialog import show_resell_history
+
+        window, refresh = show_resell_history(self, self.session.trading_resell_history)
+        self._trading_resell_window = window
+        self._refresh_trading_resell_window = refresh
+        _center_dialog(window, self)
+        window.deiconify()
+        window.focus_set()
 
     def _copy_log(self) -> None:
         """复制当前日志标签页的内容。"""
@@ -5089,7 +5149,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         text = "\n".join(str(line) for line in lines)
         self.clipboard_clear()
         self.clipboard_append(text)
-        self._status_var.set(f"已复制 {len(lines)} 条日志到剪贴板")
+        self._set_status_text(f"已复制 {len(lines)} 条日志到剪贴板")
         self._status_label.config(foreground="#107C10")
 
     # ── 预设点位 / 自定义飞行点 ───────────────────────────────
@@ -5468,7 +5528,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._manage_trading_resell_rules({
             "kind": "道具", "name": str(row["name"]).strip(),
             "config_id": int(row.get("config_id") or 0), "money_type": row.get("price_type") or 0,
-            "price_mode": "market", "price_ratio": 100, "cost_price": 0,
+            "price_mode": "market", "price_ratio": 100,
             "target_count": 1, "price": int(row.get("price") or 0),
         })
 
@@ -5487,7 +5547,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Label(
             window,
             text="转卖商品只从交易行道具查询结果中选择。可在查询列表右键“添加到低吸高抛”，"
-                 "也可以在这里新增。启动后批量提取在售物品、领取邮件，再按规则上架。",
+                 "也可以在这里新增。启动后批量提取在售物品、领取邮件，再按规则上架。"
+                 "上架结果不明时规则会标记待确认，右键规则可核对后清除。",
             style="Muted.TLabel", wraplength=590,
         ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 5))
         rows = tk.Listbox(window, height=10, activestyle="none", exportselection=False,
@@ -5497,8 +5558,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         scroll = ttk.Scrollbar(window, orient="vertical", command=rows.yview)
         scroll.grid(row=1, column=1, sticky="ns", padx=(0, 10), pady=4)
         rows.configure(yscrollcommand=scroll.set)
+        config_status_var = tk.StringVar(window, value="")
+        self._resell_config_status_var = config_status_var
+        ttk.Label(window, textvariable=config_status_var, style="Muted.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2))
         buttons = ttk.Frame(window)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
 
         def products(include: dict[str, Any] | None = None) -> dict[str, tuple[int, str, int]]:
             found: dict[str, tuple[int, str, int]] = {}
@@ -5530,10 +5595,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             try:
                 ref = reference_price(rule)
                 ask = resell_listing_price(rule, ref if rule["price_mode"] == "market" else None)
-                profit = resell_profit_preview(ask_price=ask, cost_price=rule["cost_price"])
-                if profit["profit_per_unit"] is None:
-                    return f"预估上架 {ask}；税后到手 {profit['net_after_tax']}，请填写成本单价查看利润。"
-                return f"预估上架 {ask}；税后利润 {profit['profit_per_unit']}/件，利润率 {profit['profit_percent']:.1f}%。"
+                net_after_tax = resell_profit_preview(ask_price=ask, cost_price=0)["net_after_tax"]
+                return f"预估上架 {ask}；税后到手 {net_after_tax}/件。"
             except (TypeError, ValueError):
                 return "当前没有同商品行情；启动后会现查，或在扫货开启时复用其汇总行情。"
 
@@ -5542,18 +5605,16 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             target = "不限" if rule["target_count"] == -1 else str(rule["target_count"])
             price_text = (f"手动 {rule['fixed_price']}" if rule["price_mode"] == "fixed"
                           else f"最低价 {rule['price_ratio']:g}%")
-            margin = "待行情"
             try:
                 ref = reference_price(rule)
                 ask = resell_listing_price(rule, ref if rule["price_mode"] == "market" else None)
-                profit = resell_profit_preview(ask_price=ask, cost_price=rule["cost_price"])
-                margin = ("成本未填" if profit["profit_percent"] is None
-                          else f"税后利润率 {profit['profit_percent']:.1f}%")
+                market = f" · 行情 {ref}" if ref > 0 else ""
+                preview_text = f" · 预估上架 {ask}"
             except (TypeError, ValueError):
-                pass
+                market, preview_text = "", ""
             pending = " · 待确认上架" if rule.get("pending_listing") else ""
             return (f"{rule['name']} · {price_text} · 目标 {target} / 剩余 {remaining}"
-                    f" · {margin}{pending}")
+                    f"{market}{preview_text}{pending}")
 
         def refresh(selection: int | None = None) -> None:
             if selection is None and rows.curselection():
@@ -5591,7 +5652,6 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 editor, value="手动填写" if values.get("price_mode") == "fixed" else "最低挂单价比例")
             ratio_var = tk.StringVar(editor, value=str(values.get("price_ratio", 100)))
             fixed_var = tk.StringVar(editor, value=str(values.get("fixed_price", values.get("price", 1))))
-            cost_var = tk.StringVar(editor, value=str(values.get("cost_price", 0)))
             target_var = tk.StringVar(editor, value=str(values.get("target_count", 1)))
             remaining_var = tk.StringVar(
                 editor, value=str(values.get("remaining_count", values.get("target_count", 1))))
@@ -5604,16 +5664,26 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     content, textvariable=mode_var, values=("最低挂单价比例", "手动填写"),
                     state="readonly", width=20)),
                 ("最低挂单价比例（%）", ttk.Entry(content, textvariable=ratio_var, width=22)),
-                ("手动上架单价", ttk.Entry(content, textvariable=fixed_var, width=22)),
-                ("成本单价（利润预览）", ttk.Entry(content, textvariable=cost_var, width=22)),
-                ("上架目标数量（-1 不限）", ttk.Entry(content, textvariable=target_var, width=22)),
-                ("剩余目标数量（-1 不限）", ttk.Entry(content, textvariable=remaining_var, width=22)),
             )
             for index, (label, widget) in enumerate(fields):
                 ttk.Label(content, text=label).grid(row=index, column=0, sticky="w", pady=3)
                 widget.grid(row=index, column=1, sticky="ew", padx=(10, 0), pady=3)
+            fixed_label = ttk.Label(content, text="手动上架单价")
+            fixed_row = ttk.Frame(content)
+            fixed_entry = ttk.Entry(fixed_row, textvariable=fixed_var, width=18)
+            fixed_entry.pack(side="left", fill="x", expand=True)
+            sync_btn = ttk.Button(fixed_row, text="刷新", width=6)
+            sync_btn.pack(side="left", padx=(6, 0))
+            fixed_label.grid(row=3, column=0, sticky="w", pady=3)
+            fixed_row.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+            for offset, (label, widget) in enumerate((
+                    ("上架目标数量（-1 不限）", ttk.Entry(content, textvariable=target_var, width=22)),
+                    ("剩余目标数量（-1 不限）", ttk.Entry(content, textvariable=remaining_var, width=22))),
+                    start=4):
+                ttk.Label(content, text=label).grid(row=offset, column=0, sticky="w", pady=3)
+                widget.grid(row=offset, column=1, sticky="ew", padx=(10, 0), pady=3)
             ttk.Label(content, textvariable=preview_var, style="Muted.TLabel",
-                      wraplength=430).grid(row=len(fields), column=0, columnspan=2,
+                      wraplength=430).grid(row=6, column=0, columnspan=2,
                                           sticky="w", pady=(7, 3))
 
             def values_for_normalize() -> dict[str, Any]:
@@ -5626,7 +5696,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     "money_type": product[2], "attributes": (),
                     "price_mode": "fixed" if mode_var.get() == "手动填写" else "market",
                     "price_ratio": ratio_var.get(), "fixed_price": fixed_var.get(),
-                    "cost_price": cost_var.get(), "target_count": target_var.get(),
+                    "target_count": target_var.get(),
                     "remaining_count": remaining_var.get(),
                     "pending_listing": (existing or {}).get("pending_listing"),
                 }
@@ -5635,10 +5705,47 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 try:
                     preview_var.set(preview(normalize_resell_rule(values_for_normalize())))
                 except (TypeError, ValueError):
-                    preview_var.set("选择商品并填写价格后显示利润概览。")
-            for variable in (product_var, mode_var, ratio_var, fixed_var, cost_var,
+                    preview_var.set("选择商品并填写价格后显示价格概览。")
+
+            def sync_fixed_visibility(*_args: Any) -> None:
+                if mode_var.get() == "手动填写":
+                    fixed_label.grid()
+                    fixed_row.grid()
+                else:
+                    fixed_label.grid_remove()
+                    fixed_row.grid_remove()
+
+            def sync_current_price() -> None:
+                product = choices.get(product_var.get())
+                if product is None:
+                    messagebox.showerror("刷新价格", "请先从交易行道具查询结果中选定商品",
+                                         parent=editor)
+                    return
+                config_id, name, money_type = product
+                if config_id <= 0 or money_type <= 0:
+                    messagebox.showerror("刷新价格", "商品信息不完整，请重新查询", parent=editor)
+                    return
+                self._resell_price_query_context = {
+                    "editor": editor, "window": window,
+                    "config_id": int(config_id), "money_type": int(money_type),
+                    "name": str(name), "fixed_var": fixed_var,
+                    "sync_button": sync_btn,
+                }
+                sync_btn.config(state="disabled", text="查询中…")
+                try:
+                    self.session.query_resell_price(
+                        config_id=int(config_id), money_type=int(money_type), name=str(name))
+                except Exception as exc:
+                    self._resell_price_query_context = None
+                    sync_btn.config(state="normal", text="刷新")
+                    messagebox.showerror("刷新价格", str(exc), parent=editor)
+
+            sync_btn.config(command=sync_current_price)
+            for variable in (product_var, mode_var, ratio_var, fixed_var,
                              target_var, remaining_var):
                 variable.trace_add("write", update_preview)
+            mode_var.trace_add("write", sync_fixed_visibility)
+            sync_fixed_visibility()
             update_preview()
 
             def commit() -> None:
@@ -5686,7 +5793,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             if index is None:
                 return
             if self._resell_rules[index].get("pending_listing"):
-                messagebox.showerror("低吸高抛配置", "该规则有待确认上架结果，请先核对游戏状态并清除待确认记录。",
+                messagebox.showerror("低吸高抛配置", "该规则有待确认上架结果，请先右键该规则核对并清除待确认记录。",
                                      parent=window)
                 return
             del self._resell_rules[index]
@@ -5704,6 +5811,24 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             self._resell_rules[index]["pending_listing"] = None
             save_current()
 
+        context_menu = tk.Menu(window, tearoff=False)
+        context_menu.add_command(label="核对后清除待确认", command=clear_pending)
+
+        def open_context_menu(event: Any) -> str:
+            index = rows.nearest(event.y)
+            if index < 0:
+                return "break"
+            rows.selection_clear(0, tk.END)
+            rows.selection_set(index)
+            rows.activate(index)
+            pending = bool(self._resell_rules[index].get("pending_listing"))
+            context_menu.entryconfigure(0, state="normal" if pending else "disabled")
+            context_menu.tk_popup(event.x_root, event.y_root)
+            return "break"
+
+        rows.bind("<Button-3>", open_context_menu)
+        window.bind("<<ResellRulesChanged>>", lambda _event: refresh(), add="+")
+
         def move(offset: int) -> None:
             index = selected_index()
             target = index + offset if index is not None else -1
@@ -5719,11 +5844,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Button(buttons, text="删除", command=delete).pack(side="left")
         ttk.Button(buttons, text="上移", command=lambda: move(-1)).pack(side="left", padx=(12, 4))
         ttk.Button(buttons, text="下移", command=lambda: move(1)).pack(side="left")
-        ttk.Button(buttons, text="清除待确认", command=clear_pending).pack(side="left", padx=(12, 0))
         ttk.Button(buttons, text="关闭", command=window.destroy).pack(side="right")
         window.protocol("WM_DELETE_WINDOW", window.destroy)
         window.bind("<Destroy>", lambda event: setattr(self, "_resell_config_window", None)
                     if event.widget is window else None)
+        window.bind("<Destroy>", lambda event: setattr(self, "_resell_config_status_var", None)
+                    if event.widget is window else None, add="+")
         refresh()
         _center_dialog(window, self)
         window.deiconify()
@@ -5759,26 +5885,33 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         except Exception as exc:
             messagebox.showerror("低吸高抛", str(exc), parent=self)
             return
-        self._resell_enabled = True
-        self._resell_toggle_btn.config(text="关闭低吸高抛", state="normal")
-        self._resell_config_btn.config(state="disabled")
-        self._resell_status_var.set("低吸高抛运行中（准备提取和收邮件）")
-        self._resell_summary_var.set(self._resell_summary_text())
-        self._resell_progress.grid()
-        self._update_trading_task_tab()
+        self._set_resell_state(True, "准备中")
 
     def _set_resell_state(self, enabled: bool, text: str = "") -> None:
         self._resell_enabled = enabled
         self._resell_toggle_btn.config(text="关闭低吸高抛" if enabled else "开启低吸高抛", state="normal")
         self._resell_config_btn.config(state="disabled" if enabled else "normal")
         if enabled:
-            self._resell_status_var.set(f"低吸高抛运行中（{text or '后台执行'}）")
+            label = str(text or "运行中").strip() or "运行中"
+            if len(label) > 14:
+                label = label[:13] + "…"
+            self._resell_status_var.set(label)
+            self._resell_progress.grid()
+            try:
+                self._resell_progress.configure(mode="indeterminate")
+                self._resell_progress.start(15)
+            except tk.TclError:
+                pass
         else:
-            suffix = f" · {text}" if text and text != "已停止" else ""
-            self._resell_status_var.set(f"转卖配置：{len(self._resell_rules)} 条{suffix}")
+            self._resell_status_var.set(f"转卖配置：{len(self._resell_rules)} 条")
+            try:
+                self._resell_progress.stop()
+            except tk.TclError:
+                pass
+            self._resell_progress.configure(mode="determinate")
+            self._set_task_progress(self._resell_progress, self._resell_rules)
+            self._resell_progress.grid()
         self._resell_summary_var.set(self._resell_summary_text())
-        self._set_task_progress(self._resell_progress, self._resell_rules)
-        self._resell_progress.grid()
         self._update_trading_task_tab()
 
     def _sweep_summary_text(self) -> str:
@@ -5808,18 +5941,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         pending = sum(bool(row.get("pending_listing")) for row in rules)
         if pending:
             pieces.append(f"{pending} 条待确认")
-        return " · ".join(pieces)
-
-    def _disassemble_summary_text(self) -> str:
-        settings = getattr(self, "_disassemble_settings", {})
-        rules = settings.get("rules", []) if isinstance(settings, dict) else []
-        targets = sum(row["target_count"] for row in rules)
-        remaining = sum(row["remaining_count"] for row in rules)
-        pending = sum(row.get("pending") is not None for row in rules)
-        completed = sum(row["target_count"] - row["remaining_count"] for row in rules)
-        pieces = [f"{len(rules)} 条规则", f"完成 {completed}/{targets} 件", f"剩余 {remaining} 件"]
-        if pending:
-            pieces.append(f"{pending} 条待确认")
+        stats = getattr(self, "_resell_sales_stats", None) or {}
+        sold_count = int(stats.get("item_count") or 0)
+        income_total = int(stats.get("income_total") or 0)
+        if sold_count or income_total:
+            pieces.append(f"已售 {sold_count} 件 · 通宝 {income_total}")
         return " · ".join(pieces)
 
     def _set_task_progress(self, widget: ttk.Progressbar, rules: list[dict[str, Any]]) -> None:
@@ -5840,320 +5966,10 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         sweep = "开" if getattr(self, "_sweep_enabled", False) else "关"
         resell = "开" if getattr(self, "_resell_enabled", False) else "关"
-        disassemble = "开" if getattr(self, "_disassemble_enabled", False) else "关"
         try:
-            tabs.tab(page, text=f"交易行任务（扫货{sweep} / 转卖{resell} / 分解{disassemble}）")
+            tabs.tab(page, text=f"交易行任务（扫货{sweep} / 转卖{resell}）")
         except tk.TclError:
             pass
-
-    def _disassemble_status_text(self) -> str:
-        if getattr(self, "_disassemble_settings_error", None):
-            return "状态文件需核对后才能启动"
-        settings = getattr(self, "_disassemble_settings", {})
-        rules = settings.get("rules", []) if isinstance(settings, dict) else []
-        if not rules:
-            return "尚未配置装备分解规则"
-        remaining = sum(row["remaining_count"] for row in rules)
-        pending = sum(row.get("pending") is not None for row in rules)
-        if pending:
-            return f"{len(rules)} 条规则 · 剩余 {remaining} 件 · {pending} 条待确认"
-        active = sum(row["remaining_count"] > 0 for row in rules)
-        return f"{len(rules)} 条规则 · {active} 条待执行 · 剩余 {remaining} 件"
-
-    def _manage_trading_disassemble_config(self) -> None:
-        if self._disassemble_enabled:
-            messagebox.showinfo("装备采购分解", "运行中不能修改配置，请先关闭功能。", parent=self)
-            return
-        if self._disassemble_config_window is not None and self._disassemble_config_window.winfo_exists():
-            self._disassemble_config_window.lift()
-            return
-        try:
-            settings = load_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH)
-            self._disassemble_settings = settings
-            self._disassemble_settings_error = None
-        except Exception as exc:
-            messagebox.showerror("装备分解配置", str(exc), parent=self)
-            return
-        if not acquire_disassemble_run_lock(TRADING_DISASSEMBLE_SETTINGS_PATH):
-            messagebox.showinfo("装备分解配置", "另一个游戏客户端正在运行或编辑这份配置。", parent=self)
-            return
-        self._disassemble_config_lock_held = True
-
-        def release_config_lock() -> None:
-            if self._disassemble_config_lock_held:
-                release_disassemble_run_lock(TRADING_DISASSEMBLE_SETTINGS_PATH)
-                self._disassemble_config_lock_held = False
-
-        window = tk.Toplevel(self)
-        self._disassemble_config_window = window
-        window.title("装备采购分解配置")
-        window.transient(self)
-        window.resizable(True, False)
-        window.withdraw()
-        window.minsize(640, 390)
-        window.columnconfigure(0, weight=1)
-        ttk.Label(
-            window,
-            text="每条规则独立设置分类、部位、品级、品质、价格、目标和剩余数量；从上到下串行查询。"
-                 "默认伍品及以上、紫色，只在宝和附近分解。",
-            style="Muted.TLabel",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 5))
-        rows = tk.Listbox(window, height=11, activestyle="none", exportselection=False,
-                          font=("Microsoft YaHei UI", 9))
-        rows.grid(row=1, column=0, sticky="nsew", padx=(10, 0), pady=4)
-        window.rowconfigure(1, weight=1)
-        scroll = ttk.Scrollbar(window, orient="vertical", command=rows.yview)
-        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 10), pady=4)
-        rows.configure(yscrollcommand=scroll.set)
-        buttons = ttk.Frame(window)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
-
-        def display(row: dict[str, Any]) -> str:
-            scope = " / ".join(value for value in (row["category"], row["subcategory"])
-                               if value != "全部") or "全部部位"
-            grade = (f"仅{('零壹贰叁肆伍陆柒捌玖'[row['query_grade']])}品"
-                     if row["query_grade"] else "伍品及以上")
-            quality = QUALITY_NAMES[row["query_quality"]]
-            pending = row.get("pending")
-            pending_text = f" · 待确认 {pending.get('stage')}" if pending else ""
-            return (f"{scope} · {grade} / {quality} · 单价≤{row['max_price']} 通宝"
-                    f" · 目标 {row['target_count']} / 剩余 {row['remaining_count']}{pending_text}")
-
-        def refresh(selection: int | None = None) -> None:
-            if selection is None and rows.curselection():
-                selection = rows.curselection()[0]
-            rows.delete(0, tk.END)
-            for row in self._disassemble_settings.get("rules", []):
-                rows.insert(tk.END, display(row))
-            if selection is not None and selection < rows.size():
-                rows.selection_set(selection)
-                rows.activate(selection)
-                rows.see(selection)
-
-        def save_all() -> None:
-            save_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH, self._disassemble_settings)
-            self._disassemble_settings_error = None
-            self._disassemble_status_var.set(self._disassemble_status_text())
-            self._disassemble_summary_var.set(self._disassemble_summary_text())
-            refresh()
-
-        def selected_index() -> int | None:
-            selected = rows.curselection()
-            return int(selected[0]) if selected else None
-
-        def edit_rule(existing: dict[str, Any] | None = None) -> None:
-            editor = tk.Toplevel(window)
-            editor.title("编辑装备分解规则" if existing else "新增装备分解规则")
-            editor.transient(window)
-            editor.resizable(False, False)
-            editor.withdraw()
-            content = ttk.Frame(editor, padding=12)
-            content.grid(sticky="nsew")
-            values = existing or new_disassemble_rule()
-            max_price_var = tk.StringVar(editor, value=str(values["max_price"]))
-            target_var = tk.StringVar(editor, value=str(values["target_count"]))
-            remaining_var = tk.StringVar(editor, value=str(values["remaining_count"]))
-            category_var = tk.StringVar(editor, value=values["category"])
-            subcategory_var = tk.StringVar(editor, value=values["subcategory"])
-            grade_labels = {0: "伍品及以上", **{
-                grade: f"仅{'零壹贰叁肆伍陆柒捌玖'[grade]}品" for grade in range(5, 10)}}
-            grade_values = {label: value for value, label in grade_labels.items()}
-            grade_var = tk.StringVar(editor, value=grade_labels[values["query_grade"]])
-            quality_var = tk.StringVar(editor, value=QUALITY_NAMES[values["query_quality"]])
-            fields = (
-                ("最高单价（通宝）", ttk.Entry(content, textvariable=max_price_var, width=22)),
-                ("目标件数", ttk.Entry(content, textvariable=target_var, width=22)),
-                ("剩余件数", ttk.Entry(content, textvariable=remaining_var, width=22)),
-                ("装备分类", ttk.Combobox(content, textvariable=category_var,
-                    values=("全部", *trading_category_names(True)), state="readonly", width=20)),
-                ("部位/子类", ttk.Combobox(content, textvariable=subcategory_var,
-                    values=("全部", *trading_categories().get(category_var.get(), ())),
-                    state="readonly", width=20)),
-                ("品级", ttk.Combobox(content, textvariable=grade_var,
-                    values=tuple(grade_labels.values()), state="readonly", width=20)),
-                ("品质", ttk.Combobox(content, textvariable=quality_var,
-                    values=tuple(QUALITY_NAMES[value] for value in range(5, 11)),
-                    state="readonly", width=20)),
-            )
-            for index, (label, widget) in enumerate(fields):
-                ttk.Label(content, text=label).grid(row=index, column=0, sticky="w", pady=4)
-                widget.grid(row=index, column=1, sticky="ew", padx=(10, 0), pady=4)
-            category_box, subcategory_box = fields[3][1], fields[4][1]
-
-            def category_changed(_event: Any = None) -> None:
-                options = trading_categories().get(category_var.get(), ())
-                subcategory_box.configure(values=("全部", *options))
-                if subcategory_var.get() != "全部" and subcategory_var.get() not in options:
-                    subcategory_var.set("全部")
-
-            category_box.bind("<<ComboboxSelected>>", category_changed)
-            ttk.Label(
-                content,
-                text="品质和品级按交易行原生条件查询；分解前仍会检查当前出售保留规则，命中时保留物品并等待人工核对。",
-                style="Muted.TLabel", wraplength=390,
-            ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 4))
-
-            def accept() -> None:
-                try:
-                    rule = new_disassemble_rule({
-                        "rule_id": values.get("rule_id"),
-                        "pending": values.get("pending"),
-                        "max_price": max_price_var.get(),
-                        "target_count": target_var.get(),
-                        "remaining_count": remaining_var.get(),
-                        "category": category_var.get(),
-                        "subcategory": subcategory_var.get(),
-                        "query_grade": grade_values[grade_var.get()],
-                        "query_quality": list(QUALITY_NAMES.values()).index(quality_var.get()),
-                    })
-                except Exception as exc:
-                    messagebox.showerror("装备分解配置", str(exc), parent=editor)
-                    return
-                rules = self._disassemble_settings["rules"]
-                if existing:
-                    index = next(i for i, row in enumerate(rules)
-                                 if row["rule_id"] == existing["rule_id"])
-                    rules[index] = rule
-                else:
-                    rules.append(rule)
-                save_all()
-                editor.destroy()
-
-            action = ttk.Frame(content)
-            action.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(8, 0))
-            ttk.Button(action, text="取消", command=editor.destroy).pack(side="right")
-            ttk.Button(action, text="保存", command=accept).pack(side="right", padx=(0, 8))
-            _center_dialog(editor, window)
-            editor.deiconify()
-            editor.grab_set()
-
-        def add() -> None:
-            edit_rule()
-
-        def edit() -> None:
-            index = selected_index()
-            if index is not None:
-                edit_rule(dict(self._disassemble_settings["rules"][index]))
-
-        def delete() -> None:
-            index = selected_index()
-            if index is None:
-                return
-            row = self._disassemble_settings["rules"][index]
-            if row.get("pending"):
-                messagebox.showerror("装备分解配置", "该规则有待确认交易，请先核对游戏状态并清除待确认记录。", parent=window)
-                return
-            del self._disassemble_settings["rules"][index]
-            save_all()
-
-        def clear_pending() -> None:
-            index = selected_index()
-            if index is None or not self._disassemble_settings["rules"][index].get("pending"):
-                return
-            row = self._disassemble_settings["rules"][index]
-            if not messagebox.askyesno(
-                    "核实待确认状态",
-                    "请先检查游戏购买结果、背包和分解状态。清除后可能继续处理该规则。\n\n确认核对完成？",
-                    parent=window):
-                return
-            try:
-                clear_disassemble_pending(TRADING_DISASSEMBLE_SETTINGS_PATH, row["rule_id"])
-                self._disassemble_settings = load_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH)
-                self._disassemble_status_var.set(self._disassemble_status_text())
-                self._disassemble_summary_var.set(self._disassemble_summary_text())
-                refresh(index)
-            except Exception as exc:
-                messagebox.showerror("装备分解配置", str(exc), parent=window)
-
-        def move(offset: int) -> None:
-            index = selected_index()
-            target = index + offset if index is not None else -1
-            rules = self._disassemble_settings.get("rules", [])
-            if index is None or not 0 <= target < len(rules):
-                return
-            rules[index], rules[target] = rules[target], rules[index]
-            save_all()
-            refresh(target)
-
-        ttk.Button(buttons, text="新增", command=add).pack(side="left")
-        ttk.Button(buttons, text="编辑", command=edit).pack(side="left", padx=4)
-        ttk.Button(buttons, text="删除", command=delete).pack(side="left")
-        ttk.Button(buttons, text="上移", command=lambda: move(-1)).pack(side="left", padx=(12, 4))
-        ttk.Button(buttons, text="下移", command=lambda: move(1)).pack(side="left")
-        ttk.Button(buttons, text="清除待确认", command=clear_pending).pack(side="left", padx=(12, 0))
-        ttk.Button(buttons, text="关闭", command=window.destroy).pack(side="right")
-        window.protocol("WM_DELETE_WINDOW", window.destroy)
-        window.bind("<Destroy>", lambda event: setattr(self, "_disassemble_config_window", None)
-                    if event.widget is window else None)
-        window.bind("<Destroy>", lambda event: release_config_lock()
-                    if event.widget is window else None, add="+")
-        refresh()
-        _center_dialog(window, self)
-        window.deiconify()
-        window.grab_set()
-
-    def _toggle_trading_disassemble(self) -> None:
-        if self._disassemble_enabled:
-            self.session.stop_trading_disassemble()
-            self._disassemble_status_var.set("装备采购分解正在停止…")
-            self._disassemble_toggle_btn.config(text="正在关闭…", state="disabled")
-            return
-        if self._disassemble_config_window is not None and self._disassemble_config_window.winfo_exists():
-            messagebox.showinfo("装备采购分解", "请先保存并关闭装备分解配置，再开启功能。", parent=self)
-            return
-        try:
-            self._disassemble_settings = load_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH)
-            self._disassemble_settings_error = None
-        except Exception as exc:
-            messagebox.showerror("装备采购分解", str(exc), parent=self)
-            return
-        rules = self._disassemble_settings.get("rules", [])
-        active_rules = [row for row in rules
-                        if row["remaining_count"] > 0 or row.get("pending") is not None]
-        if not active_rules:
-            messagebox.showinfo("装备采购分解", "请先新增规则，或调整尚未完成的剩余件数。", parent=self)
-            return
-        lines = []
-        for index, row in enumerate(active_rules, 1):
-            scope = " / ".join(value for value in (row["category"], row["subcategory"])
-                               if value != "全部") or "全部部位"
-            grade = (f"仅{('零壹贰叁肆伍陆柒捌玖'[row['query_grade']])}品"
-                     if row["query_grade"] else "伍品及以上")
-            lines.append(f"{index}. {scope} · {grade}/{QUALITY_NAMES[row['query_quality']]}"
-                         f" · 单价≤{row['max_price']} · 剩余 {row['remaining_count']}")
-        warning = (
-            "将按列表顺序查询并逐件购买、在宝和附近分解。分解前会按出售保留规则检查；"
-            "购买或分解结果不明时只暂停对应规则并保留待确认记录。\n\n"
-            + "\n".join(lines)
-            + f"\n\n仅在无双城宝和 {NPC_RADIUS_METERS:g} 米内分解，不会自动寻路。是否开启？"
-        )
-        if not messagebox.askyesno("开启装备采购分解", warning, parent=self):
-            return
-        try:
-            save_disassemble_settings(TRADING_DISASSEMBLE_SETTINGS_PATH, self._disassemble_settings)
-            self.session.start_trading_disassemble(settings_path=TRADING_DISASSEMBLE_SETTINGS_PATH)
-        except Exception as exc:
-            messagebox.showerror("装备采购分解", str(exc), parent=self)
-            return
-        self._set_disassemble_state(True, "准备查询")
-
-    def _set_disassemble_state(self, enabled: bool, text: str = "") -> None:
-        self._disassemble_enabled = bool(enabled)
-        self._disassemble_toggle_btn.config(
-            text="关闭采购分解" if enabled else "开启采购分解", state="normal")
-        self._disassemble_config_btn.config(state="disabled" if enabled else "normal")
-        if isinstance(text, dict):
-            self._disassemble_settings = dict(text)
-            self._disassemble_settings_error = None
-        if enabled:
-            self._disassemble_status_var.set(f"采购分解运行中（{text or '后台执行'}）")
-        else:
-            self._disassemble_status_var.set(self._disassemble_status_text())
-        self._disassemble_summary_var.set(self._disassemble_summary_text())
-        self._set_task_progress(
-            self._disassemble_progress, self._disassemble_settings.get("rules", []))
-        self._disassemble_progress.grid()
-        self._update_trading_task_tab()
 
     def _do_trading_buy(self) -> None:
         if self._trading_busy:
@@ -6289,11 +6105,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             price = int(row.get("price") or 0)
             max_price = int(row.get("max_price") or 0)
             price_text: Any = f"{price}~{max_price}" if max_price > price > 0 else price
+            name = str(row.get("name") or f"配置{row.get('config_id') or '?'}")
+            if self._trading_result_is_equip and row.get("sealed") is True:
+                name = f"{name}（封）"
             iid = self._trading_tree.insert(
                 "",
                 tk.END,
                 values=(
-                    str(row.get("name") or f"配置{row.get('config_id') or '?'}"),
+                    name,
                     "、".join(row.get("attributes") or ()) if row.get("attributes_readable") else "--",
                     price_text,
                     int(row.get("count") or 0),
@@ -6396,17 +6215,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         self._set_sweep_state(bool(payload.get("enabled")))
                     elif kind == "resell_state" and isinstance(payload, dict):
                         self._set_resell_state(bool(payload.get("enabled")), str(payload.get("text") or ""))
-                    elif kind == "disassemble_state" and isinstance(payload, dict):
-                        self._set_disassemble_state(bool(payload.get("enabled")), str(payload.get("text") or ""))
-                    elif kind == "disassemble_progress" and isinstance(payload, dict):
-                        self._disassemble_settings = dict(payload)
-                        self._disassemble_settings_error = None
-                        self._disassemble_summary_var.set(self._disassemble_summary_text())
-                        self._set_task_progress(
-                            self._disassemble_progress,
-                            self._disassemble_settings.get("rules", []))
-                        if not self._disassemble_enabled:
-                            self._disassemble_status_var.set(self._disassemble_status_text())
+                    elif kind == "resell_sales" and isinstance(payload, dict):
+                        self._resell_sales_stats = payload
+                        self._resell_summary_var.set(self._resell_summary_text())
                     elif kind == "resell_progress" and isinstance(payload, dict):
                         for rule in self._resell_rules:
                             if rule["rule_id"] == payload.get("rule_id"):
@@ -6432,6 +6243,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                             self._refresh_trading_purchase_window()
                         else:
                             self._trading_purchase_window = self._refresh_trading_purchase_window = None
+                    elif kind == "trading_resell_history" and self._trading_resell_window is not None:
+                        if self._trading_resell_window.winfo_exists():
+                            self._refresh_trading_resell_window()
+                        else:
+                            self._trading_resell_window = self._refresh_trading_resell_window = None
                     elif kind == "sweep_price" and isinstance(payload, dict):
                         for rule in self._sweep_rules:
                             if rule['rule_id'] == payload.get('rule_id'):
@@ -6865,7 +6681,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._op_log(action, message or "(无消息)")
         self._records.append((stamp, action, message))
         self._render_records()
-        self._status_var.set(message)
+        self._set_status_text(message)
         if action == "切换线路":
             self._line_busy = False
             self._line_btn.config(state="normal" if self._phase == SessionPhase.READY else "disabled")
@@ -6893,6 +6709,23 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             elif not ok:
                 self._clear_trading_results()
                 self._trading_status_var.set(f"交易行：{message or '查询失败'}")
+        if action == "转卖现价查询":
+            context = getattr(self, "_resell_price_query_context", None)
+            if context is not None:
+                self._resell_price_query_context = None
+                editor = context.get("editor")
+                if editor is not None and editor.winfo_exists():
+                    context["sync_button"].config(state="normal", text="刷新")
+                    detail = payload.get("detail")
+                    if (ok and isinstance(detail, dict)
+                            and int(detail.get("config_id") or 0) == context["config_id"]
+                            and int(detail.get("money_type") or 0) == context["money_type"]
+                            and str(detail.get("name") or "") == context["name"]):
+                        price = int(detail.get("lowest_price") or 0)
+                        if price > 0:
+                            context["fixed_var"].set(str(price))
+                    elif not ok and message:
+                        messagebox.showerror("刷新价格", message, parent=editor)
         if action == "交易行购买":
             self._set_trading_busy(False, f"交易行：{message}")
 
@@ -6926,7 +6759,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._line_busy = True
         self._line_btn.config(state="disabled")
-        self._status_var.set(f"正在切换到 {line} 线，等待结果…")
+        self._set_status_text(f"正在切换到 {line} 线，等待结果…")
 
     def _do_forward(self) -> None:
         try:

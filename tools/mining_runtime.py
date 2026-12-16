@@ -1,6 +1,7 @@
 """采矿客户端只读状态和经验证的点击入口；读取失败保持未知。"""
 import json
 import struct
+import time
 
 from tools.bag_preview import _layout, BagReader, item_config_names
 from tools.bag_capacity import read_bag_capacity
@@ -9,6 +10,15 @@ from tools.guaji_items import bag_item_counts_strict
 
 ORE_OWNER_BUFF = 100022
 COLLECTING_BUFF = 100023
+
+
+def buff_active(expire_time: int, now_ms: int) -> bool:
+    """Return whether a buff with an epoch-millisecond expiry is active.
+
+    A zero expiry is used by non-expiring buffs.  A stale dictionary entry
+    whose expiry has passed must not leave the mining state machine paused.
+    """
+    return expire_time <= 0 or expire_time > int(now_ms)
 
 
 def strict_entries(pm, dictionary):
@@ -61,12 +71,13 @@ class MiningReader:
             raise RuntimeError("采集组件已失效")
         return component
 
-    def buffs(self, unit, scene):
+    def buff_records(self, unit, scene, *, now_ms=None):
         if (_read_ptr(self.pm, unit) != self.unit_class or
                 _read_ptr(self.pm, unit + 56) != scene):
             raise RuntimeError("采集单位不属于当前场景")
         component = self.component(unit, self.buff_component)
-        result = set()
+        now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        result = []
         for _, buff in strict_entries(self.pm, _read_ptr(self.pm, component + 88)):
             if _read_ptr(self.pm, buff) != self.buff_class:
                 raise RuntimeError("采集 Buff 对象不可确认")
@@ -75,10 +86,16 @@ class MiningReader:
                 raise RuntimeError("采集 Buff 状态不可读取")
             if disposed == b"\x00":
                 cid = _read_i32(self.pm, buff + 88)
-                if cid is None:
-                    raise RuntimeError("采集 Buff 编号不可读取")
-                result.add(cid)
+                expire = _read_i64(self.pm, buff + 136)
+                owner = _read_i64(self.pm, buff + 112)
+                if cid is None or expire is None or owner is None:
+                    raise RuntimeError("采集 Buff 状态不可读取")
+                if buff_active(expire, now_ms):
+                    result.append(dict(config_id=cid, expire_time=expire, unit_id=owner))
         return result
+
+    def buffs(self, unit, scene):
+        return {record["config_id"] for record in self.buff_records(unit, scene)}
 
     def hero_state(self, scene, hero):
         if _read_ptr(self.pm, scene + 104) != hero:
@@ -87,7 +104,15 @@ class MiningReader:
         target = _read_i64(self.pm, helper + 96)
         if target is None:
             raise RuntimeError("采集目标不可读取")
-        return COLLECTING_BUFF in self.buffs(hero, scene), target
+        hero_id = _read_i64(self.pm, hero + 16)
+        if hero_id is None:
+            raise RuntimeError("采集角色编号不可读取")
+        collecting = target > 0 and any(
+            record["config_id"] == COLLECTING_BUFF
+            and (record["unit_id"] <= 0 or record["unit_id"] == hero_id)
+            for record in self.buff_records(hero, scene)
+        )
+        return collecting, target
 
     def probe(self, scene, hero):
         self.hero_state(scene, hero)

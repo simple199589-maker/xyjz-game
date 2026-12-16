@@ -189,7 +189,7 @@ class TradingListing:
     name_resolved: bool = True
     category: str = ""
     subcategory: str = ""
-    # None 表示回包未提供或无法识别封印状态，不能据此自动购买装备。
+    # None 表示回包提供了无法识别的封印状态；协议省略默认值 0 时按未封处理。
     sealed: bool | None = None
 
     @property

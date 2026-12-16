@@ -63,8 +63,21 @@ def foreground_pid() -> int | None:
 
 def _configure_next_hook(user32: Any) -> None:
     # LRESULT, WPARAM 和 LPARAM 均为指针宽度；ctypes 默认 int 会截断 64 位地址。
-    user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
+
+
+def _call_next_hook(hook: int, n_code: int, w_param: int, l_param: int) -> int:
+    """按指针宽度传参调用 CallNextHookEx；每次调用都设置，避免被其它绑定重置后溢出。"""
+    try:
+        call_next = ctypes.windll.user32.CallNextHookEx
+        call_next.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p]
+        call_next.restype = ctypes.c_ssize_t
+        mask = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+        return int(call_next(hook or None, int(n_code),
+                             int(w_param) & mask, int(l_param) & mask))
+    except Exception:
+        return 0
 
 
 class MouseDoubleClickHook:
@@ -193,7 +206,7 @@ class MouseDoubleClickHook:
                 if not self._is_target(fg):
                     self._last_down = None
                     self._clicks = []
-                    return ctypes.windll.user32.CallNextHookEx(self._hook or 0, n_code, w_param, l_param)
+                    return _call_next_hook(self._hook or 0, n_code, w_param, l_param)
                 now = time.monotonic()
                 self._pressed = (sx, sy)
                 # 只保留 500ms 内、同一位置的连续点击，用于区分二击/三击。
@@ -223,7 +236,7 @@ class MouseDoubleClickHook:
                                 pass
         except Exception:
             pass
-        return ctypes.windll.user32.CallNextHookEx(self._hook or 0, n_code, w_param, l_param)
+        return _call_next_hook(self._hook or 0, n_code, w_param, l_param)
 
     def _is_target(self, pid: int | None) -> bool:
         if pid is None or int(pid) <= 0:

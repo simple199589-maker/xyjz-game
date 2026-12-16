@@ -452,9 +452,6 @@ def walk(pm, bridge, reflection, scene: int, hero: int,
                      and math.dist(current, issued_target) > 1.5)
         if (stalled or wall_bump) and now - last_issue_at >= 1.0:
             blocked += 1
-            if blocked > 8:
-                log(f"STOPPED 自动寻路受阻：角色一直没有移动（剩余 {remaining:.1f}m）")
-                return 2
             # 下发过却没有任何位移的点记入黑名单：A* 可达但物理被顶住，
             # 下一轮脱困必须换一个方向。
             if issued_target is not None and math.dist(current, issued_target) > 1.0:
@@ -522,6 +519,11 @@ def walk(pm, bridge, reflection, scene: int, hero: int,
                     issued_at_position = current
                     last_issue_at = now
                     log(f"  连续受阻，侧向微步 {abs(side):.1f}m 尝试脱困")
+                    # 这次微步是真正的脱困动作，必须让角色执行一段时间。
+                    # 若继续走本轮的 A* 下发，会立刻把它覆盖成刚才顶住的
+                    # 同一路点，表现就是连续受阻后仍原地不动。
+                    time.sleep(0.2)
+                    continue
                 except Exception as exc:  # noqa: BLE001
                     log(f"  微步失败：{exc}")
 
@@ -571,8 +573,12 @@ def walk(pm, bridge, reflection, scene: int, hero: int,
             if path:
                 exhausted += 1
                 if exhausted > 6:
-                    log(f"STOPPED 自动寻路没有进展（剩余 {remaining:.1f}m），目标可能不可达")
-                    return 2
+                    # 障碍和贴身碰撞体可能让一条合法路线反复停住；重新
+                    # 规划并继续脱困。双击寻路只由用户停止、到达或
+                    # max_seconds 截止，不能因为连续几次没走完整条路线就
+                    # 永久退出。
+                    log(f"  连续 {exhausted} 条路线未走完（剩余 {remaining:.1f}m），继续重新规划")
+                    exhausted = 0
             path = plan_path(pm, bridge, scene, hero, current, goal)
             index = 0
             issued_index = -1
@@ -595,8 +601,8 @@ def walk(pm, bridge, reflection, scene: int, hero: int,
             if path:
                 exhausted += 1
                 if exhausted > 6:
-                    log(f"STOPPED 自动寻路没有进展（剩余 {remaining:.1f}m），目标可能不可达")
-                    return 2
+                    log(f"  连续 {exhausted} 条路线未走完（剩余 {remaining:.1f}m），继续重新规划")
+                    exhausted = 0
             path = []
             continue
 

@@ -211,6 +211,10 @@ class HotkeySessionHost:
                 self._panels.pop(pid, None)
         self._ensure_panel(pid)
 
+    def start_panel(self, pid: int, *, show: bool = False) -> None:
+        """Start a game session and create its panel with the requested visibility."""
+        self._ensure_panel(int(pid), show=show)
+
     def _on_forward_pressed(self, pid: int) -> None:
         """游戏前台 Shift+W：向前传送。"""
         if self._closing:
@@ -474,8 +478,8 @@ class HotkeySessionHost:
         except Exception as exc:
             disk_log("快捷键", f"PID {pid} Shift+T 速度开关失败：{exc}")
 
-    def _ensure_panel(self, pid: int) -> None:
-        """首次 DEL：注入并初始化 + 创建面板；后续 DEL 仅切换原窗口。"""
+    def _ensure_panel(self, pid: int, *, show: bool = True) -> None:
+        """启动会话并创建面板；是否弹出由调用方决定。"""
         session = self._registry.get(pid)
         if session is None:
             session = self._registry.add(FeatureSession(pid))
@@ -498,12 +502,14 @@ class HotkeySessionHost:
                 host=self,
                 version_label=self._version_label,
                 on_check_updates=self._on_check_updates,
+                show=show,
             )
             with self._panels_lock:
                 self._panels[pid] = panel
             x, y = compute_dock_position(PANEL_WIDTH, PANEL_HEIGHT, pid)
             panel.place_at(x, y)
-        panel.show_panel()
+        if show:
+            panel.show_panel()
         pids = self._registry.pids()
         self._hook.refresh_game_pids(pids)
         self._mouse_hook.refresh_game_pids(pids)

@@ -19,7 +19,7 @@ if errorlevel 1 exit /b 1
 set "ROOT=%~dp0..\.."
 set "OUT=%ROOT%\native\bin"
 set "BUILD=%ROOT%\build\native\xyjz_bridge"
-set "BUILD_ID=2026121606"
+set "BUILD_ID=2026121613"
 if /i "%~1"=="--stamped-only" set "BUILD=%BUILD%_%BUILD_ID%"
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%BUILD%" mkdir "%BUILD%"

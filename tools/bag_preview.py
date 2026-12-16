@@ -17,7 +17,7 @@ from common.paths import local_root
 
 from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr, read_utf16_string
 from tools.task_live_reader import _find_game_scene, find_scene_component, layout_from_reflection
-from tools.guaji_items import _decode_records, _resolve_config_dir
+from tools.guaji_items import ITEM_BIND_OFFSET, _decode_records, _resolve_config_dir
 
 DEFAULT_KEEP = ('攻击', '攻击百分比', '吸血', '疾风', '防御', '生命', '生命百分比')
 
@@ -274,13 +274,16 @@ def read_bag_inventory(pm: Any, bridge: Any, scene: int, *, reader: "BagReader |
         config_id = _read_i32(pm, item + 84)
         item_count = _read_i32(pm, item + 88)
         locked = _read(pm, item + 144, 1)
+        bind_flag = _read(pm, item + ITEM_BIND_OFFSET, 1)
         if not item_id or item_id <= 0 or not config_id or config_id <= 0 or not item_count or item_count <= 0:
             raise RuntimeError(f"背包第 {slot + 1} 格商品信息不完整")
         if locked not in (b"\x00", b"\x01"):
             raise RuntimeError(f"背包第 {slot + 1} 格锁定状态不可读取")
+        if bind_flag not in (b"\x00", b"\x01"):
+            raise RuntimeError(f"背包第 {slot + 1} 格绑定状态不可读取")
         result.append({"slot": slot + 1, "item_id": item_id, "config_id": config_id,
                        "name": reader.names.get(config_id, ""), "count": item_count,
-                       "locked": locked == b"\x01"})
+                       "locked": locked == b"\x01", "is_bind": bind_flag == b"\x01"})
     if (not _valid_game_scene(pm, scene, reader.layout) or _read_ptr(pm, bag + 96) != listing
             or _list_pointers(pm, listing, 600) != items):
         raise RuntimeError("读取期间场景或背包已变化")
