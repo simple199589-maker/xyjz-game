@@ -14,7 +14,7 @@ import os
 from queue import Empty, SimpleQueue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
@@ -30,7 +30,7 @@ from app.core import updater
 from app.core.local_settings import import_legacy
 from app.core.winutil import acquire_single_instance, release_single_instance
 from app.ui.theme import apply_theme
-from common.paths import LLAMA_DIR, MODEL_DIR, local_root, program_root
+from common.paths import local_root
 
 MUTEX_NAME = "Global\\XYJZ_Helper_DEL_20261113"
 SOURCE_MUTEX_NAME = "Global\\XYJZ_Helper_Source_F12_20261207"
@@ -76,6 +76,14 @@ class AppShell(tk.Tk):
         self._exiting = False
         self._updates: updater.Build | None = None
         self._update_job = False
+        self._update_phase = "idle"
+        self._update_received = 0
+        self._update_total = 0
+        self._update_version = ""
+        self._update_dialog: tk.Toplevel | None = None
+        self._update_status_label: ttk.Label | None = None
+        self._update_bar: ttk.Progressbar | None = None
+        self._update_detail_label: ttk.Label | None = None
         self._installer: tuple[Path, updater.Update] | None = None
         self._actions: SimpleQueue = SimpleQueue()
         try:
@@ -191,7 +199,6 @@ class AppShell(tk.Tk):
         if not is_source_runtime():
             items.append(pystray.MenuItem("导入旧版配置…", self._tray_import_settings))
             items.append(pystray.MenuItem("打开数据目录", self._tray_open_settings))
-            items.append(pystray.MenuItem("打开模型与运行时目录", self._tray_open_model_runtime))
         menu = pystray.Menu(
             pystray.MenuItem(lambda item: self._status_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
@@ -261,6 +268,17 @@ class AppShell(tk.Tk):
             pass
 
     def _status_text(self) -> str:
+        if getattr(self, "_update_job", False):
+            phase = getattr(self, "_update_phase", "checking")
+            if phase == "downloading":
+                total = getattr(self, "_update_total", 0)
+                received = getattr(self, "_update_received", 0)
+                percent = min(100, received * 100 // total) if total else 0
+                return f"更新：已下载 {percent}%"
+            return {
+                "checking": "更新：正在检查新版本…",
+                "installing": "更新：正在准备安装…",
+            }.get(phase, "更新：正在下载…")
         count = 0
         try:
             if self._host is not None:
@@ -305,17 +323,6 @@ class AppShell(tk.Tk):
         except OSError as exc:
             messagebox.showerror("打开数据目录", str(exc), parent=self)
 
-    def _tray_open_model_runtime(self, icon: Any, item: Any) -> None:
-        self._actions.put(self._open_model_runtime)
-
-    def _open_model_runtime(self) -> None:
-        try:
-            MODEL_DIR.mkdir(parents=True, exist_ok=True)
-            LLAMA_DIR.mkdir(parents=True, exist_ok=True)
-            os.startfile(program_root() / "runtime")
-        except OSError as exc:
-            messagebox.showerror("打开模型与运行时目录", str(exc), parent=self)
-
     def _import_settings(self) -> None:
         directory = filedialog.askdirectory(title="选择旧版助手或旧配置所在的文件夹", parent=self)
         if not directory:
@@ -340,14 +347,84 @@ class AppShell(tk.Tk):
         except OSError as exc:
             messagebox.showerror("导入旧版配置", str(exc), parent=self)
 
+    def _render_update_dialog(self, status: str, detail: str, progress: int | None = None) -> None:
+        status_label = getattr(self, "_update_status_label", None)
+        bar = getattr(self, "_update_bar", None)
+        detail_label = getattr(self, "_update_detail_label", None)
+        if bar is not None:
+            bar.stop()
+            if progress is None:
+                bar.configure(mode="indeterminate", maximum=100, value=0)
+                bar.start(12)
+            else:
+                bar.configure(mode="determinate", maximum=100, value=max(0, min(100, progress)))
+        if status_label is not None:
+            status_label.configure(text=status)
+        if detail_label is not None:
+            detail_label.configure(text=detail)
+
+    def _show_update_dialog(self, status: str, detail: str, progress: int | None = None) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        if dialog is None:
+            if not isinstance(self, tk.Tk):
+                return
+            dialog = tk.Toplevel(self)
+            dialog.withdraw()
+            dialog.title("更新助手")
+            dialog.resizable(False, False)
+            frame = ttk.Frame(dialog, padding=(24, 18))
+            frame.pack(fill="both", expand=True)
+            ttk.Label(frame, text="更新助手", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+            self._update_status_label = ttk.Label(frame)
+            self._update_status_label.pack(anchor="w", pady=(12, 8))
+            self._update_bar = ttk.Progressbar(frame, mode="indeterminate", maximum=100, length=430)
+            self._update_bar.pack(fill="x")
+            self._update_detail_label = ttk.Label(frame, style="Muted.TLabel")
+            self._update_detail_label.pack(anchor="w", pady=(8, 0))
+            ttk.Label(frame, style="Muted.TLabel", wraplength=410, justify="left",
+                      text="关闭此窗口不会中断下载。再次从托盘或设置的「检查更新」打开此窗口。").pack(anchor="w", pady=(12, 0))
+            dialog.protocol("WM_DELETE_WINDOW", dialog.withdraw)
+            self._update_dialog = dialog
+        AppShell._render_update_dialog(self, status, detail, progress)
+        dialog.deiconify()
+        dialog.lift()
+        try:
+            dialog.focus_force()
+        except tk.TclError:
+            pass
+
+    def _close_update_dialog(self) -> None:
+        dialog = getattr(self, "_update_dialog", None)
+        self._update_dialog = None
+        self._update_status_label = None
+        self._update_bar = None
+        self._update_detail_label = None
+        if dialog is not None:
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+    def _reset_update_display(self) -> None:
+        self._update_job = False
+        self._update_phase = "idle"
+        self._update_received = 0
+        self._update_total = 0
+        AppShell._close_update_dialog(self)
+
     def _check_updates(self) -> None:
         build = self._updates
         if self._exiting or build is None or not build.public_key_b64:
             return
         if self._update_job:
-            messagebox.showinfo("检查更新", "正在检查或下载，请稍候。", parent=self)
+            dialog = getattr(self, "_update_dialog", None)
+            if dialog is not None:
+                dialog.deiconify()
+                dialog.lift()
             return
         self._update_job = True
+        self._update_phase = "checking"
+        AppShell._show_update_dialog(self, "正在检查新版本…", "正在连接 GitHub，请稍候。")
 
         def work() -> None:
             try:
@@ -360,7 +437,7 @@ class AppShell(tk.Tk):
         threading.Thread(target=work, daemon=True, name="release-check").start()
 
     def _update_failed(self, exc: Exception) -> None:
-        self._update_job = False
+        AppShell._reset_update_display(self)
         disk_log_exception("更新", exc)
         if isinstance(exc, (TimeoutError, URLError)):
             reason = "连接 GitHub 失败或超时，请稍后重试，也可以到 GitHub Releases 手动下载安装。"
@@ -372,7 +449,7 @@ class AppShell(tk.Tk):
 
     def _update_available(self, update: updater.Update | None) -> None:
         if update is None:
-            self._update_job = False
+            AppShell._reset_update_display(self)
             messagebox.showinfo("检查更新", "已是最新版本。", parent=self)
             return
         if not messagebox.askyesno(
@@ -380,12 +457,32 @@ class AppShell(tk.Tk):
             "\n安装包校验通过后，会先停止任务并安全退出助手，再开始安装。配置和模型会保留。",
             parent=self,
         ) or self._exiting:
-            self._update_job = False
+            AppShell._reset_update_display(self)
             return
+        self._update_phase = "downloading"
+        self._update_received = 0
+        self._update_total = update.size
+        self._update_version = update.version
+        AppShell._show_update_dialog(
+            self,
+            f"正在下载版本 {update.version}",
+            f"已下载 0.00 / {update.size / (1024 * 1024):.2f} MB（0%）", progress=0,
+        )
+
+        last_reported = [-1]
+
+        def report_progress(received: int, total: int) -> None:
+            if self._exiting:
+                return
+            step = max(256 * 1024, total // 100)
+            if received < total and last_reported[0] >= 0 and received - last_reported[0] < step:
+                return
+            last_reported[0] = received
+            self._actions.put(lambda r=received, t=total: self._update_progress(r, t))
 
         def work() -> None:
             try:
-                path = updater.download(update)
+                path = updater.download(update, report_progress)
             except Exception as exc:
                 self._actions.put(lambda error=exc: self._update_failed(error))
             else:
@@ -393,9 +490,29 @@ class AppShell(tk.Tk):
 
         threading.Thread(target=work, daemon=True, name="release-download").start()
 
+    def _update_progress(self, received: int, total: int) -> None:
+        if not getattr(self, "_update_job", False) or getattr(self, "_update_phase", "") != "downloading":
+            return
+        total = max(1, int(total))
+        received = max(0, min(total, int(received)))
+        self._update_received = received
+        self._update_total = total
+        percent = received * 100 // total
+        if received >= total:
+            status = "安装包下载完成"
+            detail = "正在校验安装包…"
+        else:
+            status = f"正在下载版本 {getattr(self, '_update_version', '')}".rstrip()
+            detail = f"已下载 {received / (1024 * 1024):.2f} / {total / (1024 * 1024):.2f} MB（{percent}%）"
+        AppShell._render_update_dialog(self, status, detail, percent)
+
     def _install_update(self, path: Path, update: updater.Update) -> None:
         if self._exiting:
             return
+        self._update_phase = "installing"
+        self._update_received = update.size
+        self._update_total = update.size
+        AppShell._render_update_dialog(self, "安装包校验通过", "正在停止任务、退出助手并启动安装程序…", 100)
         self._installer = (path, update)
         self._on_tray_exit()
 

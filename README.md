@@ -6,7 +6,7 @@ Windows 上的 Python/Tkinter 研究工具，包含界面、会话诊断、地�
 
 首次安装可以选择盘符和目录，例如 `D:\Apps\XYJZHelper`。可在设置或托盘手动检查更新；登录时不会检查。确认安装后新版会重启助手，保留原有设置、点位和模型。配置保存在 `%LOCALAPPDATA%\XYJZHelper`；旧便携版可通过托盘的「导入旧版配置」迁移。
 
-本地模型文件和 llama.cpp 运行时放在安装目录下，分别为 `runtime\models` 和 `runtime\tools\llama`。托盘的「打开模型与运行时目录」可直接找到它们。模型按需下载，不占用配置目录的空间。
+本地模型文件和 llama.cpp 运行时放在安装目录下，分别为 `runtime\models` 和 `runtime\tools\llama`。模型文件可手动放在程序安装目录的 `runtime\models` 中。模型按需下载，不占用配置目录的空间。
 
 ## 本地开发
 

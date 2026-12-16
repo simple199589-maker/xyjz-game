@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -151,12 +152,14 @@ def _check_file(file, update: Update) -> None:
         raise ValueError("安装包大小或 SHA-256 校验失败")
 
 
-def download(update: Update) -> Path:
+def download(update: Update, on_progress: Callable[[int, int], None] | None = None) -> Path:
     folder = local_root() / "updates"
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=folder, prefix="installer-", suffix=".exe", delete=False) as target:
         path = Path(target.name)
     try:
+        if on_progress is not None:
+            on_progress(0, update.size)
         with _open(update.url) as response, path.open("r+b") as file:
             deadline = time.monotonic() + 300
             received = 0
@@ -167,6 +170,8 @@ def download(update: Update) -> Path:
                 if time.monotonic() > deadline:
                     raise TimeoutError("下载更新超时")
                 file.write(chunk)
+                if on_progress is not None:
+                    on_progress(received, update.size)
             file.seek(0)
             _check_file(file, update)
         return path
