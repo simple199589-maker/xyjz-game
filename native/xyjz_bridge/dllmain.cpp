@@ -3428,12 +3428,13 @@ static bool InvokePickupDrop() {
   void* drop_group_class = RollClass(&api, domain, "UDropGroupDataComponent", "Sining");
   void* drop_box_class = RollClass(&api, domain, "DropBox", "Sining");
   void* drop_item_class = RollClass(&api, domain, "DropItem", "Sining");
-  void* system_class = RollClass(&api, domain, "DropGroupComponentSystem", "Sining");
+  void* drop_message_class = RollClass(&api, domain, "DropMessage", "Sining");
+  void* group_message_class = RollClass(&api, domain, "DropGroupMessage", "Sining");
   void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
   void* unit = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint64_t>(unit_bits)));
   bool valid = scene_class && unit_class && drop_group_class && drop_box_class &&
-      drop_item_class && system_class && ReadObjectClass(scene) == scene_class &&
-      ReadObjectClass(unit) == unit_class;
+      drop_item_class && drop_message_class && group_message_class &&
+      ReadObjectClass(scene) == scene_class && ReadObjectClass(unit) == unit_class;
   void* component = nullptr;
   void* hero = nullptr;
   int64_t hero_id = 0;
@@ -3460,12 +3461,23 @@ static bool InvokePickupDrop() {
     SetNote("pickup rejected: drop group component unavailable on target box");
     return false;
   }
-  void* pick_method = FindMethod(&api, system_class, "PickUpBox", 3);
-  void* message_class = RollClass(&api, domain, "DropGroupMessage", "Sining");
-  void* message_method = message_class ? FindMethod(&api, message_class, "PickUpBox", 4) : nullptr;
-  if (!pick_method && !message_method) {
+  // H_C2M_PickUpDrop.DropUnitId 要的是场景掉落盒单位的 Unit.Id，
+  // 不是 DropBox.Id；之前传 DropBox.Id 会被服务端判为宝箱已过期。
+  void* drop_unit = RollPtr(component, 80);
+  int64_t drop_unit_id = 0;
+  if (drop_unit && ReadObjectClass(drop_unit) == unit_class) {
+    drop_unit_id = RollInt(drop_unit, 16, true);
+  }
+  if (drop_unit_id <= 0) {
     BridgeDetachThread(api, thread);
-    SetNote("pickup failed: PickUpBox function not found");
+    SetNote("pickup rejected: drop unit id unavailable");
+    return false;
+  }
+  void* pick_item_method = FindMethod(&api, drop_message_class, "PickItem", 4);
+  void* pick_box_method = FindMethod(&api, group_message_class, "PickUpBox", 4);
+  if (!pick_item_method && !pick_box_method) {
+    BridgeDetachThread(api, thread);
+    SetNote("pickup failed: DropMessage.PickItem not found");
     return false;
   }
   const bool is_team = (RollInt(component, 104) & 0xFF) != 0;
@@ -3473,6 +3485,7 @@ static bool InvokePickupDrop() {
   int32_t box_count = 0;
   const bool boxes_ok = RollList(RollPtr(component, 112), &boxes_array, &box_count);
   int32_t total_items = 0, dispatched = 0, already_picked = 0, failed = 0;
+  int64_t first_box_id = 0, first_item_id = 0;
   if (boxes_ok) {
     for (int32_t box_index = 0; box_index < box_count; ++box_index) {
       void* box = RollPtr(boxes_array, 32 + static_cast<size_t>(box_index) * 8);
@@ -3480,6 +3493,7 @@ static bool InvokePickupDrop() {
       const int64_t owner_id = RollInt(box, 80, true);
       if (!is_team && hero_id > 0 && owner_id != hero_id) continue;
       int64_t box_id = RollInt(box, 16, true);
+      if (first_box_id == 0) first_box_id = box_id;
       void* items_array = nullptr;
       int32_t item_count = 0;
       if (!ReadDropItemArray(RollPtr(box, 96), drop_item_class, &items_array, &item_count)) {
@@ -3495,28 +3509,31 @@ static bool InvokePickupDrop() {
         }
         int64_t item_id = RollInt(item, 16, true);
         if (item_id <= 0) { ++failed; continue; }
+        if (first_item_id == 0) first_item_id = item_id;
         void* exception = nullptr;
-        if (pick_method) {
-          void* arguments[] = {component, &box_id, &item_id};
-          api.runtime_invoke(pick_method, nullptr, arguments, &exception);
+        void* callback = nullptr;
+        void* arguments[] = {scene, &drop_unit_id, &item_id, &callback};
+        if (pick_item_method) {
+          api.runtime_invoke(pick_item_method, nullptr, arguments, &exception);
         } else {
-          void* callback = nullptr;
-          void* arguments[] = {scene, &box_id, &item_id, &callback};
-          api.runtime_invoke(message_method, nullptr, arguments, &exception);
+          api.runtime_invoke(pick_box_method, nullptr, arguments, &exception);
         }
         if (exception) ++failed; else ++dispatched;
       }
     }
   }
   BridgeDetachThread(api, thread);
+  const char* method_name =
+      pick_item_method ? "DropMessage.PickItem" : "DropGroupMessage.PickUpBox";
   AppendResponse(
-      "{\"component\":\"0x%llX\",\"hero_id\":%lld,\"is_team\":%s,\"boxes\":%d,"
-      "\"items\":%d,\"dispatched\":%d,\"already_picked\":%d,\"failed\":%d,"
-      "\"method\":\"%s\"}",
+      "{\"component\":\"0x%llX\",\"drop_unit_id\":%lld,\"hero_id\":%lld,\"is_team\":%s,"
+      "\"boxes\":%d,\"first_box_id\":%lld,\"items\":%d,\"first_item_id\":%lld,"
+      "\"dispatched\":%d,\"already_picked\":%d,\"failed\":%d,\"method\":\"%s\"}",
       static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(component)),
-      static_cast<long long>(hero_id), is_team ? "true" : "false", box_count,
-      total_items, dispatched, already_picked, failed,
-      pick_method ? "DropGroupComponentSystem.PickUpBox" : "DropGroupMessage.PickUpBox");
+      static_cast<long long>(drop_unit_id), static_cast<long long>(hero_id),
+      is_team ? "true" : "false", box_count, static_cast<long long>(first_box_id),
+      total_items, static_cast<long long>(first_item_id), dispatched, already_picked,
+      failed, method_name);
   if (!boxes_ok) {
     SetNote("pickup failed: drop boxes unreadable");
     return false;
@@ -3526,12 +3543,13 @@ static bool InvokePickupDrop() {
     return false;
   }
   if (failed > 0 && dispatched == 0) {
-    SetNote("pickup failed: PickUpBox raised managed exception");
+    SetNote("pickup failed: PickItem raised managed exception");
     return false;
   }
   char note[192] = {};
-  snprintf(note, sizeof(note), "pickup dispatched=%d items=%d already=%d failed=%d",
-           dispatched, total_items, already_picked, failed);
+  snprintf(note, sizeof(note), "pickup dispatched=%d items=%d unit=%lld already=%d failed=%d",
+           dispatched, total_items, static_cast<long long>(drop_unit_id),
+           already_picked, failed);
   SetNote(note);
   return true;
 }

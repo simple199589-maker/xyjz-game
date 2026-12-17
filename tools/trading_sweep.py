@@ -87,6 +87,26 @@ def load_sweep_lane_gap(path: Path) -> str:
     return format(Decimal(str(gap)).normalize(), "f")
 
 
+MAX_PURCHASE_WORKERS = 100
+
+
+def parse_bid_lanes(value: object) -> int:
+    """0、1 或非整数沿用排队模式；在途上限不超过购买线程池容量。"""
+    if type(value) is int:
+        return min(MAX_PURCHASE_WORKERS, max(0, value))
+    text = str(value).strip()
+    if not re.fullmatch(r'[0-9]+', text):
+        return 0
+    digits = text.lstrip('0') or '0'
+    return MAX_PURCHASE_WORKERS if len(digits) > 3 else min(MAX_PURCHASE_WORKERS, int(digits))
+
+
+def load_bid_lanes(path: Path) -> int:
+    options = _load_sweep_options(path)
+    legacy = 2 if options.get('parallel_bids') is True else 0
+    return parse_bid_lanes(options.get('bid_lanes', legacy))
+
+
 def load_sweep_profit_ratio(path: Path) -> str:
     try:
         ratio = parse_profit_ratio(_load_sweep_options(path).get('profit_ratio', 100))
@@ -116,7 +136,7 @@ def load_sweep_price_sync_minutes(path: Path) -> str:
 
 def save_sweep_interval(path: Path, value: str, *, lane_gap: str | float | None = None,
                         profit_ratio: str | float | None = None,
-                        price_sync_minutes: str | float | None = None) -> None:
+                        price_sync_minutes: str | float | None = None, bid_lanes: str | int | None = None) -> None:
     low, high = parse_sweep_interval(value)
     value = format(low, '.15g') if low == high else f"{low:.15g}-{high:.15g}"
     gap = parse_sweep_lane_gap(lane_gap) if lane_gap is not None else None
@@ -133,6 +153,9 @@ def save_sweep_interval(path: Path, value: str, *, lane_gap: str | float | None 
             options['profit_ratio'] = ratio
         if sync_minutes is not None:
             options['price_sync_minutes'] = sync_minutes
+        if bid_lanes is not None:
+            options['bid_lanes'] = parse_bid_lanes(bid_lanes)
+            options.pop('parallel_bids', None)
         options.pop("rate_threshold", None)
         temporary.write_text(json.dumps(options, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)

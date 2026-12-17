@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 from tools import trading_diagnostics as trading_trace
+from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_remaining
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121615
+BUILD_ID = 2026121616
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
@@ -523,15 +524,18 @@ class XyjzBridge:
         return self
 
     @contextmanager
-    def _command_guard(self):
+    def _command_guard(self, dispatch_deadline: float | None = None):
         """跨连接持锁直至请求参数写入、命令完成及响应读取全部结束。"""
-        with self._command_lock:
+        with dispatch_lock(self._command_lock, dispatch_deadline):
             if self._closing.is_set():
                 raise RuntimeError("bridge 已关闭")
             mutex, kernel32 = self._command_mutex, self._kernel32
             acquired = False
             if mutex and kernel32 is not None:
-                result = kernel32.WaitForSingleObject(mutex, 30000)
+                wait_ms = 30000 if dispatch_deadline is None else int(dispatch_remaining(dispatch_deadline) * 1000)
+                result = kernel32.WaitForSingleObject(mutex, wait_ms)
+                if int(result) == 0x102 and dispatch_deadline is not None:
+                    raise BidDispatchExpired("出价等待命令锁超时，未派发")
                 if int(result) not in (0, 0x80):
                     raise TimeoutError("等待 bridge 命令锁超时")
                 acquired = True
@@ -734,7 +738,7 @@ class XyjzBridge:
         对未拾取的 ``DropItem`` 逐个调用
         ``DropGroupComponentSystem.PickUpBox(component, boxId, itemId)``。
         """
-        if self.build_id < 2026121615:
+        if self.build_id < 2026121616:
             raise RuntimeError("游戏内桥接版本过旧，直接拾取需要重启游戏后重新连接")
         scene = int(scene_address)
         unit = int(drop_unit_address)
@@ -1909,7 +1913,8 @@ class XyjzBridge:
     @trading_trace.bridge_entry
     def trading_buy(self, *, scene_address: int, record_id: int, config_id: int,
                     count: int, version: int, price: int, money_type: int,
-                    remain_time: int = 0, is_equip: bool = False, timeout: float = 8.0) -> str:
+                    remain_time: int = 0, is_equip: bool = False, timeout: float = 8.0,
+                    dispatch_deadline: float | None = None) -> str:
         """发送一次购买请求；返回仅表示已派发，不表示交易成功。"""
         if self.build_id < 2026112807:
             raise RuntimeError("购买需要新版 bridge，请重启游戏和助手")
@@ -1923,7 +1928,7 @@ class XyjzBridge:
             raise ValueError("价格或交易信息无效")
         note = f"{record_id},{config_id},{count},{version},{price},{money_type},{remain_time},{int(bool(is_equip))}".encode("ascii")
         return self._response(CMD_TRADING_BUY, timeout=timeout, label="购买派发结果", note=note,
-                              arguments=(int(scene_address), 0, 0))
+                              arguments=(int(scene_address), 0, 0), dispatch_deadline=dispatch_deadline)
 
     def trading_takeout_all(self, *, scene_address: int, timeout: float = 10.0) -> str:
         """批量提取本人交易行挂单，返回派发状态；后续必须核对邮件和背包。"""
@@ -2079,11 +2084,13 @@ class XyjzBridge:
         arguments: tuple[int, int, int] = (0, 0, 0),
         note: bytes | None = None,
         may_dispatch: Callable[[], bool] | None = None,
+        dispatch_deadline: float | None = None,
     ) -> str:
-        with self._command_guard():
+        with self._command_guard(dispatch_deadline):
             if may_dispatch is not None and not may_dispatch():
                 raise RuntimeError(f"{label}已取消，请求未派发")
-            self._send_locked(command, timeout=timeout, arguments=arguments, note=note)
+            self._send_locked(command, timeout=timeout, arguments=arguments, note=note,
+                              **({'dispatch_deadline': dispatch_deadline} if dispatch_deadline is not None else {}))
             shared = self._shared
             assert shared is not None
             length = min(max(0, int(shared.response_len)), len(shared.response))
@@ -2107,6 +2114,7 @@ class XyjzBridge:
         arguments: tuple[int, int, int] = (0, 0, 0),
         note: bytes | None = None,
         request_payload: bytes = b"",
+        dispatch_deadline: float | None = None,
     ) -> None:
         self._check_closing()
         if command in UNSAFE_RUNTIME_COMMANDS:
@@ -2145,7 +2153,10 @@ class XyjzBridge:
                 self._check_closing()
                 if time.monotonic() >= deadline:
                     raise TimeoutError("等待 bridge 上一条命令完成超时")
-                time.sleep(0.02)
+                time.sleep(0.02 if dispatch_deadline is None else min(0.02, dispatch_remaining(dispatch_deadline)))
+            # 等上一条命令期间可能过期；更新共享区之后不能再把它当成未发单。
+            if dispatch_deadline is not None:
+                dispatch_remaining(dispatch_deadline)
             if request_payload:
                 if len(request_payload) > MARKER_MAX_PAYLOAD:
                     raise ValueError("bridge 请求数据过长")

@@ -43,7 +43,7 @@ from tools.custom_flight_points import delete_flight_point, iter_flight_points
 from tools.daily_tasks import TASKS, GUILD_TYPES, load_settings as load_daily_settings, save_settings as save_daily_settings
 from tools.trading_bank import QUALITY_NAMES, SORT_TYPES, format_remaining, trading_categories, trading_category_names
 from tools.trading_sweep import (load_rules, normalize_rule, save_rules, parse_sweep_interval,
-                                 load_sweep_interval, load_sweep_lane_gap, parse_sweep_lane_gap,
+                                 load_sweep_interval, load_sweep_lane_gap, parse_sweep_lane_gap, load_bid_lanes, parse_bid_lanes,
                                  save_sweep_interval, item_sync_price, load_sweep_profit_ratio, parse_profit_ratio,
                                  load_sweep_price_sync_minutes, parse_sweep_price_sync_minutes)
 from tools.trading_resell import (load_rules as load_resell_rules,
@@ -351,6 +351,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._resell_sales_stats: dict[str, Any] = {}
         self._sweep_interval = load_sweep_interval(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_lane_gap = load_sweep_lane_gap(TRADING_SWEEP_OPTIONS_PATH)
+        self._bid_lanes = load_bid_lanes(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_profit_ratio = load_sweep_profit_ratio(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_price_sync_minutes = load_sweep_price_sync_minutes(TRADING_SWEEP_OPTIONS_PATH)
         self._sweep_remaining_to_submit: dict[int, int] = {}
@@ -2214,7 +2215,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 save_rules(TRADING_SWEEP_SETTINGS_PATH, self._sweep_rules)
                 self.session.start_trading_sweep(
                     self._sweep_rules, interval=self._sweep_interval,
-                    lane_gap=self._sweep_lane_gap,
+                    lane_gap=self._sweep_lane_gap, bid_lanes=self._bid_lanes,
                     profit_ratio=self._sweep_profit_ratio,
                     price_sync_minutes=self._sweep_price_sync_minutes,
                     progress_path=TRADING_SWEEP_SETTINGS_PATH)
@@ -4539,12 +4540,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         lane_gap_var = tk.StringVar(value=self._sweep_lane_gap)
         profit_ratio_var = tk.StringVar(value=self._sweep_profit_ratio)
         price_sync_minutes_var = tk.StringVar(value=self._sweep_price_sync_minutes)
+        bid_lanes_var = tk.StringVar(value=str(self._bid_lanes))
         timing_state = "disabled" if self._sweep_enabled else "normal"
         for row, (label, value, hint) in enumerate((
             ("轮询间隔（秒）：", interval_var, "例如 0.5 或 0.5-1（随机）"),
             ("组内串行间隔（秒）：", lane_gap_var, "同组两笔查询之间的等待，两组仍可同时查"),
             ("统一利润比（%）：", profit_ratio_var, "70% 按最低挂单价的 30%，不低于均价；单品设置优先"),
             ("价格同步间隔（分钟）：", price_sync_minutes_var, "默认 1 分钟，支持小数；价格有变化才写日志"),
+            ("出价路数：", bid_lanes_var, "0、1 或无效输入按原顺序排队；2–100 路可同时等回执，同商品排队"),
         )):
             ttk.Label(interval_row, text=label).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Entry(interval_row, textvariable=value, width=10, state=timing_state).grid(
@@ -5013,9 +5016,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 price_sync_minutes = parse_sweep_price_sync_minutes(price_sync_minutes_var.get())
                 save_rules(TRADING_SWEEP_SETTINGS_PATH, self._sweep_rules, preserve_progress=self._sweep_enabled)
                 save_sweep_interval(TRADING_SWEEP_OPTIONS_PATH, interval_var.get(), lane_gap=lane_gap_var.get(),
-                                    profit_ratio=default_profit_ratio, price_sync_minutes=price_sync_minutes)
+                                    profit_ratio=default_profit_ratio, price_sync_minutes=price_sync_minutes,
+                                    bid_lanes=bid_lanes_var.get())
                 self._sweep_interval = interval_var.get().strip()
                 self._sweep_lane_gap = lane_gap_var.get().strip()
+                self._bid_lanes = parse_bid_lanes(bid_lanes_var.get())
                 self._sweep_profit_ratio = format(default_profit_ratio, '.15g')
                 self._sweep_price_sync_minutes = format(price_sync_minutes, '.15g')
             except (OSError, ValueError) as exc:
@@ -5082,7 +5087,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 self.session.start_trading_sweep(self._sweep_rules, interval=self._sweep_interval,
                                                  profit_ratio=self._sweep_profit_ratio,
                                                  price_sync_minutes=self._sweep_price_sync_minutes,
-                                                 lane_gap=self._sweep_lane_gap, progress_path=TRADING_SWEEP_SETTINGS_PATH)
+                                                 lane_gap=self._sweep_lane_gap, bid_lanes=self._bid_lanes,
+                                                 progress_path=TRADING_SWEEP_SETTINGS_PATH)
             except Exception as exc:
                 messagebox.showerror("扫货", str(exc))
                 return

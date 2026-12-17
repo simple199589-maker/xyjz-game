@@ -55,7 +55,7 @@ from tools.trading_bank import (TradingBankClient, TradingListing, TradingPage,
                                 TradingPurchaseReceipt, TradingPurchaseRejected, is_trading_timeout)
 from tools.trading_sweep import (DEFAULT_SWEEP_LANE_GAP as TRADING_SWEEP_LANE_GAP,
                                  DEFAULT_SWEEP_PRICE_SYNC_MINUTES)
-from tools.trading_timeout import TradingTimeoutBackoff
+from tools.trading_timeout import BidDispatchExpired, TradingTimeoutBackoff
 from tools import trading_diagnostics as trading_trace
 
 MAX_HISTORY = 5
@@ -85,6 +85,7 @@ FARM_ATTACK_INTERVAL = 1.6
 TRADING_QUERY_CIRCUIT_COOLDOWN = 60.0
 TRADING_QUERY_MAX_FAILED_PROBES = 3
 TRADING_SWEEP_AVERAGE_SYNC_INTERVAL = DEFAULT_SWEEP_PRICE_SYNC_MINUTES * 60
+TRADING_BID_TIMEOUT = 3.0
 TRADING_SWEEP_SLOW_INTERVAL = 1800.0
 TRADING_SWEEP_SLOW_DURATION = 180.0
 TRADING_SWEEP_SLOW_MULTIPLIER = 2.0
@@ -301,6 +302,7 @@ class FeatureSession:
         self._sweep_progress_path = None
         self._sweep_interval = (1, 2)
         self._sweep_lane_gap = TRADING_SWEEP_LANE_GAP
+        self._bid_lanes = 0
         self._sweep_profit_ratio = 100.0
         self._sweep_price_sync_interval = TRADING_SWEEP_AVERAGE_SYNC_INTERVAL
         self._sweep_diagnostic_only = False
@@ -559,6 +561,7 @@ class FeatureSession:
         self._loot_log_at = 0.0
         self._loot_move_at = 0.0
         self._loot_pick_at = 0.0
+        self._loot_pick_response = ""
         self._loot_diag_had_target = False
         self._loot_diag_error_at = 0.0
         # 自动交易（收货模式）：按定价表收物品，精确对账后两段锁定确认。
@@ -3287,13 +3290,14 @@ class FeatureSession:
     def start_trading_sweep(
         self, rules: list[dict[str, Any]], *, interval: str = "1-2", progress_path=None,
         diagnostic_only: bool = False, lane_gap: str | float | None = None,
+        bid_lanes: int | str = 0,
         diagnostic_thread: str | None = None,
         profit_ratio: str | float = 100,
         price_sync_minutes: str | float | None = None,
     ) -> None:
         """启动后台扫货；采购目标只按已确认的成交数量扣减。"""
         self._require_usable()
-        from tools.trading_sweep import (normalize_rule, parse_sweep_interval, parse_sweep_lane_gap,
+        from tools.trading_sweep import (normalize_rule, parse_sweep_interval, parse_sweep_lane_gap, parse_bid_lanes,
                                          parse_profit_ratio, parse_sweep_price_sync_minutes)
 
         timing = parse_sweep_interval(interval)
@@ -3326,6 +3330,7 @@ class FeatureSession:
             self._sweep_rules = normalized
             self._sweep_interval = timing
             self._sweep_lane_gap = query_gap
+            self._bid_lanes = 0 if diagnostic_only else parse_bid_lanes(bid_lanes)
             self._sweep_profit_ratio = default_profit_ratio
             self._sweep_price_sync_interval = price_sync_interval
             self._sweep_progress_path = None if diagnostic_only else progress_path
@@ -3836,7 +3841,7 @@ class FeatureSession:
     def _trading_sweep_loop(self, *, diagnostic_only: bool = False, prepare_capture: bool = False,
                             diagnostic_thread: str | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        from tools.trading_sweep import SweepStatusLogger
+        from tools.trading_sweep import MAX_PURCHASE_WORKERS, SweepStatusLogger
         status_log = SweepStatusLogger(self._sweep_log)
         compare_threads = diagnostic_only and diagnostic_thread is not None
         serial_readonly = diagnostic_only and not compare_threads
@@ -3856,7 +3861,7 @@ class FeatureSession:
         timeout_query_ready_at = 0.0
         attempted_at: dict[tuple[int, int], float] = {}
         rejected_until: dict[int, float] = {}
-        purchase_pool = ThreadPoolExecutor(max_workers=100, thread_name_prefix='xyjz-sweep-buy')
+        purchase_pool = ThreadPoolExecutor(max_workers=MAX_PURCHASE_WORKERS, thread_name_prefix='xyjz-sweep-buy')
         pending_buys: dict[Any, tuple] = {}
         pending_keys: set[tuple] = set()
         pending_rules: set[int] = set()
@@ -3867,6 +3872,11 @@ class FeatureSession:
         bid_round_number = 0
         next_bid_round = 0.0
         next_bid_send = 0.0
+        bid_lanes = self._bid_lanes if not diagnostic_only else 0
+        parallel_bids = bid_lanes >= 2
+        bid_gap = 0.3 / max(1, bid_lanes)
+        bid_acceleration_disabled = False
+
         def submit_purchase(index, rule, listing, count, price, key):
             if (stop_requested() or query_circuit_open or purchase_fault_at is not None
                     or key in unconfirmed_purchase_keys
@@ -3878,7 +3888,8 @@ class FeatureSession:
                  'rule': dict(rule), 'item_name': getattr(listing, 'name', None),
                  'config_id': getattr(listing, 'config_id', None)}, client.buy_confirmed, listing,
                 is_equip=rule['kind'] == '装备', count=count, price_limit=price,
-                **({'timeout': 3.0} if rule.get('mode') == '出价' else {}))
+                **({'timeout': TRADING_BID_TIMEOUT, 'dispatch_deadline': submitted_at + TRADING_BID_TIMEOUT}
+                   if rule.get('mode') == '出价' else {}))
             pending_buys[future] = (index, rule, listing, count, price, key, round_number, submitted_at)
             pending_rules.add(index)
             pending_keys.add(key)
@@ -3889,13 +3900,18 @@ class FeatureSession:
             from tools.trading_sweep import remaining_after_item_purchase
             for future, (index, rule, listing, count, price, key, submitted_round, submitted_at) in list(pending_buys.items()):
                 if not wait_all and not future.done():
-                    continue
+                    # 线程池尚未开始的旧出价可以直接取消，已开始的由派发截止时间和回执超时回收。
+                    if (only_state_faults or rule.get('mode') != '出价'
+                            or time.monotonic() < submitted_at + TRADING_BID_TIMEOUT or not future.cancel()):
+                        continue
                 if only_state_faults and (future.cancelled()
                         or not _trading_managed_state_fault(future.exception(), 'buy')):
                     continue
                 trade_record = self._sweep_trade_record(listing)
                 try:
                     try:
+                        if future.cancelled():
+                            raise BidDispatchExpired('出价在线程池排队超时，未派发')
                         receipt = future.result()
                     except RuntimeError as exc:
                         if not _trading_managed_state_fault(exc, 'buy'):
@@ -3946,8 +3962,12 @@ class FeatureSession:
                         record_timeout('buy')
                         if rule['kind'] == '装备':
                             attempted_at.pop((index, int(listing.record_id)), None)
-                        status_log.log(('buy_timeout', index), 'timeout',
-                            f"购买回执超时：{listing.name} ×{count}，{trade_record}；本次不扣减目标，后续将重试，可能重复购买")
+                        if isinstance(exc, BidDispatchExpired):
+                            status_log.log(('buy_timeout', index), 'expired',
+                                f"出价排队超时：{listing.name} ×{count}，已丢弃，未发出，不扣减目标")
+                        else:
+                            status_log.log(('buy_timeout', index), 'timeout',
+                                f"购买回执超时：{listing.name} ×{count}，{trade_record}；本次不扣减目标，后续将重试，可能重复购买")
                         emit_diagnostic('purchase_error', error=exc, request_round=submitted_round,
                             submitted_at=submitted_at,
                             purchase={'name': listing.name, 'record_id': listing.record_id,
@@ -4242,6 +4262,10 @@ class FeatureSession:
         if compare_threads:
             start_message = (f'{diagnostic_label}启动：搜索与明细分组串行，只读；按已保存的商品编号查明细，'
                              f'不补查汇总；轮间隔 {self._sweep_interval[0]:g} 秒')
+        if parallel_bids:
+            start_message += f'；{bid_lanes} 路出价，不同商品最多 {bid_lanes} 笔在途，间隔 {bid_gap:g} 秒'
+        elif not diagnostic_only and any(r.get('mode') == '出价' for r in self._sweep_rules):
+            start_message += '；出价按顺序排队，间隔 0.3 秒'
         self._sweep_log(f"{start_message}；组内串行间隔 {lane_gap:g} 秒")
 
         def configured_delay(multiplier=1.0):
@@ -4279,7 +4303,10 @@ class FeatureSession:
 
         def open_query_circuit(error, now, *, purchase_fault=False):
             nonlocal query_circuit_open, query_circuit_until, next_round, round_started_at
-            nonlocal query_circuit_probe_failures
+            nonlocal query_circuit_probe_failures, bid_acceleration_disabled
+            if parallel_bids and not bid_acceleration_disabled:
+                bid_acceleration_disabled = True
+                self._sweep_log('交易行状态异常，本次扫货恢复后出价改为单路')
             query_circuit_open = True
             query_circuit_probe_failures = 0
             query_dispatch_paused.set()
@@ -4457,7 +4484,9 @@ class FeatureSession:
                     break
                 # 出价独立于查询轮次；上一轮全部回执结束后才启动下一轮。
                 if not diagnostic_only and not query_circuit_open and purchase_fault_at is None:
-                    bid_pending = any(entry[1].get('mode') == '出价' for entry in pending_buys.values())
+                    bid_pending = sum(entry[1].get('mode') == '出价' for entry in pending_buys.values())
+                    accelerated = parallel_bids and not (bid_acceleration_disabled or pressure_level
+                                                         or timeout_backoff.multiplier > 1)
                     if bid_round_active and not bid_jobs and not bid_pending:
                         bid_round_active = False
                         next_bid_round = now + max(0.5, configured_delay(0.5)) * timeout_backoff.multiplier
@@ -4472,27 +4501,36 @@ class FeatureSession:
                             bid_round_number += 1
                         else:
                             next_bid_round = now + max(0.5, configured_delay(0.5)) * timeout_backoff.multiplier
-                    if bid_jobs and now >= next_bid_send:
-                        index = bid_jobs[0]
-                        with self._state_lock:
-                            rule = dict(self._sweep_rules[index])
-                        key = ('item', int(rule['config_id']), rule['money_type'])
-                        if (remaining[index] == 0 or key in unconfirmed_purchase_keys
-                                or now < rejected_until.get(index, 0)):
-                            bid_jobs.popleft()
-                        elif index not in pending_rules and key not in pending_keys:
-                            bid_jobs.popleft()
+                    # 只改变出价的派发节奏，RPC 发送锁和主线程创建请求的路径不变。
+                    bid_limit = bid_lanes if accelerated else 1
+                    if bid_jobs and now >= next_bid_send and (not parallel_bids or bid_pending < bid_limit):
+                        for index in tuple(bid_jobs):
+                            with self._state_lock:
+                                rule = dict(self._sweep_rules[index])
+                            key = ('item', int(rule['config_id']), rule['money_type'])
+                            if (remaining[index] == 0 or key in unconfirmed_purchase_keys
+                                    or now < rejected_until.get(index, 0)):
+                                bid_jobs.remove(index)
+                                continue
+                            if index in pending_rules or key in pending_keys:
+                                # 同商品继续排队，多路模式允许后面的其他商品先发。
+                                if parallel_bids:
+                                    continue
+                                break
+                            bid_jobs.remove(index)
                             listing = client.cached_item(config_id=rule['config_id'],
                                 money_type=rule['money_type'], name=rule['keyword'])
-                            if listing is not None:
-                                count = rule['bid_count'] if remaining[index] == -1 else min(rule['bid_count'], remaining[index])
-                                if submit_purchase(index, rule, listing, count, rule['price_limit'], key):
-                                    next_bid_send = time.monotonic() + 0.3 * timeout_backoff.multiplier
-                                    status_log.log(('bid', index), (count, rule['price_limit']),
-                                        f"出价第 {bid_round_number} 轮：{rule['keyword']} 出价 {rule['price_limit']}，数量 {count}")
-                            else:
+                            if listing is None:
                                 status_log.log(('item_record', index), 'missing',
                                     f"{rule['keyword']} 缺少购买记录，等待汇总查询")
+                                continue
+                            count = rule['bid_count'] if remaining[index] == -1 else min(rule['bid_count'], remaining[index])
+                            if submit_purchase(index, rule, listing, count, rule['price_limit'], key):
+                                gap = bid_gap if accelerated else 0.3
+                                next_bid_send = time.monotonic() + gap * timeout_backoff.multiplier
+                                status_log.log(('bid', index), (count, rule['price_limit']),
+                                    f"出价第 {bid_round_number} 轮：{rule['keyword']} 出价 {rule['price_limit']}，数量 {count}")
+                            break
                 if periodic_slow_until and now >= periodic_slow_until:
                     periodic_slow_until = 0.0
                     next_slow_query = 0.0
@@ -7047,6 +7085,7 @@ class FeatureSession:
                     "hero_unit_id": hero_unit_id, "feature_enabled": enabled,
                     "blocked_reason": blocked, "entities_by_config_type": type_counts,
                     "held_unit": self._loot_hold_unit,
+                    "pickup_response": self._loot_pick_response,
                     "boxes": [{**box, **(details.get(box["unit_id"]) or {})}
                               for box in raw_boxes],
                     "nearby_non_monster_objects": nearby_objects[:24],
@@ -7093,6 +7132,7 @@ class FeatureSession:
             self._loot_hold_until = now + FARM_LOOT_HOLD_SECONDS
             self._loot_move_at = 0.0
             self._loot_pick_at = 0.0
+            self._loot_pick_response = ""
         elif now > self._loot_hold_until:
             self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
             self._loot_hold_unit = 0
@@ -7109,6 +7149,7 @@ class FeatureSession:
                 # 这里绕过快捷键，直接调用面板最终使用的游戏拾取函数。
                 address = int(str(drops[unit_id].get("unit_address") or "0"), 0)
                 response = bridge.pickup_loot(scene_address=scene, drop_unit_address=address)
+                self._loot_pick_response = str(response)
                 if new_target:
                     self._log("拾取", f"PID {self.pid} 直接拾取返回：{response}")
             except Exception as exc:  # noqa: BLE001 — 旧桥接或函数调用失败时跳过，避免卡住挂机

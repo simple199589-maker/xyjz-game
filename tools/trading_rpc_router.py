@@ -7,6 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
+from tools.trading_timeout import dispatch_lock
 from tools.trading_rpc_query import _decode, _scalar
 from tools.trading_rpc_reassembly import KcpRpcReassembler
 from tools import trading_diagnostics as trace
@@ -334,10 +335,12 @@ class TradingRpcRouter:
                     if len(self._early) > 256:
                         self._early.pop(next(iter(self._early)))
 
-    def call(self, request_opcode, response_opcode, matches, send, *, timeout=5.0, should_stop=None):
+    def call(self, request_opcode, response_opcode, matches, send, *, timeout=5.0, should_stop=None,
+             dispatch_deadline=None):
         with trace.context(game_pid=getattr(self.bridge, 'pid', None)), trace.request(request_opcode, response_opcode):
             try:
-                return self._call(request_opcode, response_opcode, matches, send, timeout=timeout, should_stop=should_stop)
+                return self._call(request_opcode, response_opcode, matches, send, timeout=timeout,
+                                  should_stop=should_stop, dispatch_deadline=dispatch_deadline)
             finally:
                 try:
                     self._release_idle_capture()
@@ -345,8 +348,9 @@ class TradingRpcRouter:
                     trace.emit('capture_release_error', game_pid=getattr(self.bridge, 'pid', None),
                                exception_type=type(exc).__name__, exception=str(exc))
 
-    def _call(self, request_opcode, response_opcode, matches, send, *, timeout=5.0, should_stop=None):
-        with self._send_lock:
+    def _call(self, request_opcode, response_opcode, matches, send, *, timeout=5.0, should_stop=None,
+             dispatch_deadline=None):
+        with dispatch_lock(self._send_lock, dispatch_deadline):
             self._start()
             pending = _Pending(request_opcode, response_opcode, matches)
             with self._lock:

@@ -1,7 +1,35 @@
 """Timeout backoff shared by sweep queries and asynchronous bids."""
 from __future__ import annotations
 
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+
+
+class BidDispatchExpired(TimeoutError):
+    """出价在真正提交前已过期，确定没有发出。"""
+
+
+def dispatch_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BidDispatchExpired('出价排队超时，未派发')
+    return remaining
+
+
+@contextmanager
+def dispatch_lock(lock, deadline: float | None):
+    if deadline is None:
+        with lock:
+            yield
+        return
+    if not lock.acquire(timeout=dispatch_remaining(deadline)):
+        raise BidDispatchExpired('出价排队超时，未派发')
+    try:
+        dispatch_remaining(deadline)
+        yield
+    finally:
+        lock.release()
 
 
 @dataclass

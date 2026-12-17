@@ -9,6 +9,7 @@ from functools import lru_cache
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
+from tools.trading_timeout import BidDispatchExpired, dispatch_lock
 from tools.mail_object_reader import (
     _class_instances,
     _read_i32,
@@ -818,32 +819,36 @@ class TradingBankClient:
         raise TimeoutError("等待商品明细响应超时；请确认交易行已初始化")
 
     def buy(self, listing: TradingListing, *, is_equip: bool, count: int,
-            price_limit: int) -> TradingPurchasePlan:
+            price_limit: int, dispatch_deadline: float | None = None) -> TradingPurchasePlan:
         plan = prepare_purchase(listing, is_equip=is_equip, count=count, price_limit=price_limit)
         scene = int(self._scene_provider() or 0)
         if not scene:
             raise RuntimeError("场景未就绪")
         try:
-            with self._write_lock:
+            with dispatch_lock(self._write_lock, dispatch_deadline):
                 self.bridge.trading_buy(scene_address=scene, record_id=plan.record_id,
                                         config_id=plan.config_id, count=plan.count,
                                         version=plan.version,
                                         price=listing.price if is_equip else plan.price_limit,
                                         money_type=plan.price_type, remain_time=0,
-                                        is_equip=is_equip)
+                                        is_equip=is_equip,
+                                        **({'dispatch_deadline': dispatch_deadline} if dispatch_deadline is not None else {}))
+        except BidDispatchExpired:
+            raise
         except TimeoutError as exc:
             raise RuntimeError("购买请求状态未知，请先到游戏内核对，勿重复提交") from exc
         return plan
 
     def buy_confirmed(self, listing: TradingListing, *, is_equip: bool, count: int,
-                      price_limit: int, timeout: float = 5.0) -> TradingPurchaseReceipt:
+                      price_limit: int, timeout: float = 5.0,
+                      dispatch_deadline: float | None = None) -> TradingPurchaseReceipt:
         """通过共享监听器把购买请求与对应回执关联。"""
         return self._buy_confirmed(
             listing, is_equip=is_equip, count=count,
-            price_limit=price_limit, timeout=timeout)
+            price_limit=price_limit, timeout=timeout, dispatch_deadline=dispatch_deadline)
 
     def _buy_confirmed(self, listing: TradingListing, *, is_equip: bool, count: int,
-                       price_limit: int, timeout: float) -> TradingPurchaseReceipt:
+                       price_limit: int, timeout: float, dispatch_deadline: float | None = None) -> TradingPurchaseReceipt:
         from tools.trading_rpc_query import _decode, _scalar
         plan = prepare_purchase(listing, is_equip=is_equip, count=count, price_limit=price_limit)
         price = listing.price if is_equip else plan.price_limit
@@ -852,7 +857,11 @@ class TradingBankClient:
                 plan.record_id, plan.config_id, plan.count, plan.version, price, plan.price_type)
         try:
             key, body = self._rpc.call(2_000_185, 10_000_185, matches,
-                lambda: self.buy(listing, is_equip=is_equip, count=count, price_limit=price_limit), timeout=timeout)
+                lambda: self.buy(listing, is_equip=is_equip, count=count, price_limit=price_limit,
+                                 dispatch_deadline=dispatch_deadline),
+                timeout=timeout, dispatch_deadline=dispatch_deadline)
+        except BidDispatchExpired:
+            raise
         except Exception as exc:
             if is_trading_timeout(exc):
                 raise TradingReceiptTimeout(str(exc)) from exc
