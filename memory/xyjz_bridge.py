@@ -19,7 +19,7 @@ from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_re
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121616
+BUILD_ID = 2026121702
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
@@ -1940,6 +1940,42 @@ class XyjzBridge:
             raise ValueError("交易行提取场景地址无效")
         return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行批量提取",
                               arguments=(scene, 0, 24))
+
+    def trading_xiajia_all(self, *, scene_address: int, timeout: float = 10.0) -> str:
+        """下架本人交易行全部在售挂单（挂单进入下架中）；返回派发状态。"""
+        if self.build_id < 2026121702:
+            raise RuntimeError("交易行下架需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行下架")
+        scene = int(scene_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("交易行下架场景地址无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行下架",
+                              arguments=(scene, 0, 28))
+
+    def trading_request_own_sell(self, *, scene_address: int, timeout: float = 10.0) -> str:
+        """刷新本人交易行挂单列表（用于读取在售/下架中状态）；返回派发状态。"""
+        if self.build_id < 2026121702:
+            raise RuntimeError("本人挂单查询需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "本人挂单查询")
+        scene = int(scene_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("本人挂单查询场景地址无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="本人挂单查询",
+                              arguments=(scene, 0, 29))
+
+    def trading_no_sell(self, *, scene_address: int, record_id: int, timeout: float = 10.0) -> str:
+        """回收指定挂单（对应界面“修改订单→回收”）；返回派发状态。"""
+        if self.build_id < 2026121702:
+            raise RuntimeError("交易行回收需要新版 bridge，请重新编译并重启游戏")
+        self._require_capability(CAP_DUNGEON_DOOR, "交易行回收挂单")
+        scene = int(scene_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("交易行回收场景地址无效")
+        record = int(record_id)
+        if record <= 0:
+            raise ValueError("交易行回收挂单编号无效")
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易行回收挂单",
+                              arguments=(scene, record, 30))
 
     def trading_list_item(self, *, scene_address: int, item_id: int, count: int,
                           price: int, price_version: int, dynamic_price: bool = False,

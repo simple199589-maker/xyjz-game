@@ -20,6 +20,7 @@ from tools.mail_object_reader import (
 
 DATA_COMPONENT_CLASS = "Sining.TradingBankDataComponent"
 BUY_ITEM_CLASS = "Sining.TradingBankBuyItemDataComponent"
+SELL_ITEM_CLASS = "Sining.TradingBankSellItemDataComponent"
 ITEM_CLASS = "Sining.Item"
 ITEM_CONFIG_CLASS = "Sining.ItemConfig"
 ENTITY_CLASS = "Sining.Entity"
@@ -203,6 +204,25 @@ class TradingListing:
 
 
 @dataclass(frozen=True)
+class TradingSellItem:
+    """本人交易行挂单（含在售、公示中、下架中）。"""
+
+    record_id: int
+    state: int
+    pre_put_on_time: int
+    price: int
+    total_count: int
+    config_id: int
+    name: str
+    address: int
+
+    @property
+    def is_delisting(self) -> bool:
+        # 下架后游戏将 State 置为 2 且 PrePutOnTime<=0（见 XiaJiaSuccess/RefreshItemState）。
+        return self.state == 2 and self.pre_put_on_time <= 0
+
+
+@dataclass(frozen=True)
 class TradingPurchaseReceipt:
     """已关联到单次请求的游戏购买回执；派发结果不能作为回执。"""
 
@@ -338,6 +358,7 @@ class TradingBankReader:
         self._component: int = 0
         self._component_layout: ClassLayout | None = None
         self._buy_layout: ClassLayout | None = None
+        self._sell_layout: ClassLayout | None = None
         self._item_layout: ClassLayout | None = None
 
     # ── 类布局 ────────────────────────────────────────────────
@@ -360,6 +381,11 @@ class TradingBankReader:
             self._buy_layout = self.layout(BUY_ITEM_CLASS)
         return self._buy_layout
 
+    def _sell_layout_cached(self) -> ClassLayout:
+        if self._sell_layout is None:
+            self._sell_layout = self.layout(SELL_ITEM_CLASS)
+        return self._sell_layout
+
     def _item_layout_cached(self) -> ClassLayout:
         if self._item_layout is None:
             self._item_layout = self.layout(ITEM_CLASS)
@@ -367,7 +393,7 @@ class TradingBankReader:
 
     # ── 数据组件定位 ──────────────────────────────────────────
 
-    def component_address(self, *, refresh: bool = False) -> int:
+    def component_address(self, *, refresh: bool = False, scene: int = 0) -> int:
         """返回拥有交易行结果的数据组件地址；未找到时返回 0。"""
         layout = self.layout(DATA_COMPONENT_CLASS)
         if (
@@ -377,6 +403,16 @@ class TradingBankReader:
             and self._component_score(layout, self._component) >= 0
         ):
             return self._component
+        if scene:
+            try:
+                from tools.task_live_reader import find_scene_component
+                found = find_scene_component(self.pm, int(scene), DATA_COMPONENT_CLASS)
+            except Exception:
+                found = 0
+            if found and _read_ptr(self.pm, found) == layout.address:
+                self._component = int(found)
+                self._component_layout = layout
+                return self._component
         best = 0
         best_score = -1
         deadline = time.monotonic() + 15.0
@@ -506,6 +542,61 @@ class TradingBankReader:
             row = self._read_listing(address, buy_layout)
             if row is not None:
                 rows.append(row)
+        return rows
+
+    def read_own_sell_items(self, *, scene: int = 0) -> list[TradingSellItem]:
+        """读取本人挂单列表；需先请求 TradingBankRequestMyselfSellData 刷新。"""
+        address = self.component_address(scene=scene)
+        if not address:
+            return []
+        layout = self._component_layout or self.layout(DATA_COMPONENT_CLASS)
+        if _read_ptr(self.pm, address) != layout.address:
+            self._component = 0
+            return []
+        container = _read_ptr(self.pm, address + layout.field("m_myselfSellItemDataList"))
+        if container < 0x10000:
+            return []
+        items = _read_ptr(self.pm, container + 0x10)
+        size = _read_i32(self.pm, container + 0x18)
+        if items < 0x10000 or size is None or not 0 <= size <= MAX_PAGE_ITEMS:
+            return []
+        length = _read_i64(self.pm, items + 0x18)
+        if length is None or not 0 <= length <= MAX_PAGE_ITEMS:
+            return []
+        sell_layout = self._sell_layout_cached()
+        rows: list[TradingSellItem] = []
+        for index in range(min(size, length)):
+            item_address = _read_ptr(self.pm, items + 0x20 + index * 8)
+            if item_address < 0x10000 or _read_ptr(self.pm, item_address) != sell_layout.address:
+                continue
+            record_id = _read_i64(self.pm, item_address + sell_layout.field("RecordId"))
+            if record_id is None or record_id <= 0:
+                continue
+            state = _read_i32(self.pm, item_address + sell_layout.field("State")) or 0
+            pre_put_on_time = self._read_optional_i64(item_address, sell_layout, "PrePutOnTime")
+            price = self._read_optional_i32(item_address, sell_layout, "Price")
+            total_count = self._read_optional_i32(item_address, sell_layout, "TotalCount")
+            config_id, name = 0, ""
+            try:
+                item = _read_ptr(self.pm, item_address + sell_layout.field("Item"))
+                if item >= 0x10000:
+                    item_layout = self._item_layout_cached()
+                    if _read_ptr(self.pm, item) == item_layout.address:
+                        config_id = _read_i32(self.pm, item + item_layout.field("ConfigId")) or 0
+                        config = _read_ptr(self.pm, item + item_layout.field("ItemConfig"))
+                        if config >= 0x10000:
+                            config_layout = self.layout(ITEM_CONFIG_CLASS)
+                            if (_read_ptr(self.pm, config) == config_layout.address
+                                    and _read_i32(self.pm, config + config_layout.field("Id")) == config_id):
+                                name = self._read_config_name(config)
+            except (RuntimeError, ValueError, KeyError):
+                pass
+            rows.append(TradingSellItem(
+                record_id=int(record_id), state=int(state),
+                pre_put_on_time=int(pre_put_on_time), price=int(price),
+                total_count=int(total_count), config_id=int(config_id), name=name,
+                address=item_address,
+            ))
         return rows
 
     def _read_optional_i32(self, base: int, layout: ClassLayout, name: str) -> int:
