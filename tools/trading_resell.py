@@ -224,17 +224,16 @@ def parse_sale_mail(*, title: str, content: str, money: int = 0) -> dict[str, An
         count_match = _SALE_ITEM_COUNT_RE.search(content)
         if count_match and int(count_match.group(1)) > 0:
             items.append({"name": "交易行物品", "count": int(count_match.group(1))})
-    order_total = sum(
+    reported_net = sum(
         int(value) for pattern in _SALE_TOTAL_RES for value in pattern.findall(content))
     tax = sum(int(value) for pattern in _SALE_TAX_RES for value in pattern.findall(content))
+    # 邮件里的金额和附件通宝都是扣税后的实际入账；原本订单金额 = 税后入账 + 交易税。
     credited = int(money or 0)
     if credited <= 0:
-        if order_total > 0:
-            credited = max(order_total - tax, 0)
-        else:
-            credited = 0
-    if credited <= 0 and order_total <= 0:
+        credited = reported_net
+    if credited <= 0 and tax <= 0:
         return None
+    order_total = credited + tax
     return {
         "title": title,
         "items": items,

@@ -3362,6 +3362,180 @@ static bool InvokeDodgeRoll() {
   return true;
 }
 
+// ListPool<T> 在客户端存在三种已验证排布（元素数组指针, 数量），
+// 用元素对象类指针校验，避免把其它字段误当成物品数组。
+static bool ReadDropItemArray(void* pool, void* item_class, void** items, int32_t* count) {
+  if (!pool || !item_class || !items || !count) return false;
+  static const size_t offsets[3][2] = {{16, 24}, {24, 32}, {32, 40}};
+  bool have_empty = false;
+  void* empty_array = nullptr;
+  for (int layout = 0; layout < 3; ++layout) {
+    void* array = RollPtr(pool, offsets[layout][0]);
+    int32_t size = static_cast<int32_t>(RollInt(pool, offsets[layout][1]));
+    if (!array) continue;
+    int64_t capacity = RollInt(array, 24, true);
+    if (size < 0 || capacity < size || capacity > 4096) continue;
+    bool valid = true;
+    for (int32_t index = 0; index < size; ++index) {
+      void* item = RollPtr(array, 32 + static_cast<size_t>(index) * 8);
+      if (ReadObjectClass(item) != item_class) { valid = false; break; }
+    }
+    if (!valid) continue;
+    if (size > 0) {
+      *items = array;
+      *count = size;
+      return true;
+    }
+    if (!have_empty) {
+      have_empty = true;
+      empty_array = array;
+    }
+  }
+  if (have_empty) {
+    *items = empty_array;
+    *count = 0;
+    return true;
+  }
+  return false;
+}
+
+// 直接调用游戏自身的拾取函数：F 键第一次只是打开拾取面板，第二次才真正拾取；
+// 面板最终走 DropGroupComponentSystem.PickUpBox 发送拾取请求，这里直接调用它，
+// 不再依赖快捷键状态或窗口焦点。
+static bool InvokePickupDrop() {
+  ClearResponse();
+  if (!g_shared) return false;
+  const uint64_t scene_bits = static_cast<uint64_t>(g_shared->argument0);
+  const int64_t unit_bits = g_shared->argument1;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL ||
+      unit_bits <= 0 || static_cast<uint64_t>(unit_bits) >= 0x0000800000000000ULL) {
+    SetNote("pickup rejected: invalid scene/drop unit address");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) {
+    SetNote("pickup unavailable: IL2CPP exports missing");
+    return false;
+  }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) {
+    SetNote("pickup unavailable: thread attach failed");
+    return false;
+  }
+  void* scene_class = RollClass(&api, domain, "Scene", "Sining");
+  void* unit_class = RollClass(&api, domain, "Unit", "Sining");
+  void* drop_group_class = RollClass(&api, domain, "UDropGroupDataComponent", "Sining");
+  void* drop_box_class = RollClass(&api, domain, "DropBox", "Sining");
+  void* drop_item_class = RollClass(&api, domain, "DropItem", "Sining");
+  void* system_class = RollClass(&api, domain, "DropGroupComponentSystem", "Sining");
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  void* unit = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint64_t>(unit_bits)));
+  bool valid = scene_class && unit_class && drop_group_class && drop_box_class &&
+      drop_item_class && system_class && ReadObjectClass(scene) == scene_class &&
+      ReadObjectClass(unit) == unit_class;
+  void* component = nullptr;
+  void* hero = nullptr;
+  int64_t hero_id = 0;
+  if (valid) {
+    hero = RollPtr(scene, 104);
+    valid = hero && ReadObjectClass(hero) == unit_class;
+    if (valid) hero_id = RollInt(hero, 16, true);
+    void* entries = nullptr;
+    int32_t entry_count = 0;
+    if (valid && RollDictionary(RollPtr(unit, 64), &entries, &entry_count)) {
+      for (int32_t index = 0; index < entry_count; ++index) {
+        auto* entry = static_cast<uint8_t*>(entries) + 32 + index * 24;
+        if (RollInt(entry, 0) < 0) continue;
+        void* candidate = RollPtr(entry, 16);
+        if (ReadObjectClass(candidate) != drop_group_class) continue;
+        if (component) { component = nullptr; break; }
+        component = candidate;
+      }
+    }
+    valid = component != nullptr;
+  }
+  if (!valid) {
+    BridgeDetachThread(api, thread);
+    SetNote("pickup rejected: drop group component unavailable on target box");
+    return false;
+  }
+  void* pick_method = FindMethod(&api, system_class, "PickUpBox", 3);
+  void* message_class = RollClass(&api, domain, "DropGroupMessage", "Sining");
+  void* message_method = message_class ? FindMethod(&api, message_class, "PickUpBox", 4) : nullptr;
+  if (!pick_method && !message_method) {
+    BridgeDetachThread(api, thread);
+    SetNote("pickup failed: PickUpBox function not found");
+    return false;
+  }
+  const bool is_team = (RollInt(component, 104) & 0xFF) != 0;
+  void* boxes_array = nullptr;
+  int32_t box_count = 0;
+  const bool boxes_ok = RollList(RollPtr(component, 112), &boxes_array, &box_count);
+  int32_t total_items = 0, dispatched = 0, already_picked = 0, failed = 0;
+  if (boxes_ok) {
+    for (int32_t box_index = 0; box_index < box_count; ++box_index) {
+      void* box = RollPtr(boxes_array, 32 + static_cast<size_t>(box_index) * 8);
+      if (ReadObjectClass(box) != drop_box_class) continue;
+      const int64_t owner_id = RollInt(box, 80, true);
+      if (!is_team && hero_id > 0 && owner_id != hero_id) continue;
+      int64_t box_id = RollInt(box, 16, true);
+      void* items_array = nullptr;
+      int32_t item_count = 0;
+      if (!ReadDropItemArray(RollPtr(box, 96), drop_item_class, &items_array, &item_count)) {
+        continue;
+      }
+      for (int32_t item_index = 0; item_index < item_count; ++item_index) {
+        void* item = RollPtr(items_array, 32 + static_cast<size_t>(item_index) * 8);
+        if (ReadObjectClass(item) != drop_item_class) continue;
+        ++total_items;
+        if ((RollInt(item, 104) & 0xFF) != 0) {
+          ++already_picked;
+          continue;
+        }
+        int64_t item_id = RollInt(item, 16, true);
+        if (item_id <= 0) { ++failed; continue; }
+        void* exception = nullptr;
+        if (pick_method) {
+          void* arguments[] = {component, &box_id, &item_id};
+          api.runtime_invoke(pick_method, nullptr, arguments, &exception);
+        } else {
+          void* callback = nullptr;
+          void* arguments[] = {scene, &box_id, &item_id, &callback};
+          api.runtime_invoke(message_method, nullptr, arguments, &exception);
+        }
+        if (exception) ++failed; else ++dispatched;
+      }
+    }
+  }
+  BridgeDetachThread(api, thread);
+  AppendResponse(
+      "{\"component\":\"0x%llX\",\"hero_id\":%lld,\"is_team\":%s,\"boxes\":%d,"
+      "\"items\":%d,\"dispatched\":%d,\"already_picked\":%d,\"failed\":%d,"
+      "\"method\":\"%s\"}",
+      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(component)),
+      static_cast<long long>(hero_id), is_team ? "true" : "false", box_count,
+      total_items, dispatched, already_picked, failed,
+      pick_method ? "DropGroupComponentSystem.PickUpBox" : "DropGroupMessage.PickUpBox");
+  if (!boxes_ok) {
+    SetNote("pickup failed: drop boxes unreadable");
+    return false;
+  }
+  if (box_count > 0 && total_items == 0) {
+    SetNote("pickup failed: no drop items readable");
+    return false;
+  }
+  if (failed > 0 && dispatched == 0) {
+    SetNote("pickup failed: PickUpBox raised managed exception");
+    return false;
+  }
+  char note[192] = {};
+  snprintf(note, sizeof(note), "pickup dispatched=%d items=%d already=%d failed=%d",
+           dispatched, total_items, already_picked, failed);
+  SetNote(note);
+  return true;
+}
+
 static bool InvokePauseAutoAttack() {
   if (g_shared && g_shared->argument1 == 117005) return InvokeDodgeRoll();
   ClearResponse();
@@ -3389,12 +3563,17 @@ static bool InvokePauseAutoAttack() {
     return false;
   }
   const int64_t requested_key = g_shared->argument1;
-  if (requested_key != 0 && requested_key != 122 && requested_key != 101) {
+  if (requested_key != 0 && requested_key != 122 && requested_key != 101 &&
+      requested_key != 104 && requested_key != 102) {
     BridgeDetachThread(api, thread);
     SetNote("key dispatch rejected: unsupported key");
     return false;
   }
-  int32_t key = requested_key == 122 ? 122 : (requested_key == 101 ? 101 : 104);  // Z / E / H
+  int32_t key = 104;
+  if (requested_key == 122) key = 122;       // Z 打坐
+  else if (requested_key == 101) key = 101;  // E 上下马
+  else if (requested_key == 102) key = 102;  // F 拾取掉落
+  // 0/104 都走 H 翻滚/停自动攻击
   int32_t press = 1;
   int32_t exit = 2;
   void* exception = nullptr;
@@ -8308,6 +8487,7 @@ static bool NeedsMainThreadDispatch(uint32_t command) {
     case XYJZ_CMD_COMBAT_MODE:
     case XYJZ_CMD_ITEM_USE:
     case XYJZ_CMD_PAUSE_AUTO_ATTACK:
+    case XYJZ_CMD_PICKUP_DROP:
     case XYJZ_CMD_UI_STATE:
     case XYJZ_CMD_UI_LOGIN:
     case XYJZ_CMD_UI_CLOSE_NOTICE:
@@ -8608,6 +8788,10 @@ static void ExecuteBridgeCommand(uint32_t command) {
       const bool ok = InvokePauseAutoAttack();
       g_shared->result = ok ? 0 : -5;
       g_shared->status = ok ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+    } else if (command == XYJZ_CMD_PICKUP_DROP) {
+      const bool ok = InvokePickupDrop();
+      g_shared->result = ok ? 0 : -5;
+      g_shared->status = ok ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
     } else if (command == XYJZ_CMD_OBSTACLES_SET) {
       const bool dispatched = InvokeObstaclesSet();
       g_shared->result = dispatched ? 0 : -5;
@@ -8705,11 +8889,13 @@ static DWORD WINAPI CommandThread(void*) {
         }
         // 装备操作的容器遍历和派发必须在游戏线程；窗口不可用时拒绝，
         // 不允许落回命令线程执行。其他已有命令仍沿用原行为。
-        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25))) {
+        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || command == XYJZ_CMD_PICKUP_DROP || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25))) {
           g_shared->result = -10;
           g_shared->status = XYJZ_STATUS_ERROR;
-          SetNote(trading_main_query ? "trading diagnostic rejected: game main thread unavailable"
-                                     : "equipment operation rejected: game main thread unavailable");
+          SetNote(command == XYJZ_CMD_PICKUP_DROP
+                      ? "pickup rejected: game main thread unavailable"
+                      : (trading_main_query ? "trading diagnostic rejected: game main thread unavailable"
+                                            : "equipment operation rejected: game main thread unavailable"));
           g_shared->ack_seq = seq;
           Sleep(10);
           continue;
@@ -8847,6 +9033,10 @@ static DWORD WINAPI CommandThread(void*) {
           g_shared->status = dispatched ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
         } else if (command == XYJZ_CMD_PAUSE_AUTO_ATTACK) {
           const bool ok = InvokePauseAutoAttack();
+          g_shared->result = ok ? 0 : -5;
+          g_shared->status = ok ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
+        } else if (command == XYJZ_CMD_PICKUP_DROP) {
+          const bool ok = InvokePickupDrop();
           g_shared->result = ok ? 0 : -5;
           g_shared->status = ok ? XYJZ_STATUS_OK : XYJZ_STATUS_ERROR;
         } else if (command == XYJZ_CMD_OBSTACLES_SET) {

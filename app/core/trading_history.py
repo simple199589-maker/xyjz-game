@@ -61,10 +61,20 @@ class ResellSale:
     tax: int
 
 
+@dataclass(frozen=True, slots=True)
+class ResellListing:
+    at: datetime
+    name: str
+    count: int
+    price: int
+    total: int
+
+
 class TradingResellHistory:
     def __init__(self) -> None:
         self._lock = Lock()
         self._entries: list[ResellSale] = []
+        self._listings: list[ResellListing] = []
         self._run_started: datetime | None = None
         self._run_totals: dict[str, tuple[int, int]] = {}
         self._run_income = 0
@@ -106,6 +116,19 @@ class TradingResellHistory:
                 self._run_order_total += entry.order_total
                 self._run_tax += entry.tax
         return True
+
+    def record_listing(self, *, name: str, count: int, price: int) -> bool:
+        if count <= 0 or price <= 0:
+            return False
+        entry = ResellListing(datetime.now(), str(name or ""), int(count), int(price),
+                              int(count) * int(price))
+        with self._lock:
+            self._listings.append(entry)
+        return True
+
+    def listings_snapshot(self, since: int = 0):
+        with self._lock:
+            return tuple(self._listings[since:])
 
     def snapshot(self, since: int = 0):
         with self._lock:

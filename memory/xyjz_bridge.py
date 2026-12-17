@@ -18,7 +18,7 @@ from tools import trading_diagnostics as trading_trace
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121613
+BUILD_ID = 2026121615
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
@@ -64,6 +64,7 @@ CMD_UI_CLOSE_NOTICE = 35
 CMD_UI_SELECT_ROLE = 36
 CMD_UI_OPEN_LOGIN = 37
 CMD_UI_START_GAME = 38
+CMD_PICKUP_DROP = 39
 CAP_PACKET_CAPTURE = 1 << 5
 CAP_TRANSFORM_ROTATION = 1 << 15
 CAP_MARKERS = 1 << 16
@@ -111,6 +112,7 @@ _COMMAND_NAMES = {
     CMD_TRADING_SEARCH: "交易搜索",
     CMD_TRADING_BUY: "交易购买",
     CMD_PAUSE_AUTO_ATTACK: "暂停自动攻击",
+    CMD_PICKUP_DROP: "拾取掉落",
     CMD_COMBAT_MODE: "战斗形态",
     CMD_UI_STATE: "界面状态",
     CMD_UI_LOGIN: "界面登录",
@@ -723,6 +725,25 @@ class XyjzBridge:
             note = f"{manager} {dx / length:.8f} {dz / length:.8f}".encode('ascii')
         return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout, label="翻滚躲避",
                               arguments=(scene, 117005, int(direction is not None)), note=note)
+
+    def pickup_loot(self, *, scene_address: int, drop_unit_address: int,
+                    timeout: float = 5.0) -> str:
+        """直接调用游戏拾取函数拿走掉落盒物品，不模拟 F 快捷键。
+
+        原生侧在目标掉落盒上找到 ``Sining.UDropGroupDataComponent``，
+        对未拾取的 ``DropItem`` 逐个调用
+        ``DropGroupComponentSystem.PickUpBox(component, boxId, itemId)``。
+        """
+        if self.build_id < 2026121615:
+            raise RuntimeError("游戏内桥接版本过旧，直接拾取需要重启游戏后重新连接")
+        scene = int(scene_address)
+        unit = int(drop_unit_address)
+        if not 0x10000 <= scene < 0x0000800000000000:
+            raise ValueError("Scene 地址不合法")
+        if not 0x10000 <= unit < 0x0000800000000000:
+            raise ValueError("掉落盒地址不合法")
+        return self._response(CMD_PICKUP_DROP, timeout=timeout,
+                              label="拾取掉落", arguments=(scene, unit, 0))
 
     def mount_toggle(self, *, scene_address: int, timeout: float = 5.0) -> str:
         """后台调用游戏 E 键处理；调用方必须先核实当前坐骑状态。"""

@@ -93,13 +93,20 @@ def show_resell_history(parent: tk.Misc, history: TradingResellHistory):
     tabs = ttk.Notebook(window)
     tabs.grid(sticky="nsew", padx=12, pady=(12, 8))
     detail_page = ttk.Frame(tabs, padding=10)
+    listing_page = ttk.Frame(tabs, padding=10)
     summary_page = ttk.Frame(tabs, padding=10)
     tabs.add(detail_page, text="售出明细（启动以来）")
+    tabs.add(listing_page, text="挂单明细（启动以来）")
     tabs.add(summary_page, text="本次转卖汇总")
     details, detail_status = _history_table(detail_page, (
         ("time", "售出确认时间", 151, "w"), ("name", "售出商品", 238, "w"),
         ("count", "数量", 60, "e"), ("income", "入账通宝", 96, "e"),
         ("order", "订单通宝", 96, "e"), ("tax", "交易税", 82, "e"),
+    ))
+    listings, listing_status = _history_table(listing_page, (
+        ("time", "挂单确认时间", 151, "w"), ("name", "挂单商品", 238, "w"),
+        ("count", "数量", 60, "e"), ("price", "挂单单价", 96, "e"),
+        ("total", "挂单总额", 108, "e"),
     ))
     summary, summary_status = _history_table(summary_page, (
         ("name", "商品", 320, "w"), ("count", "售出数量", 116, "e"),
@@ -108,10 +115,11 @@ def show_resell_history(parent: tk.Misc, history: TradingResellHistory):
     ttk.Button(window, text="关闭", command=window.destroy).grid(row=1, column=0, sticky="e", padx=12, pady=(0, 12))
     window.bind("<Escape>", lambda _event: window.destroy())
     shown_entries = 0
+    shown_listings = 0
     shown_run = None
 
     def refresh() -> None:
-        nonlocal shown_entries, shown_run
+        nonlocal shown_entries, shown_listings, shown_run
         entries, started, run_summary = history.snapshot(shown_entries)
         keep_top = details.yview()[0] == 0
         for entry in entries:
@@ -128,6 +136,20 @@ def show_resell_history(parent: tk.Misc, history: TradingResellHistory):
             else "当前角色 · 暂无售出统计")
         if keep_top and entries:
             details.yview_moveto(0)
+        listing_entries = history.listings_snapshot(shown_listings)
+        keep_listing_top = listings.yview()[0] == 0
+        for entry in listing_entries:
+            listings.insert("", 0, values=(
+                entry.at.strftime("%m-%d %H:%M:%S"), entry.name, entry.count,
+                f"{entry.price:,}", f"{entry.total:,}"))
+        shown_listings += len(listing_entries)
+        all_listings = history.listings_snapshot(0)
+        listing_status.set(
+            f"当前角色 · 助手启动以来挂单 {len(all_listings)} 笔，共 "
+            f"{sum(entry.count for entry in all_listings)} 件" if all_listings
+            else "当前角色 · 暂无挂单记录")
+        if keep_listing_top and listing_entries:
+            listings.yview_moveto(0)
         if (started, run_summary) != shown_run:
             shown_run = (started, run_summary)
             summary.delete(*summary.get_children())

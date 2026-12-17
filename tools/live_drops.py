@@ -3,7 +3,7 @@
 
 地面盒子是 ``config_type == 4`` 的单位，挂 ``Sining.UDropGroupDataComponent``：
 ``+104 IsTeam``、``+112 DropBoxes``；每个 ``Sining.DropBox`` 的 ``+80 OwnerId``
-是归属者。走近盒子后客户端会自动把东西收进背包，不需要点击。
+是归属者。靠近后需要触发拾取动作，直接调用游戏拾取函数或按 F 才会进包。
 """
 from __future__ import annotations
 

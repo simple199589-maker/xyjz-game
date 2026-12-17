@@ -66,6 +66,7 @@ SCAN_COOLDOWN = 5.0
 TRANSITION_SECONDS = 3.0
 MAP_JUMP_DISTANCE = 80.0
 TELEPORT_GRACE_SECONDS = 3.0
+RESELL_PERIODIC_SECONDS = 30 * 60
 FORWARD_MIN = 0.5
 FORWARD_MAX = 50.0
 HEIGHT_MIN = 10.0
@@ -114,7 +115,9 @@ COUNTER_ATTACK_RESET_DISTANCE = 30.0
 COUNTER_ATTACK_ENGAGE_TIMEOUT = 20.0
 # 自动拾取地面掉落盒（死亡背包/队伍共享盒）：走近客户端会自动进包，不需要点击。
 FARM_LOOT_DROP_DISTANCE = 60.0
+# 进入这个距离后直接调用游戏拾取函数，不依赖 F 快捷键状态。
 FARM_LOOT_STOP_DISTANCE = 1.0
+FARM_LOOT_PICK_INTERVAL = 0.8
 FARM_LOOT_HOLD_SECONDS = 20.0
 FARM_LOOT_SKIP_SECONDS = 60.0
 # 仅将已确认骑乘、最近一秒确实前进至少一米视为正在离开；请求上马不算。
@@ -555,6 +558,7 @@ class FeatureSession:
         self._loot_hold_until = 0.0
         self._loot_log_at = 0.0
         self._loot_move_at = 0.0
+        self._loot_pick_at = 0.0
         self._loot_diag_had_target = False
         self._loot_diag_error_at = 0.0
         # 自动交易（收货模式）：按定价表收物品，精确对账后两段锁定确认。
@@ -2047,6 +2051,7 @@ class FeatureSession:
             self._loot_hold_unit = 0
             self._loot_hold_until = 0.0
             self._loot_move_at = 0.0
+            self._loot_pick_at = 0.0
             self._loot_scan_at = 0.0
             self._loot_diag_had_target = False
         if self._farm_loot_drops != was:
@@ -3394,11 +3399,17 @@ class FeatureSession:
                 if not should_continue or self._resell_stop.is_set() or self._stop.is_set():
                     break
                 self._emit("resell_state", {"enabled": True, "text": "等待中"})
-                # 与扫货配套：只在首次启动和扫货确认买入成功后才重新核对，不做定时轮询。
+                # 购买成交优先唤醒；没有购买时按半小时定时执行一次完整提取与核对。
+                deadline = time.monotonic() + RESELL_PERIODIC_SECONDS
                 while not self._resell_stop.is_set() and not self._stop.is_set():
-                    if self._resell_wake.wait(0.5):
+                    if self._resell_wake.is_set():
                         self._resell_wake.clear()
                         break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._resell_log("定时核对（每 30 分钟）：提取交易行物品、邮件并检查挂单")
+                        break
+                    self._resell_wake.wait(min(0.5, remaining))
         except Exception as exc:
             self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
         finally:
@@ -3443,25 +3454,29 @@ class FeatureSession:
                             or tuple(sorted(mail_before)) != previous_mail_ids
                             or any(state in (1, 3) for state in mail_before.values()))
             self._resell_last_mail_ids = tuple(sorted(mail_before))
+            # 每次核对都先从交易行托管背包批量提取：扫货买入的物品会先进入这里，
+            # 不提取的话背包里看不到，也就不会被重新上架。
+            if not first_cycle:
+                self._resell_log("开始新一轮核对，先批量提取交易行物品并检查背包")
+            with client.write_guard():
+                takeout = json.loads(bridge.trading_takeout_all(scene_address=scene))
+            if takeout.get("dispatched") != 1:
+                raise RuntimeError("交易行批量提取未确认派发；请检查在售记录和邮箱")
             if first_cycle:
-                with client.write_guard():
-                    takeout = json.loads(bridge.trading_takeout_all(scene_address=scene))
-                if takeout.get("dispatched") != 1:
-                    raise RuntimeError("交易行批量提取未确认派发；请检查在售记录和邮箱")
                 self._resell_log("批量提取请求已派发，等待邮件状态更新")
-                changed = False
-                for _ in range(5):
-                    if self._resell_stop.wait(0.2) or self._stop.is_set():
-                        return True
-                    current_mail = read_mail_states(pm, bridge, scene)
-                    if set(current_mail) - set(mail_before) or any(
-                            current_mail.get(key) != value for key, value in mail_before.items()):
-                        changed = True
-                        break
-                if changed:
-                    self._resell_log("检测到提取后的邮件变化，开始按每日任务的领取逻辑收取附件")
-                else:
-                    self._resell_log("未在 1 秒内检测到新增提取邮件，继续检查当前未领取附件")
+            changed = False
+            for _ in range(5):
+                if self._resell_stop.wait(0.2) or self._stop.is_set():
+                    return True
+                current_mail = read_mail_states(pm, bridge, scene)
+                if set(current_mail) - set(mail_before) or any(
+                        current_mail.get(key) != value for key, value in mail_before.items()):
+                    changed = True
+                    break
+            if changed:
+                self._resell_log("检测到提取后的邮件变化，开始按每日任务的领取逻辑收取附件")
+            elif first_cycle:
+                self._resell_log("未在 1 秒内检测到新增提取邮件，继续检查当前未领取附件")
 
             def read_mail():
                 if self._stop.is_set() or self._resell_stop.is_set():
@@ -3710,6 +3725,9 @@ class FeatureSession:
                     self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": None})
                     rule["remaining_count"] = remaining
                     rule["pending_listing"] = None
+                    self.trading_resell_history.record_listing(
+                        name=rule["name"], count=qty, price=ask)
+                    self._emit("trading_resell_history", None)
                     self._emit("resell_progress", {"rule_id": rule["rule_id"], "remaining_count": remaining})
                     self._resell_log(f"已确认上架：{rule['name']} ×{qty}，单价 {ask}，剩余目标 {'不限' if remaining == -1 else remaining}")
                     if remaining == 0:
@@ -6931,7 +6949,8 @@ class FeatureSession:
 
         盒子是 ``config_type == 4`` 的单位，归属在
         ``Sining.UDropGroupDataComponent`` 里：``IsTeam`` 或 ``OwnerId`` 是我的
-        才捡。实测走到 1~2m 内客户端会自动把东西收进背包，不需要点击；
+        才捡。靠近后直接调用游戏自身的拾取函数
+        ``DropGroupComponentSystem.PickUpBox`` 拾取盒内物品，不模拟 F 快捷键。
         导航继续靠到 1m 内；靠近及等待总计 20 秒仍未消失就跳过，一分钟后再试。
         """
         with self._state_lock:
@@ -6950,6 +6969,7 @@ class FeatureSession:
             self._loot_skip.clear()
             self._loot_hold_unit = 0
             self._loot_move_at = 0.0
+            self._loot_pick_at = 0.0
         hero_unit_id = 0
         drops: dict[int, dict[str, Any]] = {}
         raw_boxes: list[dict[str, Any]] = []
@@ -7072,6 +7092,7 @@ class FeatureSession:
             self._loot_hold_unit = unit_id
             self._loot_hold_until = now + FARM_LOOT_HOLD_SECONDS
             self._loot_move_at = 0.0
+            self._loot_pick_at = 0.0
         elif now > self._loot_hold_until:
             self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
             self._loot_hold_unit = 0
@@ -7079,7 +7100,22 @@ class FeatureSession:
             return False
         if distance <= FARM_LOOT_STOP_DISTANCE:
             if new_target:
-                self._log("拾取", f"PID {self.pid} 已走到掉落盒旁（{distance:.1f}m），等自动进包")
+                self._log("拾取", f"PID {self.pid} 已走到掉落盒旁（{distance:.1f}m），直接调用游戏拾取函数")
+            if now < self._loot_pick_at:
+                return True
+            self._loot_pick_at = now + FARM_LOOT_PICK_INTERVAL
+            try:
+                # 手动按 F 需要一次打开拾取面板、第二次才真正拾取；
+                # 这里绕过快捷键，直接调用面板最终使用的游戏拾取函数。
+                address = int(str(drops[unit_id].get("unit_address") or "0"), 0)
+                response = bridge.pickup_loot(scene_address=scene, drop_unit_address=address)
+                if new_target:
+                    self._log("拾取", f"PID {self.pid} 直接拾取返回：{response}")
+            except Exception as exc:  # noqa: BLE001 — 旧桥接或函数调用失败时跳过，避免卡住挂机
+                self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
+                self._loot_hold_unit = 0
+                self._log("拾取", f"PID {self.pid} 直接拾取失败：{exc}（需重启游戏更新桥接）")
+                return False
             return True
         if now < self._loot_move_at:
             return True

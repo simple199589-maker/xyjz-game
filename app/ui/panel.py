@@ -4525,7 +4525,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Label(window, text=("同组规则从上到下查询，靠前的先查。停止扫货后可调整顺序。\n"
                                 "出价每轮间隔为设置值的一半（最低 0.5 秒）；固定价格不参与同步。-1 表示不限数量。"),
                   style="Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 6))
-        rows = tk.Listbox(window, height=10, activestyle="none", exportselection=False, font=("Microsoft YaHei UI", 9))
+        rows = tk.Listbox(window, height=10, activestyle="none", exportselection=False,
+                          selectmode="extended", font=("Microsoft YaHei UI", 9))
         rows.grid(row=1, column=0, sticky="nsew", padx=(10, 0), pady=4)
         window.rowconfigure(1, weight=1)
         scrollbar = ttk.Scrollbar(window, orient="vertical", command=rows.yview)
@@ -4851,6 +4852,59 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             self._sweep_unknown_results = {swapped.get(i, i) for i in self._sweep_unknown_results}
             refresh(target)
 
+        def add_selected_to_resell() -> None:
+            selected = rows.curselection()
+            if not selected:
+                messagebox.showinfo("添加到倒卖", "请先选中要添加的扫货规则。", parent=window)
+                return
+            ratios = {float(rule["price_ratio"]) for rule in self._resell_rules
+                      if rule.get("price_mode") == "market"}
+            ratio = next(iter(ratios)) if len(ratios) == 1 else 100.0
+            existing = {(int(rule["config_id"]), int(rule["money_type"]))
+                        for rule in self._resell_rules}
+            added: list[str] = []
+            skipped: list[str] = []
+            for index in selected:
+                rule = self._sweep_rules[index]
+                name = str(rule.get("keyword") or "").strip()
+                if rule.get("kind") != "道具" or int(rule.get("config_id") or 0) <= 0 or not name:
+                    skipped.append(name or f"第 {index + 1} 条（非道具或未选商品）")
+                    continue
+                config_id = int(rule["config_id"])
+                money_type = int(rule.get("money_type") or 0)
+                if money_type <= 0:
+                    skipped.append(f"{name}（缺少货币类型）")
+                    continue
+                if (config_id, money_type) in existing:
+                    skipped.append(f"{name}（已在转卖配置）")
+                    continue
+                try:
+                    resell_rule = normalize_resell_rule({
+                        "kind": "道具", "name": name, "config_id": config_id,
+                        "money_type": money_type, "price_mode": "market",
+                        "price_ratio": ratio, "target_count": -1,
+                    })
+                except (TypeError, ValueError) as exc:
+                    skipped.append(f"{name}（{exc}）")
+                    continue
+                self._resell_rules.append(resell_rule)
+                existing.add((config_id, money_type))
+                added.append(name)
+            if not added:
+                messagebox.showinfo(
+                    "添加到倒卖", "没有可添加的道具规则：" + "、".join(skipped), parent=window)
+                return
+            save_resell_rules(TRADING_RESELL_SETTINGS_PATH, self._resell_rules)
+            self._resell_status_var.set(f"转卖配置：{len(self._resell_rules)} 条")
+            self._resell_summary_var.set(self._resell_summary_text())
+            self._set_task_progress(self._resell_progress, self._resell_rules)
+            if self._resell_config_window is not None and self._resell_config_window.winfo_exists():
+                self._resell_config_window.event_generate("<<ResellRulesChanged>>")
+            message = f"已添加 {len(added)} 条到倒卖：" + "、".join(added)
+            if skipped:
+                message += "\n已跳过：" + "、".join(skipped)
+            messagebox.showinfo("添加到倒卖", message, parent=window)
+
         buttons = ttk.Frame(window)
         buttons.grid(row=3, column=0, columnspan=2, sticky="e", padx=10, pady=8)
         edit_state = "disabled" if self._sweep_enabled else "normal"
@@ -4864,6 +4918,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         up_button.pack(side="left", padx=(8, 0))
         down_button = ttk.Button(buttons, text="下移", width=6, command=lambda: move_rule(1))
         down_button.pack(side="left", padx=(4, 0))
+        ttk.Button(buttons, text="添加到倒卖", command=add_selected_to_resell).pack(
+            side="left", padx=(12, 0))
         syncing = [False]
         rows.bind("<<ListboxSelect>>", update_order_buttons)
 
@@ -5528,7 +5584,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._manage_trading_resell_rules({
             "kind": "道具", "name": str(row["name"]).strip(),
             "config_id": int(row.get("config_id") or 0), "money_type": row.get("price_type") or 0,
-            "price_mode": "market", "price_ratio": 100,
+            "price_mode": "market",
             "target_count": 1, "price": int(row.get("price") or 0),
         })
 
@@ -5546,24 +5602,36 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         window.columnconfigure(0, weight=1)
         ttk.Label(
             window,
-            text="转卖商品只从交易行道具查询结果中选择。可在查询列表右键“添加到低吸高抛”，"
+            text="转卖商品可从交易行道具查询结果右键“添加到低吸高抛”，或在扫货配置选中规则“添加到倒卖”；"
                  "也可以在这里新增。启动后批量提取在售物品、领取邮件，再按规则上架。"
                  "上架结果不明时规则会标记待确认，右键规则可核对后清除。",
             style="Muted.TLabel", wraplength=590,
         ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 5))
+        market_ratios = {f"{float(rule['price_ratio']):g}" for rule in self._resell_rules
+                         if rule.get("price_mode") == "market"}
+        unified_ratio_var = tk.StringVar(
+            window, value=next(iter(market_ratios)) if len(market_ratios) == 1 else "100")
+        ratio_row = ttk.Frame(window)
+        ratio_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
+        ttk.Label(ratio_row, text="统一挂单比例（%）：").pack(side="left")
+        ttk.Entry(ratio_row, textvariable=unified_ratio_var, width=8).pack(side="left")
+        ttk.Label(ratio_row, text="按汇总最低价 × 比例；新增规则默认沿用此值",
+                  style="Muted.TLabel").pack(side="left", padx=8)
+        apply_ratio_btn = ttk.Button(ratio_row, text="应用到全部规则")
+        apply_ratio_btn.pack(side="right")
         rows = tk.Listbox(window, height=10, activestyle="none", exportselection=False,
                           font=("Microsoft YaHei UI", 9))
-        rows.grid(row=1, column=0, sticky="nsew", padx=(10, 0), pady=4)
-        window.rowconfigure(1, weight=1)
+        rows.grid(row=2, column=0, sticky="nsew", padx=(10, 0), pady=4)
+        window.rowconfigure(2, weight=1)
         scroll = ttk.Scrollbar(window, orient="vertical", command=rows.yview)
-        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 10), pady=4)
+        scroll.grid(row=2, column=1, sticky="ns", padx=(0, 10), pady=4)
         rows.configure(yscrollcommand=scroll.set)
         config_status_var = tk.StringVar(window, value="")
         self._resell_config_status_var = config_status_var
         ttk.Label(window, textvariable=config_status_var, style="Muted.TLabel").grid(
-            row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2))
+            row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 2))
         buttons = ttk.Frame(window)
-        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        buttons.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
 
         def products(include: dict[str, Any] | None = None) -> dict[str, tuple[int, str, int]]:
             found: dict[str, tuple[int, str, int]] = {}
@@ -5634,6 +5702,25 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             self._set_task_progress(self._resell_progress, self._resell_rules)
             refresh()
 
+        def apply_unified_ratio() -> None:
+            if not any(rule.get("price_mode") == "market" for rule in self._resell_rules):
+                messagebox.showinfo("统一挂单比例", "当前没有按最低挂单价定价的规则。", parent=window)
+                return
+            try:
+                updated = [
+                    normalize_resell_rule({**rule, "price_ratio": unified_ratio_var.get()})
+                    if rule.get("price_mode") == "market" else rule
+                    for rule in self._resell_rules
+                ]
+            except (TypeError, ValueError) as exc:
+                messagebox.showerror("统一挂单比例", str(exc), parent=window)
+                return
+            self._resell_rules[:] = updated
+            save_current()
+            config_status_var.set(f"已统一挂单比例为 {unified_ratio_var.get().strip()}%")
+
+        apply_ratio_btn.configure(command=apply_unified_ratio)
+
         def edit_rule(existing: dict[str, Any] | None = None,
                       seed: dict[str, Any] | None = None) -> None:
             editor = tk.Toplevel(window)
@@ -5650,7 +5737,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                                if existing else ""))
             mode_var = tk.StringVar(
                 editor, value="手动填写" if values.get("price_mode") == "fixed" else "最低挂单价比例")
-            ratio_var = tk.StringVar(editor, value=str(values.get("price_ratio", 100)))
+            ratio_var = tk.StringVar(
+                editor, value=str(values.get("price_ratio", unified_ratio_var.get())))
             fixed_var = tk.StringVar(editor, value=str(values.get("fixed_price", values.get("price", 1))))
             target_var = tk.StringVar(editor, value=str(values.get("target_count", 1)))
             remaining_var = tk.StringVar(
