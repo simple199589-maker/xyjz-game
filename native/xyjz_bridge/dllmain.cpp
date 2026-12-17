@@ -6385,6 +6385,167 @@ static bool InvokeTradingTakeoutAll() {
   return true;
 }
 
+static bool InvokeTradingXiaJiaAll() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL) {
+    SetNote("trading delist rejected: invalid scene");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  void* method = nullptr;
+  if (message && api.method_get_param && api.type_get_name) {
+    void* iter = nullptr;
+    while (void* candidate = api.class_get_methods(message, &iter)) {
+      const char* name = api.method_get_name(candidate);
+      if (!name || strcmp(name, "TradingBankRequestXiaJiaItem") != 0 ||
+          api.method_get_param_count(candidate) != 3) continue;
+      const char* expected[] = {"Sining.Scene", "System.Boolean",
+                                "System.Collections.Generic.List<System.Int64>"};
+      bool match = true;
+      for (uint32_t i = 0; match && i < 3; ++i) {
+        const void* type = api.method_get_param(candidate, i);
+        const char* actual = type ? api.type_get_name(type) : nullptr;
+        match = actual && strcmp(actual, expected[i]) == 0;
+      }
+      if (match) { method = candidate; break; }
+    }
+  }
+  bool ok = method && scene_class;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  if (ok) {
+    // selectAll=true 时游戏内部不会访问 recordId 列表，可直接传 null。
+    bool select_all = true;
+    void* arguments[] = {scene, &select_all, nullptr};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      SetTradingExceptionNote(api, "trading delist raised managed exception", exception,
+          "Sining.TradingBankMessage.TradingBankRequestXiaJiaItem", "runtime_invoke",
+          "delist_all", started, ended);
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!g_shared->note[0]) SetNote("trading delist method unavailable or signature changed");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1}");
+  SetNote("trading delist all dispatched; verify sell list and recovered items");
+  return true;
+}
+
+static bool InvokeTradingRequestOwnSell() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL) {
+    SetNote("trading own sell rejected: invalid scene");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  const char* types[] = {"Sining.Scene", "System.Boolean", "System.Action"};
+  void* method = message && api.method_get_param && api.type_get_name
+      ? FindTypedMethod(&api, message, "TradingBankRequestMyselfSellData", types, 3)
+      : nullptr;
+  bool ok = method && scene_class;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  if (ok) {
+    bool only_get_count = false;
+    void* arguments[] = {scene, &only_get_count, nullptr};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      SetTradingExceptionNote(api, "trading own sell raised managed exception", exception,
+          "Sining.TradingBankMessage.TradingBankRequestMyselfSellData", "runtime_invoke",
+          "request_own_sell", started, ended);
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!g_shared->note[0]) SetNote("trading own sell method unavailable or signature changed");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1}");
+  SetNote("trading own sell list requested");
+  return true;
+}
+
+static bool InvokeTradingNoSell() {
+  if (!g_shared) return false;
+  ClearResponse();
+  const uint64_t scene_bits = g_shared->argument0;
+  const int64_t record_id = g_shared->argument1;
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL) {
+    SetNote("trading recover rejected: invalid scene");
+    return false;
+  }
+  if (record_id <= 0) {
+    SetNote("trading recover rejected: invalid record id");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) return false;
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) return false;
+  void* message = FindRuntimeClass(&api, domain, "TradingBankMessage", "Sining");
+  void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
+  const char* types[] = {"Sining.Scene", "System.Int64"};
+  void* method = message && api.method_get_param && api.type_get_name
+      ? FindTypedMethod(&api, message, "TradingBankRequestNoSell", types, 2)
+      : nullptr;
+  bool ok = method && scene_class;
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  __try { ok = ok && ReadObjectClass(scene) == scene_class; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  if (ok) {
+    int64_t request_record = record_id;
+    void* arguments[] = {scene, &request_record};
+    void* exception = nullptr;
+    const auto started = TradingUtcFileTime();
+    api.runtime_invoke(method, nullptr, arguments, &exception);
+    const auto ended = TradingUtcFileTime();
+    if (exception) {
+      SetTradingExceptionNote(api, "trading recover raised managed exception", exception,
+          "Sining.TradingBankMessage.TradingBankRequestNoSell", "runtime_invoke",
+          "recover_listing", started, ended);
+      ok = false;
+    }
+  }
+  BridgeDetachThread(api, thread);
+  if (!ok) {
+    if (!g_shared->note[0]) SetNote("trading recover method unavailable or signature changed");
+    return false;
+  }
+  AppendResponse("{\"dispatched\":1}");
+  SetNote("trading listing recovery dispatched; verify sell list and recovered items");
+  return true;
+}
+
 static uint32_t g_item_price_receiver = 0;
 static uint32_t g_item_price_callback = 0;
 
@@ -7050,6 +7211,9 @@ static bool InvokeDungeonDoor() {
   if (g_shared && g_shared->argument2 == 25) return InvokeTradingListItem();
   if (g_shared && g_shared->argument2 == 26) return InvokeTradingItemPrice(false);
   if (g_shared && g_shared->argument2 == 27) return InvokeTradingItemPrice(true);
+  if (g_shared && g_shared->argument2 == 28) return InvokeTradingXiaJiaAll();
+  if (g_shared && g_shared->argument2 == 29) return InvokeTradingRequestOwnSell();
+  if (g_shared && g_shared->argument2 == 30) return InvokeTradingNoSell();
   if (g_shared && g_shared->argument2 >= 20 && g_shared->argument2 <= 23) {
     return InvokeDealAction();
   }
@@ -8889,7 +9053,7 @@ static DWORD WINAPI CommandThread(void*) {
         }
         // 装备操作的容器遍历和派发必须在游戏线程；窗口不可用时拒绝，
         // 不允许落回命令线程执行。其他已有命令仍沿用原行为。
-        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || command == XYJZ_CMD_PICKUP_DROP || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25))) {
+        if (trading_main_query || command == XYJZ_CMD_TRADING_BUY || command == XYJZ_CMD_PICKUP_DROP || (command == XYJZ_CMD_DUNGEON_DOOR && ((g_shared->argument2 >= 5 && g_shared->argument2 <= 9) || (g_shared->argument2 >= 11 && g_shared->argument2 <= 14) || g_shared->argument2 == 24 || g_shared->argument2 == 25 || g_shared->argument2 == 28 || g_shared->argument2 == 29 || g_shared->argument2 == 30))) {
           g_shared->result = -10;
           g_shared->status = XYJZ_STATUS_ERROR;
           SetNote(command == XYJZ_CMD_PICKUP_DROP

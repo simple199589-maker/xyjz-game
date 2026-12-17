@@ -3387,6 +3387,163 @@ class FeatureSession:
         if thread is None or not thread.is_alive():
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
+    def run_trading_resell_once(self, rules: list[dict[str, Any]], *, progress_path) -> None:
+        """下架全部在售挂单回收道具，然后按规则执行一次转卖。"""
+        self._require_usable()
+        from tools.trading_resell import normalize_rule, reset_sales_stats
+
+        normalized = [normalize_rule(rule) for rule in rules]
+        if not normalized:
+            raise ValueError("请先添加至少一条转卖配置")
+        if any(rule.get("pending_listing") for rule in normalized):
+            raise RuntimeError("存在结果未确认的上架记录；请先在配置中核对后清除待确认状态")
+        with self._state_lock:
+            if self._stop.is_set() or self._phase == SessionPhase.CLOSING:
+                raise RuntimeError("会话正在关闭")
+            if self._resell_thread is not None and self._resell_thread.is_alive():
+                raise RuntimeError("低吸高抛已经在运行")
+            self._resell_rules = normalized
+            self._resell_progress_path = progress_path
+            self._resell_last_mail_ids = None
+            self._resell_baseline_mail_ids = None
+            self._resell_stop.clear()
+            self._resell_wake.clear()
+            self._resell_thread = threading.Thread(
+                target=self._trading_resell_once_run, name=f"xyjz-resell-once-{self.pid}", daemon=True)
+            self.trading_resell_history.start_run()
+            sales_path = (progress_path.with_name("trading_resell_sales.json")
+                          if progress_path is not None else None)
+            sales_stats = reset_sales_stats(sales_path)
+            self._emit("trading_resell_history", None)
+            self._emit("resell_sales", sales_stats)
+            self._emit("resell_state", {"enabled": True, "text": "下架中"})
+            self._resell_thread.start()
+
+    def _request_and_read_own_sell(self, client, bridge, reader, scene: int, *,
+                                   previous=None, wait_seconds: float = 0.5,
+                                   timeout: float = 1.5):
+        with client.write_guard():
+            payload = json.loads(bridge.trading_request_own_sell(scene_address=scene))
+        if payload.get("dispatched") != 1:
+            raise RuntimeError("本人挂单查询未确认派发；请确认交易行界面已打开")
+        if self._resell_stop.wait(wait_seconds):
+            return []
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._resell_stop.is_set() or self._stop.is_set():
+                return []
+            if self._trading_scene() != scene:
+                raise RuntimeError("游戏场景已变化")
+            try:
+                items = reader.read_own_sell_items(scene=scene)
+            except Exception:
+                items = []
+            if previous is None:
+                if items:
+                    return items
+            else:
+                snapshot = tuple((item.record_id, item.state, item.pre_put_on_time) for item in items)
+                if snapshot != previous:
+                    return items
+            if time.monotonic() >= deadline:
+                return items
+            if self._resell_stop.wait(0.1):
+                return items
+
+    def _trading_resell_once_run(self) -> None:
+        from tools.trading_bank import TradingBankReader
+        try:
+            client = self._trading_client_or_create()
+            pm, bridge = self._pm, self._bridge
+            scene = self._trading_scene()
+            if pm is None or bridge is None or not scene:
+                raise RuntimeError("游戏场景未就绪")
+            reader = TradingBankReader(pm, bridge)
+            if not reader.component_address(scene=scene):
+                raise RuntimeError("未找到交易行数据组件；请先打开交易行界面后重试")
+            self._resell_log("正在查询本人交易行挂单")
+            before = self._request_and_read_own_sell(client, bridge, reader, scene, timeout=3.0)
+            before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time) for item in before)
+            active_ids = {item.record_id for item in before if not item.is_delisting}
+            if not before:
+                self._resell_log("未检测到本人挂单，直接执行一次转卖")
+            else:
+                if active_ids:
+                    self._resell_log(f"当前在售挂单 {len(active_ids)} 条，开始下架")
+                    with client.write_guard():
+                        payload = json.loads(bridge.trading_xiajia_all(scene_address=scene))
+                    if payload.get("dispatched") != 1:
+                        raise RuntimeError("交易行下架未确认派发；请检查在售记录")
+                    self._resell_log("下架请求已派发，等待挂单进入下架中")
+                    deadline = time.monotonic() + 6.0
+                    current = before
+                    while True:
+                        if self._resell_stop.is_set() or self._stop.is_set():
+                            return
+                        current = self._request_and_read_own_sell(
+                            client, bridge, reader, scene, previous=before_snapshot, timeout=1.5)
+                        pending = [item for item in current
+                                   if item.record_id in active_ids and not item.is_delisting]
+                        if not pending or time.monotonic() >= deadline:
+                            break
+                        if self._resell_stop.wait(0.25):
+                            return
+                        before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
+                                                for item in current)
+                    delisting = [item for item in current if item.is_delisting]
+                else:
+                    self._resell_log("挂单已处于下架中状态")
+                    delisting = [item for item in before if item.is_delisting]
+                if not delisting:
+                    raise RuntimeError("未检测到下架中的挂单；请确认交易行界面已打开后重试")
+                self._resell_log(f"检测到 {len(delisting)} 条下架中挂单，开始修改订单回收")
+                pending_recovery = {item.record_id: item for item in delisting}
+                for _attempt in range(3):
+                    if not pending_recovery:
+                        break
+                    ids = list(pending_recovery)
+                    for index, record_id in enumerate(ids):
+                        if self._resell_stop.is_set() or self._stop.is_set():
+                            return
+                        if self._trading_scene() != scene:
+                            raise RuntimeError("游戏场景已变化")
+                        try:
+                            with client.write_guard():
+                                result = json.loads(bridge.trading_no_sell(
+                                    scene_address=scene, record_id=record_id))
+                        except Exception as exc:
+                            self._resell_log(f"挂单 {record_id} 回收请求失败：{exc}")
+                        else:
+                            if result.get("dispatched") != 1:
+                                self._resell_log(f"挂单 {record_id} 回收请求未确认派发")
+                        if index + 1 < len(ids) and self._resell_stop.wait(0.25):
+                            return
+                    if self._resell_stop.wait(0.5):
+                        return
+                    try:
+                        snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
+                                         for item in reader.read_own_sell_items(scene=scene))
+                    except Exception:
+                        snapshot = ()
+                    current = self._request_and_read_own_sell(
+                        client, bridge, reader, scene, previous=snapshot, timeout=1.5)
+                    pending_recovery = {item.record_id: item for item in current
+                                        if item.record_id in pending_recovery}
+                if pending_recovery:
+                    self._resell_log(f"仍有 {len(pending_recovery)} 条挂单未确认回收，继续执行一次转卖")
+                else:
+                    self._resell_log(f"已回收 {len(delisting)} 条挂单")
+                if self._resell_stop.wait(0.4):
+                    return
+            if self._resell_stop.is_set() or self._stop.is_set():
+                return
+            self._emit("resell_state", {"enabled": True, "text": "转卖中"})
+            self._trading_resell_cycle(first_cycle=True)
+        except Exception as exc:
+            self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
+        finally:
+            self._emit("resell_state", {"enabled": False, "text": "已停止"})
+
     def _resell_log(self, message: str) -> None:
         self._emit("notice", f"低吸高抛：{message}")
 

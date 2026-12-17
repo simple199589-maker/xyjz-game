@@ -3183,32 +3183,35 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
         resell_card = ttk.LabelFrame(parent, text="低吸高抛", style="Card.TLabelframe", padding=8)
         resell_card.grid(row=2, column=0, sticky="ew", pady=(0, 6))
-        resell_card.columnconfigure(4, weight=1)
+        resell_card.columnconfigure(5, weight=1)
         self._resell_toggle_btn = ttk.Button(resell_card, text="开启低吸高抛", style="Uniform.TButton",
                                              command=self._toggle_trading_resell)
         self._resell_toggle_btn.grid(row=0, column=0)
+        self._resell_delist_btn = ttk.Button(resell_card, text="下架", style="Uniform.TButton",
+                                             command=self._delist_and_resell_once)
+        self._resell_delist_btn.grid(row=0, column=1, padx=(10, 0))
         self._resell_config_btn = ttk.Button(resell_card, text="转卖配置…", style="Uniform.TButton",
                                              command=self._manage_trading_resell_rules)
-        self._resell_config_btn.grid(row=0, column=1, padx=(10, 0))
+        self._resell_config_btn.grid(row=0, column=2, padx=(10, 0))
         self._resell_status_var = tk.StringVar(value=f"转卖配置：{len(self._resell_rules)} 条")
         ttk.Label(resell_card, textvariable=self._resell_status_var, style="Muted.TLabel").grid(
-            row=0, column=2, sticky="w", padx=(10, 0))
+            row=0, column=3, sticky="w", padx=(10, 0))
         self._resell_progress = ttk.Progressbar(
             resell_card, mode="determinate", maximum=100, length=165,
             style="Task.Horizontal.TProgressbar")
-        self._resell_progress.grid(row=0, column=3, sticky="w", padx=(10, 0))
+        self._resell_progress.grid(row=0, column=4, sticky="w", padx=(10, 0))
         self._resell_history_font = tkfont.Font(
             root=self, font=style.lookup("Muted.TLabel", "font") or "TkDefaultFont")
         self._resell_history_font.configure(underline=True)
         self._resell_history_label = ttk.Label(
             resell_card, text="查看售出记录", font=self._resell_history_font,
             foreground="#1d5b9a", cursor="hand2", takefocus=True)
-        self._resell_history_label.grid(row=0, column=4, sticky="w", padx=(10, 0))
+        self._resell_history_label.grid(row=0, column=5, sticky="w", padx=(10, 0))
         for event in ("<Button-1>", "<Return>", "<space>"):
             self._resell_history_label.bind(event, self._show_trading_resell_history)
         self._resell_summary_var = tk.StringVar(value=self._resell_summary_text())
         ttk.Label(resell_card, textvariable=self._resell_summary_var, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+            row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
 
         self._set_task_progress(self._sweep_progress, self._sweep_rules)
         self._set_task_progress(self._resell_progress, self._resell_rules)
@@ -5975,10 +5978,40 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._set_resell_state(True, "准备中")
 
+    def _delist_and_resell_once(self) -> None:
+        if self._resell_enabled:
+            messagebox.showinfo("下架回收", "低吸高抛正在运行，请先关闭后再执行下架。", parent=self)
+            return
+        if self._resell_config_window is not None and self._resell_config_window.winfo_exists():
+            messagebox.showinfo("下架回收", "请先保存并关闭转卖配置，再执行下架。", parent=self)
+            return
+        if not self._resell_rules:
+            messagebox.showerror("下架回收", "请先配置至少一件要转卖的商品。", parent=self)
+            return
+        if any(rule.get("pending_listing") for rule in self._resell_rules):
+            messagebox.showerror("下架回收", "存在结果未确认的上架记录；请先在配置中核对后清除待确认状态。",
+                                 parent=self)
+            return
+        if not messagebox.askyesno(
+                "下架回收并转卖",
+                "将下架交易行中全部在售挂单并回收道具，随后按当前转卖配置执行一次转卖上架。\n\n是否继续？",
+                parent=self):
+            return
+        try:
+            save_resell_rules(TRADING_RESELL_SETTINGS_PATH, self._resell_rules)
+            self.session.run_trading_resell_once(self._resell_rules,
+                                                 progress_path=TRADING_RESELL_SETTINGS_PATH)
+        except Exception as exc:
+            messagebox.showerror("下架回收", str(exc), parent=self)
+            return
+        self._set_resell_state(True, "下架中")
+
     def _set_resell_state(self, enabled: bool, text: str = "") -> None:
         self._resell_enabled = enabled
         self._resell_toggle_btn.config(text="关闭低吸高抛" if enabled else "开启低吸高抛", state="normal")
         self._resell_config_btn.config(state="disabled" if enabled else "normal")
+        if hasattr(self, "_resell_delist_btn"):
+            self._resell_delist_btn.config(state="disabled" if enabled else "normal")
         if enabled:
             label = str(text or "运行中").strip() or "运行中"
             if len(label) > 14:
