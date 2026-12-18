@@ -42,7 +42,7 @@ from app.ui.mining_panel import MiningPanelMixin
 from tools.custom_flight_points import delete_flight_point, iter_flight_points
 from tools.daily_tasks import TASKS, GUILD_TYPES, load_settings as load_daily_settings, save_settings as save_daily_settings
 from tools.trading_bank import QUALITY_NAMES, SORT_TYPES, format_remaining, trading_categories, trading_category_names
-from tools.trading_sweep import (load_rules, normalize_rule, save_rules, parse_sweep_interval,
+from tools.trading_sweep import (KEYWORD_ITEM_MODE, load_rules, normalize_rule, save_rules, parse_sweep_interval,
                                  load_sweep_interval, load_sweep_lane_gap, parse_sweep_lane_gap, load_bid_lanes, parse_bid_lanes,
                                  save_sweep_interval, item_sync_price, load_sweep_profit_ratio, parse_profit_ratio,
                                  load_sweep_price_sync_minutes, parse_sweep_price_sync_minutes,
@@ -516,6 +516,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._trading_pages_read = 0
         self._trading_result_conditions = ""
         self._trading_pending_conditions = ""
+        self._trading_pending_keyword = ""
+        self._trading_result_keyword = ""
 
         self._build_ui()
         self._fit_window()
@@ -603,6 +605,33 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         # 临时置顶约 300ms 后取消，不长期遮挡游戏
         self.attributes("-topmost", True)
         self.after(300, lambda: self.attributes("-topmost", False))
+
+    def account_status(self) -> str:
+        """Summarize active work for the account manager's status column."""
+        active = []
+        features = (
+            ("自动任务", "_task_enabled", "_task_status_var"),
+            ("范围挂机", "_range_farm_enabled", "_range_farm_status_var"),
+            ("普通挂机", "_farm_enabled", "_farm_status_var"),
+            ("扫货", "_sweep_enabled", "_sweep_status_var"),
+        )
+        for label, enabled_attr, status_attr in features:
+            if not getattr(self, enabled_attr, False):
+                continue
+            status_var = getattr(self, status_attr, None)
+            try:
+                detail = " ".join(str(status_var.get() or "").split())
+            except (AttributeError, tk.TclError):
+                detail = "运行中"
+            for prefix in (f"{label}：", f"{label} "):
+                if detail.startswith(prefix):
+                    detail = detail[len(prefix):]
+                    break
+            active.append(f"{label} {detail or '运行中'}")
+        if getattr(self, "_dungeon_active", False) or getattr(self, "_dungeon_pending", False):
+            active.append("副本启动中" if getattr(self, "_dungeon_pending", False)
+                          else "副本运行中")
+        return "；".join(active) if active else "脚本已启动 · 空闲"
 
     def hide(self) -> None:
         if self.winfo_exists():
@@ -3129,11 +3158,13 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._trading_menu.add_command(label="快速购买", command=self._do_trading_quick_buy)
         self._trading_menu.add_command(label="添加道具到扫货…", command=self._add_trading_item_to_sweep)
         self._trading_menu.add_command(label="添加到低吸高抛…", command=self._add_trading_row_to_resell)
+        self._trading_menu.add_command(label="设置整组关键词道具…", command=self._configure_keyword_item_group)
         self._trading_tree.bind("<Button-3>", self._trading_context_menu)
 
-        ttk.Label(
-            parent, textvariable=self._trading_status_var, style="Muted.TLabel"
-        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
+        footer = ttk.Frame(parent)
+        footer.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        ttk.Button(footer, text="设置整组关键词道具…", command=self._configure_keyword_item_group).pack(side="right")
+        ttk.Label(footer, textvariable=self._trading_status_var, style="Muted.TLabel").pack(side="left")
 
     def _build_trading_tasks(self, parent: tk.Misc) -> None:
         """两个交易行后台任务共享监听和查询客户端，但各自独立启停。"""
@@ -4739,6 +4770,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             else:
                 progress = f"剩余 {remaining}"
             minimum = (f" · 每次 {rule.get('bid_count', 1)}" if rule.get("mode") == "出价" else f" · 起购门槛 {rule.get('min_available', 1)}") if rule['kind'] == '道具' else ""
+            if rule.get('mode') == KEYWORD_ITEM_MODE:
+                return (f"{index + 1}. {KEYWORD_ITEM_MODE} · {name} · 搜索 {rule['search_keyword']} · "
+                        f"最低价<{rule['price_limit']} · 每次 1 件 · 目标 {target} · {progress}")
             price_text = f"单价≤{rule['price_limit']}"
             if rule['kind'] == '道具':
                 if rule.get('price_mode') == 'fixed':
@@ -4776,7 +4810,10 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             values = existing or {"kind": "道具", "keyword": "", "attribute": "", "labels": ("全部", "全部", "全部"),
                                   "grades": (), "quality": 0, "price_limit": 1, "target_count": 1}
             vars_ = {key: tk.StringVar(value=value) for key, value in {
-                "kind": values["kind"], "mode": values.get("mode", "扫货"), "bid_count": str(values.get("bid_count", 1)), "keyword": values["keyword"], "attribute": values["attribute"],
+                "kind": KEYWORD_ITEM_MODE if values.get("mode") == KEYWORD_ITEM_MODE else values["kind"],
+                "mode": values.get("mode", "扫货") if values.get("mode") != KEYWORD_ITEM_MODE else "扫货",
+                "bid_count": str(values.get("bid_count", 1)), "keyword": values["keyword"], "attribute": values["attribute"],
+                "search_keyword": values.get("search_keyword") or self._trading_result_keyword,
                 "category": values["labels"][0], "subcategory": values["labels"][1],
                 "grades": ",".join(values["grades"]), "quality": QUALITY_NAMES.get(values["quality"], "全部"),
                 "min_grade": str(values.get("min_grade", 0) or "不限"),
@@ -4791,7 +4828,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             }.items()}
             categories = self._trading_categories
             fields = [("类型", "kind"), ("采购模式", "mode"), ("每次出价数量", "bid_count"), ("装备名称（模糊匹配）", "keyword"), ("装备词条", "attribute"),
-                      ("选定道具（先在交易行查询）", "product"),
+                      ("选定道具（先在交易行查询）", "product"), ("汇总页搜索关键词", "search_keyword"),
                       ("分类/部位", "category"), ("职业/子类", "subcategory"),
                       ("装备品级（逗号多选）", "grades"), ("最低品级（含）", "min_grade"),
                       ("品质（精确）", "quality"), ("最低品质（含）", "min_quality"),
@@ -4818,7 +4855,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 label_widget = ttk.Label(editor, text=label)
                 label_widget.grid(row=row_index, column=0, sticky="w", padx=10, pady=4)
                 if key == "kind":
-                    widget = ttk.Combobox(editor, textvariable=vars_[key], values=("道具", "装备"), state="readonly", width=28)
+                    widget = ttk.Combobox(editor, textvariable=vars_[key], values=("道具", "装备", KEYWORD_ITEM_MODE),
+                                          state="readonly", width=28)
                 elif key == "mode":
                     widget = ttk.Combobox(editor, textvariable=vars_[key], values=("扫货", "出价"), state="readonly", width=28)
                 elif key == "product":
@@ -4856,6 +4894,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             fixed_hint = ttk.Label(editor, text='固定价格只使用上方手填的单价上限；手动和自动价格同步都跳过本条规则。',
                                    style='Muted.TLabel', wraplength=390)
             fixed_hint.grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=10, pady=4)
+            keyword_hint = ttk.Label(editor, text='汇总页最低价低于预设值时下单 1 件。可从交易行查询结果一次设置整组价格。',
+                                     style='Muted.TLabel', wraplength=390)
+            keyword_hint.grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=10, pady=4)
             def category_changed(_event: Any = None) -> None:
                 options = categories.get(vars_["category"].get(), ())
                 subcategory_box.configure(values=("全部", *options))
@@ -4866,7 +4907,13 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             vars_["category"].trace_add("write", lambda *_args: category_changed())
             def update_kind_fields(*_args: Any) -> None:
                 equipment = vars_["kind"].get() == "装备"
-                field_widgets["price"][0].configure(text="单价上限")
+                keyword_item = vars_["kind"].get() == KEYWORD_ITEM_MODE
+                field_widgets["price"][0].configure(text="预设单价（低于才买）" if keyword_item else "单价上限")
+                for widget in (*field_widgets["search_keyword"], keyword_hint):
+                    if keyword_item:
+                        widget.grid()
+                    else:
+                        widget.grid_remove()
                 choices = ("全部", *trading_category_names(equipment))
                 category_box.configure(values=choices)
                 if _args and vars_["category"].get() not in choices:
@@ -4884,31 +4931,31 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         widget.grid()
                 fixed_price = vars_['price_mode'].get() == '固定价格（手填）'
                 for widget in field_widgets['price_mode']:
-                    if equipment:
+                    if equipment or keyword_item:
                         widget.grid_remove()
                     else:
                         widget.grid()
                 for widget in (*field_widgets['profit_ratio'], profit_hint):
-                    if equipment or fixed_price:
+                    if equipment or keyword_item or fixed_price:
                         widget.grid_remove()
                     else:
                         widget.grid()
-                if not equipment and fixed_price:
+                if not equipment and not keyword_item and fixed_price:
                     fixed_hint.grid()
                 else:
                     fixed_hint.grid_remove()
                 for widget in field_widgets["mode"]:
-                    if equipment:
+                    if equipment or keyword_item:
                         widget.grid_remove()
                     else:
                         widget.grid()
                 for widget in field_widgets["bid_count"]:
-                    if equipment or vars_["mode"].get() != "出价":
+                    if equipment or keyword_item or vars_["mode"].get() != "出价":
                         widget.grid_remove()
                     else:
                         widget.grid()
                 for widget in field_widgets["min_available"]:
-                    if equipment or vars_["mode"].get() == "出价":
+                    if equipment or keyword_item or vars_["mode"].get() == "出价":
                         widget.grid_remove()
                     else:
                         widget.grid()
@@ -4922,8 +4969,10 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             def accept() -> None:
                 try:
                     quality_index = list(QUALITY_NAMES.values()).index(vars_["quality"].get())
-                    product = products.get(vars_["product"].get()) if vars_["kind"].get() == "道具" else None
-                    if vars_["kind"].get() == "道具" and not product:
+                    kind = vars_["kind"].get()
+                    keyword_item = kind == KEYWORD_ITEM_MODE
+                    product = products.get(vars_["product"].get()) if kind != "装备" else None
+                    if kind != "装备" and not product:
                         raise ValueError("请先在交易行查询道具，再从查询结果中选定商品")
                     target = int(vars_["target"].get())
                     remaining = int(vars_["remaining"].get())
@@ -4931,7 +4980,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         remaining = target
                     outcome[0] = normalize_rule({
                         "rule_id": values.get("rule_id"), "remaining_count": remaining,
-                        "kind": vars_["kind"].get(), "mode": vars_["mode"].get() if product else "扫货",
+                        "kind": "道具" if keyword_item else kind,
+                        "mode": KEYWORD_ITEM_MODE if keyword_item else vars_["mode"].get() if product else "扫货",
+                        "search_keyword": vars_["search_keyword"].get(),
                         "bid_count": vars_["bid_count"].get(), "keyword": product[1] if product else vars_["keyword"].get(),
                         "attribute": vars_["attribute"].get(),
                         "labels": (vars_["category"].get(), vars_["subcategory"].get(), "全部") if not product else ("全部", "全部", "全部"),
@@ -4941,7 +4992,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         "buy_professions": vars_["buy_professions"].get() if not product else "",
                         "exclude_professions": vars_["exclude_professions"].get() if not product else "",
                         "price_limit": vars_["price"].get(), "target_count": vars_["target"].get(),
-                        "price_mode": 'fixed' if vars_['price_mode'].get() == '固定价格（手填）' else 'profit',
+                        "price_mode": 'fixed' if keyword_item or vars_['price_mode'].get() == '固定价格（手填）' else 'profit',
                         "profit_ratio": vars_["profit_ratio"].get() if product else None,
                         "min_available": vars_["min_available"].get() if product else 1,
                         "config_id": product[0] if product else 0,
@@ -5233,13 +5284,13 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 messagebox.showerror("扫货", "请先配置至少一条扫货规则")
                 return
             summary = "\n".join(
-                f"{rule['kind']} {rule['keyword'] or rule['attribute']}"
+                f"{rule['mode'] if rule.get('mode') == KEYWORD_ITEM_MODE else rule['kind']} {rule['keyword'] or rule['attribute']}"
                 f"{'（名称模糊匹配）' if rule['keyword'] and rule['kind'] == '装备' else ''}："
-                f"单价≤{rule['price_limit']}，"
+                f"{'最低价<' if rule.get('mode') == KEYWORD_ITEM_MODE else '单价≤'}{rule['price_limit']}，"
                 f"{'固定价格（手填），' if rule.get('price_mode') == 'fixed' else ''}"
                 f"目标{'不限' if rule['target_count'] == -1 else rule['target_count']}，"
                 f"剩余{'不限' if rule.get('remaining_count', rule['target_count']) == -1 else rule.get('remaining_count', rule['target_count'])}"
-                f"{'，最少可买数量 ' + str(rule.get('min_available', 1)) if rule['kind'] == '道具' else ''}"
+                f"{'，每次 1 件' if rule.get('mode') == KEYWORD_ITEM_MODE else '，最少可买数量 ' + str(rule.get('min_available', 1)) if rule['kind'] == '道具' else ''}"
                 for rule in self._sweep_rules
             )
             if not messagebox.askyesno("开启自动扫货", f"符合条件时会自动提交购买，请核对规则：\n\n{summary}\n\n运行中每 {self._sweep_price_sync_minutes} 分钟同步道具采购价。按当前最低挂单价计算利润比，用游戏挂卖指导价托底，100% 时直接用挂卖指导价。统一利润比 {self._sweep_profit_ratio}%，单品设置优先。固定价格始终使用手填上限。采购数量按购买回执中的实际成交数量扣减。回执超时后可能重试，存在重复购买的可能。\n\n是否开启？", parent=self):
@@ -5647,6 +5698,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         page = int(params.pop("page"))
         self._trading_pending_conditions = self._trading_condition_text(params)
+        self._trading_pending_keyword = str(params["keyword"]).strip()
         try:
             self.session.trading_search(page=page, **params)
         except Exception as exc:
@@ -5663,6 +5715,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         params.pop("page", None)
         self._trading_pending_conditions = self._trading_condition_text(params)
+        self._trading_pending_keyword = str(params["keyword"]).strip()
         try:
             self.session.trading_search_all(**params)
         except Exception as exc:
@@ -5697,6 +5750,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             3, state=(state if is_item and row.get("name_resolved", True)
                       and int(row.get("config_id") or 0) > 0
                       and row.get("price_type") is not None else "disabled"))
+        self._trading_menu.entryconfigure(
+            4, state="normal" if is_item and self._trading_result_keyword and not self._trading_busy else "disabled")
         try:
             self._trading_menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -5735,6 +5790,144 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._manage_trading_sweep_rules({"kind": "道具", "keyword": str(row["name"]).strip(),
             "config_id": int(row["config_id"]), "money_type": row.get("price_type"), "attribute": "", "labels": ("全部", "全部", "全部"),
             "grades": (), "quality": 0, "price_limit": max(1, int(row.get("price") or 0)), "target_count": 1})
+
+    def _configure_keyword_item_group(self) -> None:
+        title = "整组关键词道具"
+        if self._trading_busy:
+            return
+        keyword = self._trading_result_keyword
+        if not keyword or not self._trading_rows or self._trading_result_is_equip:
+            messagebox.showinfo(title, "请先用关键词查询交易行道具，再设置这一组商品。", parent=self)
+            return
+        if self._sweep_enabled:
+            messagebox.showinfo(title, "请先停止扫货，再修改整组价格。", parent=self)
+            return
+        if self._sweep_config_window is not None and self._sweep_config_window.winfo_exists():
+            messagebox.showinfo(title, "请先保存并关闭当前扫货配置。", parent=self)
+            return
+
+        def is_group_rule(rule: dict[str, Any]) -> bool:
+            return rule.get("mode") == KEYWORD_ITEM_MODE and rule.get("search_keyword") == keyword
+
+        def rule_key(rule: dict[str, Any]) -> tuple[int, int]:
+            return rule["config_id"], rule["money_type"]
+
+        saved = {}
+        for rule in self._sweep_rules:
+            if is_group_rule(rule):
+                saved.setdefault(rule_key(rule), rule)
+
+        products: dict[tuple[int, int], tuple[str, int | None, int]] = {}
+        for item in self._trading_rows:
+            name = str(item.get("name") or "").strip()
+            config_id = int(item.get("config_id") or 0)
+            currency = item.get("price_type")
+            if not (name and item.get("name_resolved", True) and config_id > 0 and currency is not None):
+                continue
+            key = (config_id, int(currency))
+            price = int(item.get("price") or 0)
+            average = int(item.get("average_price") or 0)
+            if not 0 < average <= 0x7FFFFFFF:
+                average = 0
+            previous = products.get(key)
+            if previous is None:
+                products[key] = (name, price if price > 0 else None, average)
+            else:
+                previous_name, lowest_price, previous_average = previous
+                if price > 0 and (lowest_price is None or price < lowest_price):
+                    products[key] = (name, price, average or previous_average)
+                elif average and not previous_average:
+                    products[key] = (previous_name, lowest_price, average)
+        for key, rule in saved.items():
+            products.setdefault(key, (rule["keyword"], None, 0))
+        if not products:
+            messagebox.showinfo(title, "本次查询没有识别到可设置的道具。", parent=self)
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title(f"整组关键词道具 · {keyword}")
+        dialog.transient(self)
+        dialog.withdraw()
+        dialog.minsize(500, 220)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        hint = "新商品默认填交易行均价，可以修改。最低价低于预设时下单 1 件，留空则跳过。"
+        if self._trading_pages_read < self._trading_total_page:
+            hint += "\n当前只读取了部分页面。需要加入其他页的商品时，可先点“全部页”查询。"
+        ttk.Label(dialog, text=hint, wraplength=490).grid(row=0, column=0, sticky="w", padx=12, pady=8)
+        table = ttk.Frame(dialog)
+        table.grid(row=1, column=0, sticky="nsew", padx=12)
+        content, canvas = self._scrollable_frame(table)
+        canvas.configure(width=460, height=min(300, (len(products) + 1) * 29 + 6))
+        content.columnconfigure(0, weight=1)
+        for col, text in enumerate(("商品", "当前最低价", "预设价")):
+            ttk.Label(content, text=text).grid(row=0, column=col, sticky="w", padx=(4, 14), pady=4)
+        prices = {}
+        name_counts: dict[str, int] = {}
+        for name, _, _ in products.values():
+            name_counts[name] = name_counts.get(name, 0) + 1
+        for row, (key, (name, current_price, average)) in enumerate(products.items(), 1):
+            label = name if name_counts[name] == 1 else f"{name}（编号 {key[0]}，货币 {key[1]}）"
+            ttk.Label(content, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=3)
+            ttk.Label(content, text=str(current_price) if current_price is not None else "—").grid(
+                row=row, column=1, sticky="w", padx=4, pady=3)
+            threshold = saved[key]["price_limit"] if key in saved else average
+            price = tk.StringVar(dialog, value=str(threshold) if threshold else "")
+            ttk.Entry(content, textvariable=price, width=12).grid(row=row, column=2, sticky="w", padx=4, pady=3)
+            prices[key] = price
+        self._bind_wheel(table, canvas)
+
+        def save_group() -> None:
+            if self._sweep_enabled:
+                messagebox.showinfo(title, "请先停止扫货，再修改整组价格。", parent=dialog)
+                return
+            updated_group = {}
+            for key, value in prices.items():
+                threshold = value.get().strip()
+                if not threshold:
+                    continue
+                name = products[key][0]
+                try:
+                    updated_group[key] = normalize_rule({
+                        **saved.get(key, {}), "kind": "道具", "mode": KEYWORD_ITEM_MODE,
+                        "search_keyword": keyword, "keyword": name,
+                        "config_id": key[0], "money_type": key[1], "price_limit": threshold,
+                        "target_count": saved.get(key, {}).get("target_count", 1),
+                    })
+                except ValueError as exc:
+                    messagebox.showerror(title, f"{name}：{exc}", parent=dialog)
+                    return
+            count = len(updated_group)
+            updated_rules = []
+            for rule in self._sweep_rules:
+                if is_group_rule(rule):
+                    replacement = updated_group.pop(rule_key(rule), None)
+                    if replacement is not None:
+                        updated_rules.append(replacement)
+                else:
+                    updated_rules.append(rule)
+            updated_rules.extend(updated_group.values())
+            try:
+                save_rules(TRADING_SWEEP_SETTINGS_PATH, updated_rules)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror(title, f"保存失败：{exc}", parent=dialog)
+                return
+            self._sweep_rules[:] = updated_rules
+            self._sweep_remaining_to_submit.clear()
+            self._sweep_unknown_results.clear()
+            self._sweep_status_var.set(f"扫货配置：{len(updated_rules)} 条")
+            self._sweep_summary_var.set(self._sweep_summary_text())
+            self._set_task_progress(self._sweep_progress, self._sweep_rules)
+            self._trading_status_var.set(f"「{keyword}」已保存 {count} 个商品的价格")
+            dialog.destroy()
+
+        actions = ttk.Frame(dialog)
+        actions.grid(row=2, column=0, sticky="e", padx=12, pady=10)
+        ttk.Button(actions, text="保存整组", command=save_group).pack(side="right")
+        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 8))
+        _center_dialog(dialog, self)
+        dialog.deiconify()
+        dialog.grab_set()
 
     def _add_trading_row_to_resell(self) -> None:
         row = self._selected_trading_row()
@@ -6375,6 +6568,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._trading_rows = rows
         self._trading_result_is_equip = bool(detail.get("is_equip"))
         self._trading_result_conditions = self._trading_pending_conditions
+        self._trading_result_keyword = self._trading_pending_keyword
         self._trading_page = int(detail.get("page") or 1)
         self._trading_total_page = int(detail.get("total_page") or 0)
         self._trading_single_page_per_grade = bool(detail.get("single_page_per_grade"))

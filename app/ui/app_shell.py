@@ -324,6 +324,10 @@ class AppShell(tk.Tk):
             raise RuntimeError('脚本会话宿主尚未启动')
         host.start_panel(pid, show=show, range_farm=range_farm, sweep=sweep)
 
+    def _account_panel_status(self, pid: int) -> str:
+        host = self._host
+        return host.account_status(pid) if host is not None else '脚本未启动'
+
     def _open_accounts(self) -> None:
         from app.ui.accounts import AccountWindow
 
@@ -331,7 +335,8 @@ class AppShell(tk.Tk):
             window = getattr(self, "_accounts", None)
             if window is None or not window.winfo_exists():
                 self._accounts = window = AccountWindow(
-                    self, start_panel=self._start_script_panel)
+                    self, start_panel=self._start_script_panel,
+                    panel_status=self._account_panel_status)
             window.deiconify()
             window.lift()
             window.focus_force()

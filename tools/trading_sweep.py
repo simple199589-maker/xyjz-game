@@ -92,6 +92,7 @@ def load_sweep_lane_gap(path: Path) -> str:
 
 
 MAX_PURCHASE_WORKERS = 100
+KEYWORD_ITEM_MODE = "关键词道具"
 
 
 def parse_bid_lanes(value: object) -> int:
@@ -384,8 +385,11 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
     if kind not in ("道具", "装备"):
         raise ValueError("扫货类型必须是道具或装备")
     mode = str(raw.get("mode") or "扫货")
-    if mode not in ("扫货", "出价") or (mode == "出价" and kind != "道具"):
-        raise ValueError("出价模式仅支持道具")
+    if mode not in ("扫货", "出价", KEYWORD_ITEM_MODE) or (mode != "扫货" and kind != "道具"):
+        raise ValueError("出价和关键词道具模式仅支持道具")
+    search_keyword = str(raw.get("search_keyword") or "").strip() if mode == KEYWORD_ITEM_MODE else ""
+    if mode == KEYWORD_ITEM_MODE and not 1 <= len(search_keyword.encode("utf-8")) <= 191:
+        raise ValueError("请填写有效的汇总页搜索关键词（最多 191 字节）")
     keyword = str(raw.get("keyword") or "").strip()
     attribute = str(raw.get("attribute") or "").strip() if kind == "装备" else ""
     if not keyword and not attribute:
@@ -402,7 +406,7 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
     grades = tuple(dict.fromkeys(str(value).strip() for value in grades_raw if str(value).strip()))
     if kind != "装备":
         grades = ()
-    price_mode = str(raw.get('price_mode') or 'profit') if kind == '道具' else 'fixed'
+    price_mode = str(raw.get('price_mode') or 'profit') if kind == '道具' and mode != KEYWORD_ITEM_MODE else 'fixed'
     if price_mode not in ('profit', 'fixed'):
         raise ValueError('价格模式必须是利润比同步或固定价格')
     profit_ratio = rule_profit_ratio(raw.get('profit_ratio')) if price_mode == 'profit' else None
@@ -425,6 +429,8 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("商品编号无效")
     if money_type is not None and not 0 <= money_type <= 0x7fffffff:
         raise ValueError("商品货币类型无效")
+    if mode == KEYWORD_ITEM_MODE and (config_id == 0 or money_type is None):
+        raise ValueError("请在道具查询结果中选定商品和货币")
     if not 0 <= quality <= 10:
         raise ValueError("品质必须在全部或 1 到 10 之间")
     if not 0 <= min_grade <= 9 or not 0 <= min_quality <= 10:
@@ -448,6 +454,7 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
         "remaining_count": remaining_count,
         "kind": kind,
         "mode": mode,
+        **({"search_keyword": search_keyword} if mode == KEYWORD_ITEM_MODE else {}),
         "bid_count": bid_count,
         "keyword": keyword,
         "attribute": attribute,

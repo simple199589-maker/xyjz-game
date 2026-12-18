@@ -4143,8 +4143,8 @@ class FeatureSession:
     def _trading_sweep_loop(self, *, diagnostic_only: bool = False, prepare_capture: bool = False,
                             diagnostic_thread: str | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        from tools.trading_sweep import (MAX_PURCHASE_WORKERS, SweepStatusLogger,
-                                                     detect_price_ladder_warning)
+        from tools.trading_sweep import (KEYWORD_ITEM_MODE, MAX_PURCHASE_WORKERS,
+                                         SweepStatusLogger, detect_price_ladder_warning)
         status_log = SweepStatusLogger(self._sweep_log)
         compare_threads = diagnostic_only and diagnostic_thread is not None
         serial_readonly = diagnostic_only and not compare_threads
@@ -4332,7 +4332,7 @@ class FeatureSession:
         diag_timings = {}
 
         def query_lane(rule):
-            return 'detail' if rule['kind'] == '道具' else 'search'
+            return 'detail' if rule['kind'] == '道具' and rule.get('mode') != KEYWORD_ITEM_MODE else 'search'
 
         def record_query_timing(kind, submitted_at):
             if not collect_diagnostics:
@@ -4472,6 +4472,43 @@ class FeatureSession:
             rows = client.search_item_details_batch({key: rule['keyword']}, should_stop=should_stop,
                                                     raise_managed=True, **query_dispatch)[key]
             return listing, rows
+
+        def query_keyword_items(keyword, members, page, *, is_probe=False):
+            should_stop = lambda: query_should_stop(is_probe)
+            if should_stop():
+                raise InterruptedError("扫货已停止")
+            result = client.search(keyword=keyword, is_equip=False, page=page,
+                                   sort_type=4, should_stop=should_stop, **query_dispatch)
+            return result, members, page
+
+        def process_keyword_items(key, index, rule, result, submitted_round):
+            page, members, page_number = result
+            listings = {}
+            for listing in page.listings:
+                if (listing.name_resolved and listing.record_id > 0 and listing.version is not None
+                        and 0 < listing.price <= 0x7FFFFFFF and max(listing.count, listing.total_count) > 0):
+                    identity = (listing.config_id, listing.price_type, listing.name.strip())
+                    previous = listings.get(identity)
+                    if previous is None or listing.price < previous.price:
+                        listings[identity] = listing
+            unseen = []
+            for member_index, member in members:
+                product_key = ('item', member['config_id'], member['money_type'])
+                if (remaining[member_index] == 0 or member_index in pending_rules
+                        or product_key in pending_keys or product_key in unconfirmed_purchase_keys
+                        or time.monotonic() < rejected_until.get(member_index, 0)):
+                    continue
+                listing = listings.get((member['config_id'], member['money_type'], member['keyword']))
+                if listing is None:
+                    unseen.append((member_index, member))
+                    continue
+                if listing.price < member['price_limit'] and submit_purchase(
+                        member_index, member, listing, 1, listing.price, product_key):
+                    self._sweep_log(f"第 {submitted_round} 轮：{member['keyword']} 汇总最低价 "
+                                    f"{listing.price} 低于预设 {member['price_limit']}，下单 1 件")
+            if unseen and page_number < min(page.total_page, 100) and not stop_requested():
+                round_jobs.append((key, index, rule, query_keyword_items,
+                                   (rule['search_keyword'], tuple(unseen), page_number + 1)))
 
         def query_equip(rule, grade, *, is_probe=False):
             if query_should_stop(is_probe):
@@ -4671,7 +4708,8 @@ class FeatureSession:
                         next_slow_query = last_query_finished_at + slow_query_delay()
                     try:
                         result = future.result()
-                        if result is None or (rule['kind'] == '道具' and result[1] is None):
+                        if result is None or (rule['kind'] == '道具' and rule.get('mode') != KEYWORD_ITEM_MODE
+                                              and result[1] is None):
                             raise RuntimeError('查询发生游戏内部异常')
                     except InterruptedError:
                         if not stop_requested() and not query_circuit_open:
@@ -4779,6 +4817,9 @@ class FeatureSession:
                                 self._sweep_log('交易行单请求探测成功，恢复刷新和其他采购；状态待确认的商品或挂单仍跳过')
                             else:
                                 self._sweep_log('交易行单请求探测成功，恢复刷新和下单')
+                        elif rule.get('mode') == KEYWORD_ITEM_MODE:
+                            if not diagnostic_only:
+                                process_keyword_items(key, index, rule, result, submitted_round)
                         elif not diagnostic_only:
                             process_result(index, rule, result, submitted_round)
                         # 故障之前已发出的请求不能用于证明恢复。
@@ -4914,6 +4955,12 @@ class FeatureSession:
                     if indices and (pressure_level or query_circuit_open or timeout_slow):
                         offset = schedule_offset % len(indices)
                         indices = indices[offset:] + indices[:offset]
+                    keyword_groups = {}
+                    for index in indices:
+                        rule = rules[index]
+                        if (rule.get('mode') == KEYWORD_ITEM_MODE and remaining[index] != 0
+                                and now >= rejected_until.get(index, 0)):
+                            keyword_groups.setdefault(rule['search_keyword'], []).append((index, rule))
                     for index in indices:
                         rule = rules[index]
                         if rule.get('_awaiting_price') and not query_circuit_open:
@@ -4926,7 +4973,13 @@ class FeatureSession:
                                 money_type=rule['money_type'], name=rule['keyword'])
                             if cached is not None:
                                 continue
-                        if rule['kind'] == '道具':
+                        if rule.get('mode') == KEYWORD_ITEM_MODE:
+                            keyword = rule['search_keyword']
+                            members = keyword_groups.pop(keyword, None)
+                            if not members:
+                                continue
+                            entries = [(('keyword', keyword), query_keyword_items, (keyword, tuple(members), 1))]
+                        elif rule['kind'] == '道具':
                             if not rule.get('config_id') or rule.get('money_type') is None:
                                 status_log.log(('query_error', index), 'config', f"{rule['keyword']} 未选定商品或缺少货币类型")
                                 continue
@@ -4937,10 +4990,10 @@ class FeatureSession:
                         for key, function, args in entries:
                             if now < duplicate_key_retry_at.get(key, 0):
                                 continue
-                            if rule['kind'] == '道具':
+                            if key[0] == 'item':
                                 # 同一个商品每轮只查一次，按轮换顺序选择规则。
                                 candidates = [i for i, candidate in enumerate(rules)
-                                    if candidate['kind'] == '道具'
+                                    if candidate['kind'] == '道具' and candidate.get('mode') != KEYWORD_ITEM_MODE
                                     and (query_circuit_open or not candidate.get('_awaiting_price'))
                                     and (diagnostic_only or query_circuit_open or candidate.get('mode') != '出价' or client.cached_item(
                                         config_id=candidate['config_id'], money_type=candidate['money_type'],
@@ -4971,7 +5024,7 @@ class FeatureSession:
                     # 只提交能马上执行的任务；逐组消化本轮，线程池里不堆排队请求。
                     for _ in range(len(round_jobs)):
                         key, index, rule, function, args = job = round_jobs.popleft()
-                        if remaining[index] == 0 or now < rejected_until.get(index, 0):
+                        if key[0] != 'keyword' and (remaining[index] == 0 or now < rejected_until.get(index, 0)):
                             continue
                         lane = query_lane(rule)
                         if lane in active_lanes:
@@ -4999,7 +5052,7 @@ class FeatureSession:
                             function, *args, **query_options)
                         pending_queries[future] = (key, index, rule, round_number, submitted_at, is_probe)
                         active_lanes.add(lane)
-                        if rule['kind'] == '道具':
+                        if key[0] == 'item':
                             last_item_rule[key] = index
                         diag_submitted += 1
                         if single_query:

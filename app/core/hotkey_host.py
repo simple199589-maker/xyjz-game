@@ -228,6 +228,20 @@ class HotkeySessionHost:
         if sweep:
             panel.auto_start_sweep()
 
+    def account_status(self, pid: int) -> str:
+        """Return the current script activity for the account list."""
+        with self._panels_lock:
+            panel = self._panels.get(int(pid))
+        if panel is None:
+            return "脚本未启动"
+        try:
+            if not panel.winfo_exists():
+                return "脚本未启动"
+            return panel.account_status()
+        except Exception as exc:  # noqa: BLE001
+            disk_log_exception("读取账号脚本状态", exc)
+            return "状态读取失败"
+
     def _on_forward_pressed(self, pid: int) -> None:
         """游戏前台 Shift+W：向前传送。"""
         if self._closing:

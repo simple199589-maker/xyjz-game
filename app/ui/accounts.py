@@ -185,6 +185,18 @@ class Editor(simpledialog.Dialog):
         pw = self.entries['password']
         ttk.Checkbutton(frame, text='显示密码', command=lambda: pw.configure(
             show='' if pw.cget('show') else '*')).grid(row=3, column=1, sticky='w')
+        self.options = {
+            'show_panel': tk.BooleanVar(master=self, value=bool(self.row.get('show_panel'))),
+            'range_farm': tk.BooleanVar(master=self, value=bool(self.row.get('range_farm'))),
+            'sweep': tk.BooleanVar(master=self, value=bool(self.row.get('sweep'))),
+        }
+        for i, (key, label) in enumerate((
+            ('show_panel', '登录后弹出脚本界面'),
+            ('range_farm', '登录后开启范围挂机'),
+            ('sweep', '登录后开启扫货'),
+        ), start=4):
+            ttk.Checkbutton(frame, text=label, variable=self.options[key]).grid(
+                row=i, column=1, pady=2, sticky='w')
         return self.entries['user']
 
     def validate(self):
@@ -202,15 +214,17 @@ class Editor(simpledialog.Dialog):
             'user': self.entries['user'].get().strip(),
             'password': self.entries['password'].get(),
             'role_index': game_login.normalize_role_index(self.entries['role_index'].get()),
+            **{key: bool(value.get()) for key, value in self.options.items()},
         }
 
 
 class AccountWindow(tk.Toplevel):
-    def __init__(self, parent, *, start_panel=None):
+    def __init__(self, parent, *, start_panel=None, panel_status=None):
         data = json.loads(protect(STORE.read_bytes(), True)) if STORE.exists() else {}
         super().__init__(parent)
         self.title('侠义九州 · 账号管理')
         self._start_panel_callback = start_panel
+        self._panel_status_callback = panel_status
         self.rows = data.get('rows', {})
         for row in self.rows.values():
             row.pop('target', None)
@@ -230,7 +244,7 @@ class AccountWindow(tk.Toplevel):
         cols = ('选择', '账号', '角色', 'PID', '状态')
         self.tree = ttk.Treeview(
             self, columns=cols, show='headings', height=14, selectmode='extended')
-        for col, width in zip(cols, (84, 200, 240, 90, 120)):
+        for col, width in zip(cols, (84, 200, 240, 90, 300)):
             self.tree.heading(col, text=col)
             self.tree.column(col, width=width, anchor='center' if col == '选择' else 'w')
         scroll = ttk.Scrollbar(self, command=self.tree.yview)
@@ -241,9 +255,6 @@ class AccountWindow(tk.Toplevel):
         scroll.pack(side='right', fill='y')
         self.tree.pack(expand=True, fill='both', padx=(12, 0), pady=(10, 0))
         self._menu = tk.Menu(self, tearoff=False)
-        self._show_panel_var = tk.BooleanVar(master=self, value=False)
-        self._range_farm_var = tk.BooleanVar(master=self, value=False)
-        self._sweep_var = tk.BooleanVar(master=self, value=False)
         self.tree.bind('<Button-3>', self._context_menu)
         self.tree.bind('<Button-1>', self._on_tree_click)
         self.tree.bind('<space>', self._on_check_space)
@@ -278,7 +289,7 @@ class AccountWindow(tk.Toplevel):
         if not has_row:
             return ('新增',)
         if logged:
-            return ('隐藏', '显示', '关闭')
+            return ('打开脚本', '隐藏', '显示', '关闭')
         return ('新增', '编辑', '删除', '登录')
 
     def _is_logged(self, key):
@@ -403,7 +414,11 @@ class AccountWindow(tk.Toplevel):
                         if (key not in self._logged_in and key not in self.queue
                                 and bridge_reports_game(b[0])):
                             self._logged_in.add(key)
-                        state = '已登录' if self._is_logged(key) else '未登录'
+                        if self._is_logged(key):
+                            activity = self._panel_activity(b[0])
+                            state = f'已登录 · {activity}' if activity else '已登录'
+                        else:
+                            state = '未登录'
                 except (ValueError, OSError, psutil.Error):
                     row.pop('binding', None)
                     pid_text = ''
@@ -435,52 +450,9 @@ class AccountWindow(tk.Toplevel):
             self._menu.add_command(
                 label=label,
                 command=lambda action=label, row_key=key: self._context_action(action, row_key))
-        if key and key in self.rows:
-            self._show_panel_var.set(bool(self.rows[key].get('show_panel')))
-            self._menu.add_checkbutton(
-                label='登录后弹出脚本界面',
-                variable=self._show_panel_var,
-                command=lambda row_key=key: self._toggle_show_panel(row_key))
-            self._range_farm_var.set(bool(self.rows[key].get('range_farm')))
-            self._menu.add_checkbutton(
-                label='登录后开启范围挂机',
-                variable=self._range_farm_var,
-                command=lambda row_key=key: self._toggle_range_farm_setting(row_key))
-            self._sweep_var.set(bool(self.rows[key].get('sweep')))
-            self._menu.add_checkbutton(
-                label='登录后开启扫货',
-                variable=self._sweep_var,
-                command=lambda row_key=key: self._toggle_sweep_setting(row_key))
         if actions:
             self._menu.tk_popup(event.x_root, event.y_root)
         return 'break'
-
-    def _toggle_show_panel(self, key):
-        if not key or key not in self.rows:
-            return
-        show = bool(self._show_panel_var.get())
-        self.rows[key]['show_panel'] = show
-        self._write_store()
-        user = self.rows[key].get('user', '')
-        self.note.configure(text=f"{user} 登录后{'弹出' if show else '不弹出'}脚本界面")
-
-    def _toggle_range_farm_setting(self, key):
-        if not key or key not in self.rows:
-            return
-        enabled = bool(self._range_farm_var.get())
-        self.rows[key]['range_farm'] = enabled
-        self._write_store()
-        user = self.rows[key].get('user', '')
-        self.note.configure(text=f"{user} 登录后{'开启' if enabled else '不开启'}范围挂机")
-
-    def _toggle_sweep_setting(self, key):
-        if not key or key not in self.rows:
-            return
-        enabled = bool(self._sweep_var.get())
-        self.rows[key]['sweep'] = enabled
-        self._write_store()
-        user = self.rows[key].get('user', '')
-        self.note.configure(text=f"{user} 登录后{'开启' if enabled else '不开启'}扫货")
 
     def _context_action(self, action, key):
         if action == '新增':
@@ -491,8 +463,39 @@ class AccountWindow(tk.Toplevel):
             self.remove(key)
         elif action == '登录':
             self.login_account(key)
+        elif action == '打开脚本':
+            self.open_script(key)
         elif action in ('隐藏', '显示', '关闭'):
             self.manage_window(key, {'隐藏': 'hide', '显示': 'show', '关闭': 'close'}[action])
+
+    def _panel_activity(self, pid):
+        callback = getattr(self, '_panel_status_callback', None)
+        if not callable(callback):
+            return ''
+        try:
+            return str(callback(int(pid)) or '空闲')
+        except Exception:
+            return '状态读取失败'
+
+    def open_script(self, key):
+        if not key or key not in self.rows or not self._is_logged(key):
+            return False
+        binding = self.rows[key].get('binding')
+        if not (isinstance(binding, list) and len(binding) >= 3):
+            self.note.configure(text='无法打开脚本：游戏进程信息不可用')
+            return False
+        starter = getattr(self, '_start_panel_callback', None)
+        if not callable(starter):
+            self.note.configure(text='无法打开脚本：脚本宿主尚未连接')
+            return False
+        try:
+            checked(binding)
+            starter(int(binding[0]), show=True)
+        except Exception as exc:
+            self.note.configure(text=f'打开脚本失败：{exc}')
+            return False
+        self.note.configure(text=f"已打开 {self.rows[key].get('user', '')} 的脚本面板")
+        return True
 
     def add(self):
         if self.queue:
