@@ -367,6 +367,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._trading_resell_window = None
         self._refresh_trading_resell_window = None
         self._sweep_enabled = False
+        self._sweep_auto_pending = False
         self._resell_enabled = False
         self._delist_running = False
         self._sweep_stopping = False
@@ -442,6 +443,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._range_farm_var = tk.StringVar(value=f"{farm_settings['range_limit']:g}")
         self._range_farm_status_var = tk.StringVar(value="未开启")
         self._range_farm_enabled = False
+        self._range_farm_auto_pending = False
         self._wander_var = tk.BooleanVar(value=bool(farm_settings["wander"]))
         self._line_auto_var = tk.BooleanVar(value=bool(farm_settings["line_auto"]))
         self._line_interval_var = tk.StringVar(
@@ -4277,6 +4279,146 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             "范围挂机",
             f"{'开启' if enabled else '关闭'} 半径={radius:g}m",
         )
+
+    def auto_start_range_farm(self) -> None:
+        """账号登录后自动开启范围挂机；失败只记录，不弹窗打断登录。"""
+        if self._range_farm_auto_pending:
+            return
+        self._range_farm_auto_pending = True
+        try:
+            self.after(300, self._run_auto_start_range_farm)
+        except tk.TclError:
+            self._range_farm_auto_pending = False
+
+    def _run_auto_start_range_farm(self) -> None:
+        self._range_farm_auto_pending = False
+        try:
+            if not self.winfo_exists() or self._range_farm_enabled:
+                return
+        except tk.TclError:
+            return
+        status = self._clawbot_set_range_farm(True)
+        self._op_log("范围挂机", f"登录后自动开启：{status}")
+        if status != "范围挂机已开启":
+            disk_log("范围挂机", f"PID {self.session.pid} 登录后自动开启未成功：{status}")
+
+    def auto_start_sweep(self) -> None:
+        """账号登录后先同步扫货采购价并保存，再自动开启扫货；失败只记录，不弹窗。"""
+        if self._sweep_auto_pending or self._sweep_enabled:
+            return
+        if not self._sweep_rules:
+            self._op_log("扫货", "登录后自动开启：没有扫货规则")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启未执行：没有扫货规则")
+            return
+        if self._sweep_config_window is not None and self._sweep_config_window.winfo_exists():
+            self._op_log("扫货", "登录后自动开启：扫货配置窗口未关闭，跳过")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启已跳过：扫货配置窗口未关闭")
+            return
+        self._sweep_auto_pending = True
+        try:
+            self.after(300, self._run_auto_start_sweep)
+        except tk.TclError:
+            self._sweep_auto_pending = False
+
+    def _run_auto_start_sweep(self) -> None:
+        try:
+            exists = bool(self.winfo_exists())
+        except tk.TclError:
+            exists = False
+        if not exists or self._sweep_enabled:
+            self._sweep_auto_pending = False
+            return
+        if self._sweep_config_window is not None and self._sweep_config_window.winfo_exists():
+            self._sweep_auto_pending = False
+            self._op_log("扫货", "登录后自动开启：扫货配置窗口未关闭，跳过")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启已跳过：扫货配置窗口未关闭")
+            return
+        snapshot = [dict(rule) for rule in self._sweep_rules]
+        threading.Thread(
+            target=self._sync_sweep_prices_for_auto_start,
+            args=(snapshot, self._sweep_profit_ratio),
+            name=f"xyjz-sweep-autostart-{self.session.pid}",
+            daemon=True,
+        ).start()
+
+    def _sync_sweep_prices_for_auto_start(
+        self, rules: list[dict[str, Any]], default_profit_ratio: Any
+    ) -> None:
+        from app.core.session import _trading_duplicate_key
+        from tools.trading_sweep import item_sync_price
+
+        synced = [dict(rule) for rule in rules]
+        results: list[str] = []
+        client = None
+        stop_remaining = False
+        for rule in synced:
+            name = rule.get('keyword') or '未选商品'
+            if rule.get('kind') != '道具' or rule.get('price_mode') == 'fixed':
+                continue
+            try:
+                if stop_remaining:
+                    raise RuntimeError('前一条遇到游戏内部 Key: 0，已跳过')
+                if not rule.get('config_id') or rule.get('money_type') is None:
+                    raise ValueError('未选定商品或缺少货币类型')
+                if client is None:
+                    client = self.session._trading_client_or_create()
+                listing = self.session.lookup_sweep_item_aggregate(
+                    client, rule, source='登录后同步采购价', log_record=False)
+                old_price = rule['price_limit']
+                new_price, detail = item_sync_price(
+                    rule, listing, default_profit_ratio=default_profit_ratio)
+                if new_price != old_price:
+                    rule['price_limit'] = new_price
+                    self.session._sweep_log(
+                        f"登录后同步采购价：{name} {detail}；"
+                        f"{self.session._sweep_trade_record(listing)}")
+                    results.append(f"{name}：{detail}")
+            except Exception as exc:  # noqa: BLE001
+                self.session._sweep_log(f"登录后同步采购价：{name} 未同步（{exc}），保留原价")
+                if _trading_duplicate_key(exc) == 0:
+                    stop_remaining = True
+        try:
+            self.after(0, self._finish_auto_start_sweep, synced, results)
+        except tk.TclError:
+            pass
+
+    def _finish_auto_start_sweep(
+        self, synced: list[dict[str, Any]], results: list[str]
+    ) -> None:
+        self._sweep_auto_pending = False
+        try:
+            exists = bool(self.winfo_exists())
+        except tk.TclError:
+            exists = False
+        if not exists or self._sweep_enabled:
+            return
+        if self._sweep_config_window is not None and self._sweep_config_window.winfo_exists():
+            self._op_log("扫货", "登录后自动开启：扫货配置窗口未关闭，跳过")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启已跳过：扫货配置窗口未关闭")
+            return
+        if [rule.get('rule_id') for rule in self._sweep_rules] != [
+            rule.get('rule_id') for rule in synced
+        ]:
+            self._op_log("扫货", "登录后自动开启：扫货规则已被修改，放弃本次自动启动")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启已放弃：扫货规则已修改")
+            return
+        by_id = {rule['rule_id']: rule for rule in synced}
+        for rule in self._sweep_rules:
+            updated = by_id.get(rule.get('rule_id'))
+            if updated is not None:
+                rule['price_limit'] = updated['price_limit']
+        try:
+            save_rules(TRADING_SWEEP_SETTINGS_PATH, self._sweep_rules)
+        except (OSError, ValueError) as exc:
+            self._op_log("扫货", f"登录后自动开启失败：保存扫货配置失败（{exc}）")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动同步采购价保存失败：{exc}")
+            return
+        if results:
+            self._op_log("扫货", f"登录后同步采购价：{len(results)} 条价格已更新并保存")
+        status = self._clawbot_set_sweep(True)
+        self._op_log("扫货", f"登录后自动开启：{status}")
+        if status != "扫货已开启":
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启未成功：{status}")
 
     # ── 自动任务 ──────────────────────────────────────────────
 

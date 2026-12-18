@@ -211,9 +211,22 @@ class HotkeySessionHost:
                 self._panels.pop(pid, None)
         self._ensure_panel(pid)
 
-    def start_panel(self, pid: int, *, show: bool = False) -> None:
+    def start_panel(
+        self, pid: int, *, show: bool = False, range_farm: bool = False, sweep: bool = False
+    ) -> None:
         """Start a game session and create its panel with the requested visibility."""
-        self._ensure_panel(int(pid), show=show)
+        pid = int(pid)
+        self._ensure_panel(pid, show=show)
+        if not range_farm and not sweep:
+            return
+        with self._panels_lock:
+            panel = self._panels.get(pid)
+        if panel is None:
+            return
+        if range_farm:
+            panel.auto_start_range_farm()
+        if sweep:
+            panel.auto_start_sweep()
 
     def _on_forward_pressed(self, pid: int) -> None:
         """游戏前台 Shift+W：向前传送。"""
