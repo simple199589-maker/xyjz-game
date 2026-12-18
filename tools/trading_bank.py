@@ -817,12 +817,24 @@ class TradingBankClient:
         self._runtime_names_lock = threading.Lock()
         self._item_records: dict[tuple[int, int, str], TradingListing] = {}
         self._item_records_lock = threading.Lock()
+        self._item_details: dict[tuple[int, int, str], tuple[tuple[Any, ...], float]] = {}
+        self._item_details_lock = threading.Lock()
 
     def cached_item(self, *, config_id: int, money_type: int, name: str) -> TradingListing | None:
         """同一会话的汇总记录，供已选定商品的扫货复用。"""
         key = (int(config_id), int(money_type), str(name).strip())
         with self._item_records_lock:
             return self._item_records.get(key)
+
+    def cached_item_details(self, *, config_id: int, money_type: int, name: str,
+                            max_age: float = 10.0) -> tuple[Any, ...] | None:
+        """复用近期明细响应，供转卖取明细基准价；超时则返回 None。"""
+        key = (int(config_id), int(money_type), str(name).strip())
+        with self._item_details_lock:
+            entry = self._item_details.get(key)
+        if entry is None or time.monotonic() - entry[1] > max(0.0, float(max_age)):
+            return None
+        return entry[0]
 
     def prepare_sweep_capture(self) -> bool:
         return self._rpc.restart_for_sweep()
@@ -874,7 +886,16 @@ class TradingBankClient:
                     raise
                 return (config, currency), None
             return (config, currency), parse_detail_response(body, config_id=config, name=name, money_type=currency)
-        return dict(query(entry) for entry in requests.items())
+        results = {}
+        for entry in requests.items():
+            response_key, rows = query(entry)
+            results[response_key] = rows
+            if rows is not None:
+                (config, currency), name = entry
+                cache_key = (int(config), int(currency), str(name).strip())
+                with self._item_details_lock:
+                    self._item_details[cache_key] = (rows, time.monotonic())
+        return results
 
     def search_item_details(self, *, config_id: int, money_type: int, page: int = 1,
                             timeout: float = SEARCH_TIMEOUT_SECONDS) -> TradingPage:

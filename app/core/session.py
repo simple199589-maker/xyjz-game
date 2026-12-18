@@ -54,8 +54,9 @@ from tools.map_init_capture import (
 from tools.task_live_reader import _find_game_scene, _valid_game_scene, layout_from_reflection
 from tools.trading_bank import (TradingBankClient, TradingListing, TradingPage,
                                 TradingPurchaseReceipt, TradingPurchaseRejected, is_trading_timeout)
+from tools.trading_resell import ResellMarketQuote, analyze_resell_market
 from tools.trading_sweep import (DEFAULT_SWEEP_LANE_GAP as TRADING_SWEEP_LANE_GAP,
-                                 DEFAULT_SWEEP_PRICE_SYNC_MINUTES)
+                                 DEFAULT_SWEEP_PRICE_SYNC_MINUTES, DEFAULT_SWEEP_PROFIT_RATIO)
 from tools.trading_timeout import BidDispatchExpired, TradingTimeoutBackoff
 from tools import trading_diagnostics as trading_trace
 
@@ -313,18 +314,22 @@ class FeatureSession:
         self._sweep_stop = threading.Event()
         self._sweep_last_summary: list[str] = []
         self._sweep_rules: list[dict[str, Any]] = []
+        self._sweep_sync_requested = threading.Event()
         self._sweep_progress_path = None
         self._sweep_interval = (1, 2)
         self._sweep_lane_gap = TRADING_SWEEP_LANE_GAP
         self._bid_lanes = 0
-        self._sweep_profit_ratio = 100.0
+        self._sweep_profit_ratio = DEFAULT_SWEEP_PROFIT_RATIO
         self._sweep_price_sync_interval = TRADING_SWEEP_AVERAGE_SYNC_INTERVAL
         self._sweep_diagnostic_only = False
         self._resell_thread: threading.Thread | None = None
         self._resell_stop = threading.Event()
         self._resell_wake = threading.Event()
         self._resell_rules: list[dict[str, Any]] = []
+        self._resell_refresh_markets: set[tuple[int, int]] = set()
         self._resell_progress_path = None
+        self._delist_thread: threading.Thread | None = None
+        self._delist_stop = threading.Event()
 
         self._phase = SessionPhase.INJECTING
         self._role_name: str | None = None
@@ -836,6 +841,12 @@ class FeatureSession:
             resell_thread.join(timeout=8.0)
             if resell_thread.is_alive():
                 failures.append(f"PID {self.pid} 低吸高抛停止超时")
+        self._delist_stop.set()
+        delist_thread = self._delist_thread
+        if delist_thread is not None and delist_thread.is_alive() and delist_thread is not threading.current_thread():
+            delist_thread.join(timeout=8.0)
+            if delist_thread.is_alive():
+                failures.append(f"PID {self.pid} 全部下架停止超时")
         if self._dungeon is not None and self._dungeon.active:
             self._dungeon.finish(self, "副本已停止：会话关闭")
         if reset:
@@ -3309,7 +3320,7 @@ class FeatureSession:
         )
 
     def query_resell_price(self, *, config_id: int, money_type: int, name: str) -> None:
-        """按需查询单个转卖商品的当前最低挂单，供手动定价时刷新填充。"""
+        """按需查询单个转卖商品明细的基准挂单价，供手动定价时刷新填充。"""
         name = str(name or "").strip()
         config_id = int(config_id)
         money_type = int(money_type)
@@ -3359,7 +3370,7 @@ class FeatureSession:
         diagnostic_only: bool = False, lane_gap: str | float | None = None,
         bid_lanes: int | str = 0,
         diagnostic_thread: str | None = None,
-        profit_ratio: str | float = 100,
+        profit_ratio: str | float = DEFAULT_SWEEP_PROFIT_RATIO,
         price_sync_minutes: str | float | None = None,
     ) -> None:
         """启动后台扫货；采购目标只按已确认的成交数量扣减。"""
@@ -3394,6 +3405,13 @@ class FeatureSession:
                 raise RuntimeError("会话正在关闭")
             if self._sweep_thread is not None and self._sweep_thread.is_alive():
                 raise RuntimeError("上一轮扫货正在停止，请稍后再开启")
+            # 旧配置可能存着按均价托底的高价，首查失败也不能拿它下单。
+            self._sweep_sync_requested.clear()
+            for rule in normalized:
+                if (not diagnostic_only and rule['price_mode'] == 'profit' and rule['remaining_count'] != 0
+                        and self._price_floor_available(rule)):
+                    rule['_awaiting_price'] = True
+                    self._sweep_sync_requested.set()
             self._sweep_rules = normalized
             self._sweep_interval = timing
             self._sweep_lane_gap = query_gap
@@ -3435,7 +3453,10 @@ class FeatureSession:
                 raise RuntimeError("会话正在关闭")
             if self._resell_thread is not None and self._resell_thread.is_alive():
                 raise RuntimeError("低吸高抛已经在运行")
+            if self._delist_thread is not None and self._delist_thread.is_alive():
+                raise RuntimeError("全部下架正在执行，请等待结束后再开启低吸高抛")
             self._resell_rules = normalized
+            self._resell_refresh_markets.clear()
             self._resell_progress_path = progress_path
             self._resell_last_mail_ids = None
             self._resell_baseline_mail_ids = None
@@ -3459,50 +3480,160 @@ class FeatureSession:
         if thread is None or not thread.is_alive():
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
-    def run_trading_resell_once(self, rules: list[dict[str, Any]], *, progress_path) -> None:
-        """下架全部在售挂单回收道具，然后按规则执行一次转卖。"""
+    def start_trading_delist_all(self) -> None:
+        """常用操作：仅下架并回收本人全部在售挂单，不重新上架。"""
         self._require_usable()
-        from tools.trading_resell import normalize_rule, reset_sales_stats
-
-        normalized = [normalize_rule(rule) for rule in rules]
-        if not normalized:
-            raise ValueError("请先添加至少一条转卖配置")
-        if any(rule.get("pending_listing") for rule in normalized):
-            raise RuntimeError("存在结果未确认的上架记录；请先在配置中核对后清除待确认状态")
         with self._state_lock:
             if self._stop.is_set() or self._phase == SessionPhase.CLOSING:
                 raise RuntimeError("会话正在关闭")
             if self._resell_thread is not None and self._resell_thread.is_alive():
-                raise RuntimeError("低吸高抛已经在运行")
-            self._resell_rules = normalized
-            self._resell_progress_path = progress_path
-            self._resell_last_mail_ids = None
-            self._resell_baseline_mail_ids = None
-            self._resell_stop.clear()
-            self._resell_wake.clear()
-            self._resell_thread = threading.Thread(
-                target=self._trading_resell_once_run, name=f"xyjz-resell-once-{self.pid}", daemon=True)
-            self.trading_resell_history.start_run()
-            sales_path = (progress_path.with_name("trading_resell_sales.json")
-                          if progress_path is not None else None)
-            sales_stats = reset_sales_stats(sales_path)
-            self._emit("trading_resell_history", None)
-            self._emit("resell_sales", sales_stats)
-            self._emit("resell_state", {"enabled": True, "text": "下架中"})
-            self._resell_thread.start()
+                raise RuntimeError("低吸高抛正在运行，请先关闭后再执行全部下架")
+            if self._delist_thread is not None and self._delist_thread.is_alive():
+                raise RuntimeError("全部下架已经在执行")
+            self._delist_stop.clear()
+            self._delist_thread = threading.Thread(
+                target=self._trading_delist_all_run, name=f"xyjz-delist-{self.pid}", daemon=True)
+            self._emit("delist_state", {"enabled": True, "text": "下架中"})
+            self._delist_thread.start()
+
+    def _trading_delist_all_run(self) -> None:
+        from tools.trading_bank import TradingBankReader
+        client = None
+        succeeded = False
+        message = ""
+        try:
+            client = self._trading_client_or_create()
+            pm, bridge = self._pm, self._bridge
+            scene = self._trading_scene()
+            if pm is None or bridge is None or not scene:
+                raise RuntimeError("游戏场景未就绪")
+            reader = TradingBankReader(pm, bridge)
+            if not reader.component_address(scene=scene):
+                raise RuntimeError("未找到交易行数据组件；请先打开交易行界面后重试")
+            result = self._delist_all_active_sellings(
+                client, bridge, reader, scene,
+                log=self._common_log, stop=self._delist_stop)
+            if result["cancelled"]:
+                message = "全部下架已停止"
+            elif result["total"] == 0:
+                message = "全部下架完成：没有需要下架的挂单"
+                succeeded = True
+            elif result["pending"]:
+                message = f"全部下架未完成：仍有 {result['pending']} 条挂单待确认回收，请在游戏内核对"
+            else:
+                message = f"全部下架完成：已回收 {result['recovered']} 条挂单"
+                succeeded = True
+            self._common_log(message)
+        except Exception as exc:
+            message = f"全部下架失败：{type(exc).__name__}: {exc}"
+            self._common_log(message)
+        finally:
+            self._emit("delist_state", {
+                "enabled": False, "ok": succeeded, "text": message or "已结束"})
+
+    def _delist_all_active_sellings(self, client, bridge, reader, scene: int, *,
+                                    log: Callable[[str], None],
+                                    stop: threading.Event) -> dict[str, int | bool]:
+        """下架并回收本人全部挂单；不触发任何转卖或上架动作。"""
+        log("正在查询本人交易行挂单")
+        before = self._request_and_read_own_sell(
+            client, bridge, reader, scene, wait_seconds=0.5, timeout=3.0, stop=stop)
+        if stop.is_set() or self._stop.is_set():
+            return {"total": 0, "recovered": 0, "pending": 0, "cancelled": True}
+        if not before:
+            log("未检测到本人挂单")
+            return {"total": 0, "recovered": 0, "pending": 0, "cancelled": False}
+        before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time) for item in before)
+        active_ids = {item.record_id for item in before if not item.is_delisting}
+        if active_ids:
+            log(f"当前在售挂单 {len(active_ids)} 条，开始下架")
+            with client.write_guard():
+                payload = json.loads(bridge.trading_xiajia_all(scene_address=scene))
+            if payload.get("dispatched") != 1:
+                raise RuntimeError("交易行下架未确认派发；请检查在售记录")
+            log("下架请求已派发，等待挂单进入下架中")
+            deadline = time.monotonic() + 6.0
+            current = before
+            while True:
+                if stop.is_set() or self._stop.is_set():
+                    return {"total": 0, "recovered": 0, "pending": 0, "cancelled": True}
+                current = self._request_and_read_own_sell(
+                    client, bridge, reader, scene, previous=before_snapshot,
+                    wait_seconds=0.5, timeout=1.5, stop=stop)
+                pending = [item for item in current
+                           if item.record_id in active_ids and not item.is_delisting]
+                if not pending or time.monotonic() >= deadline:
+                    break
+                if stop.wait(0.25):
+                    return {"total": 0, "recovered": 0, "pending": 0, "cancelled": True}
+                before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
+                                        for item in current)
+            delisting = [item for item in current if item.is_delisting]
+        else:
+            log("挂单已处于下架中状态")
+            delisting = [item for item in before if item.is_delisting]
+        if not delisting:
+            raise RuntimeError("未检测到下架中的挂单；请确认交易行界面已打开后重试")
+        log(f"检测到 {len(delisting)} 条下架中挂单，开始修改订单回收")
+        pending_recovery = {item.record_id: item for item in delisting}
+        for _attempt in range(3):
+            if not pending_recovery:
+                break
+            ids = list(pending_recovery)
+            for index, record_id in enumerate(ids):
+                if stop.is_set() or self._stop.is_set():
+                    return {"total": len(delisting), "recovered": 0,
+                            "pending": len(pending_recovery), "cancelled": True}
+                if self._trading_scene() != scene:
+                    raise RuntimeError("游戏场景已变化")
+                try:
+                    with client.write_guard():
+                        result = json.loads(bridge.trading_no_sell(
+                            scene_address=scene, record_id=record_id))
+                except Exception as exc:
+                    log(f"挂单 {record_id} 回收请求失败：{exc}")
+                else:
+                    if result.get("dispatched") != 1:
+                        log(f"挂单 {record_id} 回收请求未确认派发")
+                if index + 1 < len(ids) and stop.wait(0.25):
+                    return {"total": len(delisting), "recovered": 0,
+                            "pending": len(pending_recovery), "cancelled": True}
+            if stop.wait(0.5):
+                return {"total": len(delisting), "recovered": 0,
+                        "pending": len(pending_recovery), "cancelled": True}
+            try:
+                snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
+                                 for item in reader.read_own_sell_items(scene=scene))
+            except Exception:
+                snapshot = ()
+            current = self._request_and_read_own_sell(
+                client, bridge, reader, scene, previous=snapshot,
+                wait_seconds=0.5, timeout=1.5, stop=stop)
+            pending_recovery = {item.record_id: item for item in current
+                                if item.record_id in pending_recovery}
+        pending = len(pending_recovery)
+        recovered = len(delisting) - pending
+        if pending:
+            log(f"仍有 {pending} 条挂单未确认回收")
+        else:
+            log(f"已回收 {len(delisting)} 条挂单")
+        return {"total": len(delisting), "recovered": recovered,
+                "pending": pending, "cancelled": False}
 
     def _request_and_read_own_sell(self, client, bridge, reader, scene: int, *,
                                    previous=None, wait_seconds: float = 0.5,
-                                   timeout: float = 1.5):
+                                   timeout: float = 1.5,
+                                   stop: threading.Event | None = None):
+        stop_event = stop if stop is not None else self._resell_stop
         with client.write_guard():
             payload = json.loads(bridge.trading_request_own_sell(scene_address=scene))
         if payload.get("dispatched") != 1:
             raise RuntimeError("本人挂单查询未确认派发；请确认交易行界面已打开")
-        if self._resell_stop.wait(wait_seconds):
+        if stop_event.wait(wait_seconds):
             return []
         deadline = time.monotonic() + timeout
         while True:
-            if self._resell_stop.is_set() or self._stop.is_set():
+            if stop_event.is_set() or self._stop.is_set():
                 return []
             if self._trading_scene() != scene:
                 raise RuntimeError("游戏场景已变化")
@@ -3519,105 +3650,14 @@ class FeatureSession:
                     return items
             if time.monotonic() >= deadline:
                 return items
-            if self._resell_stop.wait(0.1):
+            if stop_event.wait(0.1):
                 return items
-
-    def _trading_resell_once_run(self) -> None:
-        from tools.trading_bank import TradingBankReader
-        try:
-            client = self._trading_client_or_create()
-            pm, bridge = self._pm, self._bridge
-            scene = self._trading_scene()
-            if pm is None or bridge is None or not scene:
-                raise RuntimeError("游戏场景未就绪")
-            reader = TradingBankReader(pm, bridge)
-            if not reader.component_address(scene=scene):
-                raise RuntimeError("未找到交易行数据组件；请先打开交易行界面后重试")
-            self._resell_log("正在查询本人交易行挂单")
-            before = self._request_and_read_own_sell(client, bridge, reader, scene, timeout=3.0)
-            before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time) for item in before)
-            active_ids = {item.record_id for item in before if not item.is_delisting}
-            if not before:
-                self._resell_log("未检测到本人挂单，直接执行一次转卖")
-            else:
-                if active_ids:
-                    self._resell_log(f"当前在售挂单 {len(active_ids)} 条，开始下架")
-                    with client.write_guard():
-                        payload = json.loads(bridge.trading_xiajia_all(scene_address=scene))
-                    if payload.get("dispatched") != 1:
-                        raise RuntimeError("交易行下架未确认派发；请检查在售记录")
-                    self._resell_log("下架请求已派发，等待挂单进入下架中")
-                    deadline = time.monotonic() + 6.0
-                    current = before
-                    while True:
-                        if self._resell_stop.is_set() or self._stop.is_set():
-                            return
-                        current = self._request_and_read_own_sell(
-                            client, bridge, reader, scene, previous=before_snapshot, timeout=1.5)
-                        pending = [item for item in current
-                                   if item.record_id in active_ids and not item.is_delisting]
-                        if not pending or time.monotonic() >= deadline:
-                            break
-                        if self._resell_stop.wait(0.25):
-                            return
-                        before_snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
-                                                for item in current)
-                    delisting = [item for item in current if item.is_delisting]
-                else:
-                    self._resell_log("挂单已处于下架中状态")
-                    delisting = [item for item in before if item.is_delisting]
-                if not delisting:
-                    raise RuntimeError("未检测到下架中的挂单；请确认交易行界面已打开后重试")
-                self._resell_log(f"检测到 {len(delisting)} 条下架中挂单，开始修改订单回收")
-                pending_recovery = {item.record_id: item for item in delisting}
-                for _attempt in range(3):
-                    if not pending_recovery:
-                        break
-                    ids = list(pending_recovery)
-                    for index, record_id in enumerate(ids):
-                        if self._resell_stop.is_set() or self._stop.is_set():
-                            return
-                        if self._trading_scene() != scene:
-                            raise RuntimeError("游戏场景已变化")
-                        try:
-                            with client.write_guard():
-                                result = json.loads(bridge.trading_no_sell(
-                                    scene_address=scene, record_id=record_id))
-                        except Exception as exc:
-                            self._resell_log(f"挂单 {record_id} 回收请求失败：{exc}")
-                        else:
-                            if result.get("dispatched") != 1:
-                                self._resell_log(f"挂单 {record_id} 回收请求未确认派发")
-                        if index + 1 < len(ids) and self._resell_stop.wait(0.25):
-                            return
-                    if self._resell_stop.wait(0.5):
-                        return
-                    try:
-                        snapshot = tuple((item.record_id, item.state, item.pre_put_on_time)
-                                         for item in reader.read_own_sell_items(scene=scene))
-                    except Exception:
-                        snapshot = ()
-                    current = self._request_and_read_own_sell(
-                        client, bridge, reader, scene, previous=snapshot, timeout=1.5)
-                    pending_recovery = {item.record_id: item for item in current
-                                        if item.record_id in pending_recovery}
-                if pending_recovery:
-                    self._resell_log(f"仍有 {len(pending_recovery)} 条挂单未确认回收，继续执行一次转卖")
-                else:
-                    self._resell_log(f"已回收 {len(delisting)} 条挂单")
-                if self._resell_stop.wait(0.4):
-                    return
-            if self._resell_stop.is_set() or self._stop.is_set():
-                return
-            self._emit("resell_state", {"enabled": True, "text": "转卖中"})
-            self._trading_resell_cycle(first_cycle=True)
-        except Exception as exc:
-            self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
-        finally:
-            self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
     def _resell_log(self, message: str) -> None:
         self._emit("notice", f"低吸高抛：{message}")
+
+    def _common_log(self, message: str) -> None:
+        self._emit("notice", f"常用操作：{message}")
 
     def _trading_resell_loop(self) -> None:
         first_cycle = True
@@ -3645,11 +3685,18 @@ class FeatureSession:
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
     def _trading_resell_cycle(self, *, first_cycle: bool) -> bool:
-        from tools.trading_resell import (available_to_list, listing_price, normalize_rule,
+        from tools.trading_resell import (available_to_list, listing_price,
                                           profit_preview, record_sale_mails,
                                           save_pending_listing, save_rule_remaining)
-        from tools.bag_preview import BagReader, inspect_bag, read_bag_inventory
+        from tools.bag_preview import BagReader, read_bag_inventory
         from tools.mail_daily import claim_all, read_mail_details, read_mail_states
+
+        def sellable_by_config(inventory: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+            by_config: dict[int, list[dict[str, Any]]] = {}
+            for row in inventory:
+                if not row["locked"] and not row.get("is_bind") and row["count"] > 0:
+                    by_config.setdefault(row["config_id"], []).append(row)
+            return by_config
 
         client = None
         try:
@@ -3670,12 +3717,7 @@ class FeatureSession:
             if getattr(self, "_resell_baseline_mail_ids", None) is None:
                 # 只统计本次开启低吸高抛之后新到达的售出邮件，邮箱中原有旧邮件全部忽略。
                 self._resell_baseline_mail_ids = frozenset(int(mail_id) for mail_id in mail_before)
-            inventory_before = read_bag_inventory(pm, bridge, scene, reader=reader)
-            bag_count_before: dict[int, int] = {}
-            for item in inventory_before:
-                if item.get("is_bind"):
-                    continue
-                bag_count_before[item["config_id"]] = bag_count_before.get(item["config_id"], 0) + item["count"]
+            sellable_before = sellable_by_config(read_bag_inventory(pm, bridge, scene, reader=reader))
             if self._resell_stop.is_set() or self._stop.is_set():
                 return True
             previous_mail_ids = getattr(self, "_resell_last_mail_ids", None)
@@ -3786,95 +3828,84 @@ class FeatureSession:
                             f"累计 {stats.get('item_count', 0)} 件 / {stats.get('income_total', 0)} 通宝")
             if self._resell_stop.is_set() or self._stop.is_set():
                 return True
-            inventory = read_bag_inventory(pm, bridge, scene, reader=reader)
-            bag_count_after: dict[int, int] = {}
-            for item in inventory:
-                if item.get("is_bind"):
-                    continue
-                bag_count_after[item["config_id"]] = bag_count_after.get(item["config_id"], 0) + item["count"]
-            equip_details = {}
-            try:
-                equip_details = {row["item_id"]: row for row in inspect_bag(pm, bridge, scene, reader=reader)}
-            except Exception as exc:
-                # 道具上架仍可继续；任何配置了装备词条的规则会因无法验证词条而跳过。
-                self._resell_log(f"装备词条读取不可用：{exc}")
-
+            sellable_inventory = sellable_by_config(read_bag_inventory(pm, bridge, scene, reader=reader))
+            blocked_markets: set[tuple[int, int]] = set()
             announce = first_cycle or mail_changed
-            for position, raw_rule in enumerate(tuple(self._resell_rules), 1):
+            for rule in tuple(self._resell_rules):
                 if self._resell_stop.is_set() or self._stop.is_set():
                     break
                 if self._trading_scene() != scene:
                     raise RuntimeError("游戏场景已变化，停止转卖")
-                rule = normalize_rule(raw_rule)
+                config_id = rule["config_id"]
+                inventory_rows = sellable_inventory.get(config_id)
                 remaining = rule["remaining_count"]
-                if remaining == 0:
+                if not inventory_rows or remaining == 0:
                     continue
-                self._emit("resell_state", {"enabled": True, "text": f"上架 {position}/{len(self._resell_rules)}"})
-                self._resell_log(f"处理规则 {position}/{len(self._resell_rules)}：{rule['name']}")
-                after_count = bag_count_after.get(rule["config_id"], 0)
-                added_count = max(0, after_count - bag_count_before.get(rule["config_id"], 0))
-                matched_rows = [row for row in inventory if row["config_id"] == rule["config_id"]
-                                and not row["locked"] and (not row["name"] or row["name"] == rule["name"])]
-                if matched_rows and all(row.get("is_bind") for row in matched_rows):
-                    continue
-                candidates = [row for row in matched_rows if not row.get("is_bind")]
-                wanted_attributes = set(rule.get("attributes") or ())
-                if rule["kind"] == "装备":
-                    matched = []
-                    for row in candidates:
-                        detail = equip_details.get(row["item_id"])
-                        if detail is None or detail.get("error"):
-                            continue
-                        actual = {str(attr.get("name") or "") for attr in detail.get("attributes", ())}
-                        if not wanted_attributes or actual == wanted_attributes:
-                            matched.append(row)
-                    candidates = matched
+                candidates = [row for row in inventory_rows if not row["name"] or row["name"] == rule["name"]]
                 if not candidates:
-                    if announce:
-                        self._resell_log(f"{rule['name']}：背包中没有符合配置的未绑定商品")
                     continue
-                self._resell_log(f"背包确认（未绑定）：{rule['name']} 当前 {after_count}，收件后新增 {added_count}")
-                market_rows = []
+                total_available = sum(int(row["count"]) for row in candidates)
+                planned_total = available_to_list(
+                    item_count=total_available, remaining_count=remaining,
+                    min_list_count=rule["min_list_count"])
+                if planned_total <= 0:
+                    if announce:
+                        self._resell_log(
+                            f"{rule['name']}：可上架数量 {total_available} 低于起挂门槛 "
+                            f"{rule['min_list_count']}（或剩余目标不足），本条不挂")
+                    continue
+                market_key = (config_id, rule["money_type"])
+                if market_key in blocked_markets:
+                    continue
+                self._emit("resell_state", {"enabled": True, "text": f"处理 {rule['name']}"})
+                before_count = sum(row["count"] for row in sellable_before.get(config_id, ())
+                                   if not row["name"] or row["name"] == rule["name"])
+                added_count = max(0, total_available - before_count)
+                self._resell_log(f"背包确认（可售）：{rule['name']} 当前 {total_available}，收件后新增 {added_count}")
+                market_reference: int | None = None
+                detail_count = 0
+                shared_details = False
                 if rule["price_mode"] == "market":
                     with self._state_lock:
                         sweep_active = (self._sweep_thread is not None
                                         and self._sweep_thread.is_alive()
                                         and not self._sweep_stop.is_set())
-                    shared = (client.cached_item(
-                        config_id=rule["config_id"], money_type=rule["money_type"],
-                        name=rule["name"]) if sweep_active else None)
-                    if shared is not None and int(shared.price) > 0:
-                        market_rows = [shared]
-                        self._resell_log(f"{rule['name']}：复用扫货刚刚查询的商品汇总行情")
-                    else:
-                        # 仅有实际要上架的商品才在此时查询一次行情，避免批量预查询占用查询队列。
-                        market_row = self._lookup_resell_market(
-                            client, config_id=rule["config_id"], money_type=rule["money_type"],
-                            name=rule["name"],
+                    try:
+                        quote, shared_details = self._lookup_resell_reference(
+                            client, config_id=config_id, money_type=rule["money_type"], name=rule["name"],
+                            reuse_cache=sweep_active and market_key not in self._resell_refresh_markets,
                             should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
-                        market_rows = [market_row] if market_row is not None else []
-                if not market_rows and rule["price_mode"] == "market":
-                    if announce:
-                        self._resell_log(f"{rule['name']}：当前没有可用于校价的同商品挂单，本条跳过")
-                    continue
-                market_lowest = min(market_rows, key=lambda row: row.price) if market_rows else None
-                ask = listing_price(rule, market_lowest.price if market_lowest is not None else None)
+                    except Exception as exc:
+                        if announce:
+                            self._resell_log(f"{rule['name']}：没有可用于校价的商品明细（{exc}），本条跳过")
+                        continue
+                    if quote.low_price_gap is not None:
+                        lower, upper = quote.low_price_gap
+                        blocked_markets.add(market_key)
+                        self._resell_refresh_markets.add(market_key)
+                        self._resell_log(f"{rule['name']}：明细低价出现断层 {lower} → {upper}，本轮跳过，下轮重查")
+                        continue
+                    self._resell_refresh_markets.discard(market_key)
+                    market_reference = quote.lowest_price
+                    detail_count = quote.detail_count
+                ask = listing_price(rule, market_reference)
                 net_after_tax = profit_preview(ask_price=ask, cost_price=0)["net_after_tax"]
-                if market_lowest is not None:
-                    average_text = (f"，均价 {market_lowest.average_price}"
-                                    if int(getattr(market_lowest, "average_price", 0) or 0) > 0 else "")
-                    market_text = f"汇总最低价 {market_lowest.price}{average_text}（按汇总最低价定价）"
+                if market_reference is not None:
+                    source = "复用扫货明细" if shared_details else "查询商品明细"
+                    market_text = (f"{source}，最低挂单价 {market_reference}"
+                                   f"（共 {detail_count} 条，按 {rule['price_ratio']:g}% 定价）")
                 else:
                     market_text = "手动价格，无当前在售参考"
                 self._resell_log(f"{rule['name']}：{market_text}，计划上架 {ask}，税后到手 {net_after_tax}/件")
+                planned_left = planned_total
                 for item in candidates:
+                    if planned_left <= 0:
+                        break
                     if self._resell_stop.is_set() or self._stop.is_set():
                         break
                     if self._trading_scene() != scene:
                         raise RuntimeError("游戏场景已变化，停止转卖")
-                    qty = available_to_list(item_count=item["count"], remaining_count=remaining)
-                    if rule["kind"] == "装备":
-                        qty = min(1, qty)
+                    qty = min(int(item["count"]), planned_left)
                     if qty <= 0:
                         break
                     listing_attempts = 3
@@ -3890,7 +3921,7 @@ class FeatureSession:
                         except Exception as exc:
                             if listing_attempt == 0:
                                 raise RuntimeError(f"{rule['name']}：无法获取上架价格版本：{exc}")
-                            self._resell_log(f"{rule['name']}：均价变化后重查价格版本失败：{exc}")
+                            self._resell_log(f"{rule['name']}：价格版本变化后重查价格版本失败：{exc}")
                             break
                         price_version = int(price_info.get("version") or 0)
                         if listing_attempt > 0:
@@ -3899,22 +3930,26 @@ class FeatureSession:
                                 changes.append(f"价格版本 v{failed_version}→v{price_version}")
                             if rule["price_mode"] == "market":
                                 try:
-                                    fresh_market = self._lookup_resell_market(
-                                        client, config_id=rule["config_id"], money_type=rule["money_type"],
-                                        name=rule["name"],
+                                    fresh_quote, _ = self._lookup_resell_reference(
+                                        client, config_id=config_id, money_type=rule["money_type"], name=rule["name"],
                                         should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
                                 except Exception as exc:
-                                    self._resell_log(f"{rule['name']}：均价变化后重查行情失败：{exc}")
-                                    fresh_market = None
-                                if fresh_market is not None and fresh_market.price != market_lowest.price:
-                                    changes.append(f"最低挂单 {market_lowest.price}→{fresh_market.price}")
-                                    market_lowest = fresh_market
-                                    ask = listing_price(rule, market_lowest.price)
+                                    self._resell_log(f"{rule['name']}：价格版本变化后重查明细失败：{exc}")
+                                    break
+                                if fresh_quote.low_price_gap is not None:
+                                    lower, upper = fresh_quote.low_price_gap
+                                    self._resell_log(
+                                        f"{rule['name']}：上架请求派发后重查发现低价断层 {lower} → {upper}，保留待确认记录")
+                                    break
+                                if fresh_quote.lowest_price != market_reference:
+                                    changes.append(f"最低挂单价 {market_reference}→{fresh_quote.lowest_price}")
+                                    market_reference = fresh_quote.lowest_price
+                                    ask = listing_price(rule, market_reference)
                                     net_after_tax = profit_preview(ask_price=ask, cost_price=0)["net_after_tax"]
                             if not changes:
                                 break
                             self._resell_log(
-                                f"{rule['name']}：游戏提示均价变化，已刷新行情（{'，'.join(changes)}），"
+                                f"{rule['name']}：游戏提示价格版本变化，已刷新最低挂单价（{'，'.join(changes)}），"
                                 f"改按 {ask} 重新上架（税后到手 {net_after_tax}/件）")
                         pending = {"item_id": item["item_id"], "count": qty, "price": ask}
                         if self._resell_progress_path is not None:
@@ -3936,7 +3971,7 @@ class FeatureSession:
                             current_count = sum(row["count"] for row in current_inventory if row["item_id"] == item["item_id"])
                             if current_count <= baseline_count - qty:
                                 confirmed = True
-                                inventory = current_inventory
+                                sellable_inventory = sellable_by_config(current_inventory)
                                 break
                         if confirmed:
                             break
@@ -3959,7 +3994,8 @@ class FeatureSession:
                     self._emit("trading_resell_history", None)
                     self._emit("resell_progress", {"rule_id": rule["rule_id"], "remaining_count": remaining})
                     self._resell_log(f"已确认上架：{rule['name']} ×{qty}，单价 {ask}，剩余目标 {'不限' if remaining == -1 else remaining}")
-                    if remaining == 0:
+                    planned_left -= qty
+                    if remaining == 0 or planned_left <= 0:
                         break
             return True
         except RuntimeError as exc:
@@ -3979,6 +4015,13 @@ class FeatureSession:
                 except Exception:
                     pass
 
+    def _price_floor_available(self, rule: dict[str, Any]) -> bool:
+        try:
+            from tools.trading_sweep import _item_price_floors
+            return int(rule.get('config_id') or 0) in _item_price_floors()
+        except (OSError, ValueError, TypeError):
+            return False
+
     def append_trading_sweep_rule(self, rule: dict[str, Any]) -> None:
         """追加规则，正在执行的扫货轮次结束后开始处理。"""
         from tools.trading_sweep import normalize_rule
@@ -3989,6 +4032,10 @@ class FeatureSession:
             if (self._sweep_thread is None or not self._sweep_thread.is_alive()
                     or self._sweep_stop.is_set() or self._stop.is_set()):
                 raise RuntimeError("扫货已停止，请重新开启后再添加")
+            if (not self._sweep_diagnostic_only and normalized['price_mode'] == 'profit'
+                    and self._price_floor_available(normalized)):
+                normalized['_awaiting_price'] = True
+                self._sweep_sync_requested.set()
             self._sweep_rules.append(normalized)
         self._sweep_log(f"已追加扫货规则：{normalized['keyword'] or normalized['attribute']}，将在下一轮生效")
 
@@ -4027,7 +4074,8 @@ class FeatureSession:
         from tools.trading_sweep import item_sync_price, save_rule_price
         with self._state_lock:
             rules = [dict(rule) for rule in self._sweep_rules
-                     if rule['kind'] == '道具' and rule.get('price_mode') != 'fixed']
+                     if rule['kind'] == '道具' and rule.get('price_mode') != 'fixed'
+                     and rule.get('remaining_count') != 0]
         for rule in rules:
             if cancelled.is_set() or self._stop.is_set() or self._sweep_stop.is_set():
                 return
@@ -4036,28 +4084,31 @@ class FeatureSession:
                 if not rule.get('config_id') or rule.get('money_type') is None:
                     raise ValueError('未选定商品或缺少货币类型')
                 listing = self.lookup_sweep_item_aggregate(self._trading_client_or_create(), rule,
-                    source='自动同步均价', log_record=False,
+                    source='自动同步采购价', log_record=False,
                     should_stop=lambda: cancelled.is_set() or self._stop.is_set() or self._sweep_stop.is_set())
+                new, detail = item_sync_price(rule, listing, default_profit_ratio=self._sweep_profit_ratio)
                 with self._state_lock:
                     if cancelled.is_set() or self._stop.is_set() or self._sweep_stop.is_set():
                         return
                     current = next((item for item in self._sweep_rules if item['rule_id'] == rule['rule_id']), None)
                     if current is None:
                         continue
-                    new, detail = item_sync_price(current, listing, default_profit_ratio=self._sweep_profit_ratio)
-                    if new == current['price_limit']:
-                        continue
-                    if self._sweep_progress_path is not None:
+                    changed = new != current['price_limit']
+                    if changed and self._sweep_progress_path is not None:
                         save_rule_price(self._sweep_progress_path, rule['rule_id'], new)
                     current['price_limit'] = new
+                    current.pop('_awaiting_price', None)
+                    if not changed:
+                        continue
                     self._emit('sweep_price', {'rule_id': rule['rule_id'], 'price_limit': new})
-                self._sweep_log(f'自动同步均价：{name} {detail}；{self._sweep_trade_record(listing)}')
+                self._sweep_log(f'自动同步采购价：{name} {detail}；{self._sweep_trade_record(listing)}')
             except InterruptedError:
                 return
             except Exception as exc:
-                self._sweep_log(f'自动同步均价：{name} 未同步（{exc}），保留原价')
+                action = '首价未确认，暂停本条下单，等待下次同步' if rule.get('_awaiting_price') else '保留原价'
+                self._sweep_log(f'自动同步采购价：{name} 未同步（{exc}），{action}')
                 if _trading_duplicate_key(exc) == 0:
-                    self._sweep_log('自动同步均价：遇到游戏内部 Key: 0，本批剩余规则不再查询')
+                    self._sweep_log('自动同步采购价：遇到游戏内部 Key: 0，本批剩余规则不再查询')
                     if on_zero_key is not None:
                         on_zero_key(exc)
                     return
@@ -4065,7 +4116,8 @@ class FeatureSession:
     def _trading_sweep_loop(self, *, diagnostic_only: bool = False, prepare_capture: bool = False,
                             diagnostic_thread: str | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        from tools.trading_sweep import MAX_PURCHASE_WORKERS, SweepStatusLogger
+        from tools.trading_sweep import (MAX_PURCHASE_WORKERS, SweepStatusLogger,
+                                                     detect_price_ladder_warning)
         status_log = SweepStatusLogger(self._sweep_log)
         compare_threads = diagnostic_only and diagnostic_thread is not None
         serial_readonly = diagnostic_only and not compare_threads
@@ -4085,6 +4137,8 @@ class FeatureSession:
         timeout_query_ready_at = 0.0
         attempted_at: dict[tuple[int, int], float] = {}
         rejected_until: dict[int, float] = {}
+        # 价格阶梯预警只暂停触发商品，其他规则继续运行。
+        ladder_paused: set[int] = set()
         purchase_pool = ThreadPoolExecutor(max_workers=MAX_PURCHASE_WORKERS, thread_name_prefix='xyjz-sweep-buy')
         pending_buys: dict[Any, tuple] = {}
         pending_keys: set[tuple] = set()
@@ -4208,7 +4262,9 @@ class FeatureSession:
         sync_faults = queue.SimpleQueue()
         sync_thread = None
         sweep_started = time.monotonic()
-        next_sync = sweep_started + self._sweep_price_sync_interval
+        # 首轮开启前先同步一次动态采购价。
+        next_sync = (sweep_started if self._sweep_sync_requested.is_set()
+                     else sweep_started + self._sweep_price_sync_interval)
         next_periodic_slow = sweep_started + TRADING_SWEEP_SLOW_INTERVAL
         periodic_slow_until = 0.0
         next_slow_query = 0.0
@@ -4399,7 +4455,7 @@ class FeatureSession:
 
         def process_result(index, rule, result, submitted_round):
             if (stop_requested() or query_circuit_open or purchase_fault_at is not None
-                    or remaining[index] == 0 or index in pending_rules):
+                    or remaining[index] == 0 or index in pending_rules or index in ladder_paused):
                 return
             if time.monotonic() < rejected_until.get(index, 0):
                 return
@@ -4417,6 +4473,18 @@ class FeatureSession:
                 plan = plan_item_purchase(preview, config_id=rule['config_id'], name=rule['keyword'],
                     price_limit=rule['price_limit'], remaining=remaining[index],
                     min_available=rule.get('min_available', 1))
+                if not diagnostic_only:
+                    warning = detect_price_ladder_warning(
+                        preview, price_limit=rule['price_limit'])
+                    if warning is not None:
+                        ladder_paused.add(index)
+                        prices_text = '、'.join(str(price) for price in warning['prices'])
+                        self._sweep_log(
+                            f"第 {submitted_round} 轮：{rule['keyword']} 价格阶梯过密，"
+                            f"第一页价格 {prices_text}，中位价 {warning['median']} "
+                            f"接近采购上限 {warning['price_limit']}，本条已暂停，等待人工检查")
+                        self._notify_sweep_ladder_alert(rule, warning)
+                        return
                 if not plan:
                     eligible = sum(int(row.count) for row in preview if int(row.price) <= rule['price_limit'])
                     lowest = min((int(row.price) for row in preview), default=0)
@@ -4481,7 +4549,7 @@ class FeatureSession:
                 status_log.log(('equip', index), '查询成功',
                     f"第 {submitted_round} 轮：查询 {label} 成功（单价≤{rule['price_limit']}）")
 
-        start_message = ("串行诊断已启动：主线程创建请求，上一笔查询完成后再查下一笔；不购买，不同步均价"
+        start_message = ("串行诊断已启动：主线程创建请求，上一笔查询完成后再查下一笔；不购买，不同步采购价"
                          if diagnostic_only else "扫货后台已启动；主线程创建请求，汇总/装备搜索与道具明细分组串行、两组同时等回包，异步购买，仅根据已关联的购买回执扣减采购目标")
         if compare_threads:
             start_message = (f'{diagnostic_label}启动：搜索与明细分组串行，只读；按已保存的商品编号查明细，'
@@ -4541,7 +4609,7 @@ class FeatureSession:
             round_started_at = None
             reason = '交易行购买调用异常' if purchase_fault else f'交易行查询状态异常（{error}）'
             self._sweep_log(f'{reason}，已熔断刷新和下单 {query_circuit_cooldown:g} 秒；'
-                            '暂停自动均价同步，在途回执继续处理，到期后单请求只读探测')
+                            '暂停自动采购价同步，在途回执继续处理，到期后单请求只读探测')
 
         try:
             client = self._trading_client_or_create()
@@ -4559,7 +4627,7 @@ class FeatureSession:
                 except queue.Empty:
                     pass
                 else:
-                    emit_diagnostic('query_error', error=sync_error, kind='自动同步均价')
+                    emit_diagnostic('query_error', error=sync_error, kind='自动同步采购价')
                     if not query_circuit_open:
                         open_query_circuit(sync_error, time.monotonic())
                 # 先处理已知的购买调用故障；正常回执仍在查询结果之后收集。
@@ -4628,7 +4696,7 @@ class FeatureSession:
                                 self._sweep_stop.set()
                                 continue
                             if query_circuit_probe_failures >= TRADING_QUERY_MAX_FAILED_PROBES:
-                                self._sweep_log(f"扫货暂停：交易行连续 {query_circuit_probe_failures} 次单请求恢复失败，最后错误：{exc}；停止刷新和自动均价同步")
+                                self._sweep_log(f"扫货暂停：交易行连续 {query_circuit_probe_failures} 次单请求恢复失败，最后错误：{exc}；停止刷新和自动采购价同步")
                                 self._sweep_stop.set()
                                 continue
                             cooldown = query_circuit_cooldown
@@ -4719,7 +4787,7 @@ class FeatureSession:
                             bid_rules = tuple(self._sweep_rules)
                             remaining.extend(r.get('remaining_count', r['target_count']) for r in bid_rules[len(remaining):])
                         bid_jobs.extend(i for i, r in enumerate(bid_rules)
-                                        if r.get('mode') == '出价' and remaining[i] != 0)
+                                        if r.get('mode') == '出价' and remaining[i] != 0 and not r.get('_awaiting_price'))
                         if bid_jobs:
                             bid_round_active = True
                             bid_round_number += 1
@@ -4768,7 +4836,7 @@ class FeatureSession:
                     delay_text = f'{low:g}' if low == high else f'{low:g}–{high:g}'
                     self._sweep_log(f'周期降频开始，持续 {TRADING_SWEEP_SLOW_DURATION / 60:g} 分钟：'
                         f'两组查询改为单路，每笔及每轮结束后按配置的 {TRADING_SWEEP_SLOW_MULTIPLIER:g} 倍等待'
-                        f'（{delay_text} 秒）；购买照常，自动均价同步延后')
+                        f'（{delay_text} 秒）；购买照常，自动采购价同步延后')
                     emit_diagnostic('periodic_slow_start')
                 if now - diag_last >= 60.0:
                     emit_diagnostic('heartbeat')
@@ -4786,11 +4854,13 @@ class FeatureSession:
                     next_round = next_slow_query if periodic_slow_until else now + round_delay()
                 if sync_thread is not None and not sync_thread.is_alive():
                     sync_thread = None
+                    initial_sync_pending = False
                     continue
                 syncing = sync_thread is not None
                 if (not diagnostic_only and not query_circuit_open and not periodic_slow_until
                         and timeout_backoff.multiplier == 1 and now >= next_sync
                         and not syncing and not pending_queries and not round_jobs):
+                    self._sweep_sync_requested.clear()
                     sync_cancel.clear()
                     sync_thread = threading.Thread(target=self._sync_sweep_averages, args=(sync_cancel,),
                         kwargs={'on_zero_key': sync_faults.put},
@@ -4802,7 +4872,7 @@ class FeatureSession:
                 timeout_slow = timeout_backoff.multiplier > 1
                 single_query = serial_readonly or bool(pressure_level or periodic_slow_until) or query_circuit_open or timeout_slow
                 awaiting_purchases = query_circuit_open and bool(pending_buys)
-                if (not (syncing and single_query) and not awaiting_purchases
+                if (not (syncing and (single_query or initial_sync_pending)) and not awaiting_purchases
                         and not pending_queries and not round_jobs and now >= next_round):
                     round_number += 1
                     self._emit('sweep_round', {'round': round_number})
@@ -4818,7 +4888,10 @@ class FeatureSession:
                         indices = indices[offset:] + indices[:offset]
                     for index in indices:
                         rule = rules[index]
-                        if remaining[index] == 0 or now < rejected_until.get(index, 0):
+                        if rule.get('_awaiting_price') and not query_circuit_open:
+                            continue
+                        if (remaining[index] == 0 or index in ladder_paused
+                                or now < rejected_until.get(index, 0)):
                             continue
                         if rule.get('mode') == '出价' and not (diagnostic_only or query_circuit_open):
                             cached = client.cached_item(config_id=rule['config_id'],
@@ -4840,6 +4913,7 @@ class FeatureSession:
                                 # 同一个商品每轮只查一次，按轮换顺序选择规则。
                                 candidates = [i for i, candidate in enumerate(rules)
                                     if candidate['kind'] == '道具'
+                                    and (query_circuit_open or not candidate.get('_awaiting_price'))
                                     and (diagnostic_only or query_circuit_open or candidate.get('mode') != '出价' or client.cached_item(
                                         config_id=candidate['config_id'], money_type=candidate['money_type'],
                                         name=candidate['keyword']) is None)
@@ -4935,10 +5009,14 @@ class FeatureSession:
                 summary = [f"{diagnostic_label}已结束：共完成 {diag_succeeded} 笔查询，失败 {diag_failed} 笔"]
             elif purchased:
                 summary = [f"本次扫货购买汇总：共 {sum(purchased.values())} 件"]
+                if ladder_paused:
+                    summary.append(f"价格阶梯预警：已暂停 {len(ladder_paused)} 条商品规则")
                 summary.extend(f"购买汇总：{kind} {name} × {count}"
                                for (kind, _config_id, name), count in purchased.items())
             else:
                 summary = ["本次扫货购买汇总：没有确认购买成功的商品"]
+            if not diagnostic_only and ladder_paused and not purchased:
+                summary.append(f"价格阶梯预警：已暂停 {len(ladder_paused)} 条商品规则")
             self._sweep_last_summary = summary
             for line in summary:
                 self._sweep_log(line)
@@ -4952,6 +5030,33 @@ class FeatureSession:
             from tools.trading_sweep import save_rule_progress
             save_rule_progress(self._sweep_progress_path, rule["rule_id"], remaining)
         rule["remaining_count"] = remaining
+
+    def _notify_sweep_ladder_alert(self, rule: dict[str, Any], warning: dict[str, Any]) -> None:
+        """异步发送价格阶梯预警，微信凭证异常不能影响扫货线程。"""
+        name = str(rule.get('keyword') or rule.get('attribute') or '未命名商品')
+        prices_text = '、'.join(str(price) for price in warning.get('prices', ()))
+
+        def send() -> None:
+            try:
+                from tools import clawbot
+                binding = clawbot.load_binding()
+                if not binding.get('notify_enabled', True):
+                    self._sweep_log(f"价格阶梯预警：{name}，微信通知已按设置关闭")
+                    return
+                if not binding.get('alert_on_anomaly', True):
+                    self._sweep_log(f"价格阶梯预警：{name}，微信异常预警已按设置关闭")
+                    return
+                text = clawbot.format_notice(
+                    '扫货预警', role=name, channel='交易行',
+                    fields=(('第一页价格', prices_text),
+                            ('当前采购价', warning.get('price_limit', rule.get('price_limit', '未知')))),
+                    body='价格阶梯过密，利润空间可能不足\n本条已暂停，等待人工检查')
+                clawbot.send_text(text, binding)
+                self._sweep_log(f"价格阶梯预警：{name}，微信通知已发送")
+            except Exception as exc:  # noqa: BLE001
+                self._sweep_log(f"价格阶梯预警：{name}，微信通知失败（{type(exc).__name__}: {exc}）")
+
+        threading.Thread(target=send, name=f"sweep-ladder-alert-{self.pid}", daemon=True).start()
 
     def _sweep_log(self, message: str) -> None:
         self._emit("sweep_log", str(message))
@@ -11029,19 +11134,44 @@ class FeatureSession:
                 page_number += 1
         return None
 
+    def _lookup_resell_reference(
+        self, client: Any, *, config_id: int, money_type: int, name: str,
+        reuse_cache: bool = False,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> tuple[ResellMarketQuote, bool]:
+        """读取明细最低价和低价断层，可复用近期扫货明细。"""
+
+        stop = should_stop or self._stop.is_set
+        rows = None
+        reused = False
+        if reuse_cache:
+            getter = getattr(client, "cached_item_details", None)
+            if callable(getter):
+                rows = getter(config_id=config_id, money_type=money_type,
+                              name=name, max_age=10.0)
+                reused = rows is not None
+        if rows is None:
+            result = client.search_item_details_batch(
+                {(int(config_id), int(money_type)): name},
+                should_stop=stop, raise_managed=True)
+            rows = result.get((int(config_id), int(money_type))) or ()
+        if not rows:
+            raise ValueError(f"当前交易行没有找到 {name} 的有效商品明细")
+        return analyze_resell_market(rows), reused
+
     def _do_query_resell_price(
         self, *, config_id: int, money_type: int, name: str,
     ) -> dict[str, Any]:
         client = self._trading_client_or_create()
-        row = self._lookup_resell_market(
+        quote, _ = self._lookup_resell_reference(
             client, config_id=config_id, money_type=money_type, name=name)
-        if row is None:
-            raise ValueError(f"当前交易行没有找到 {name} 的有效挂单")
         return {
             "config_id": config_id,
             "money_type": money_type,
             "name": name,
-            "lowest_price": int(row.price),
+            "reference_price": quote.lowest_price,
+            "detail_count": quote.detail_count,
+            "low_price_gap": quote.low_price_gap,
         }
 
     def _do_trading_search_all(
@@ -11175,7 +11305,7 @@ class FeatureSession:
             cheapest_text = f"，最低单价 {minimum}" if minimum is not None else ""
             return f"交易行 {scope}，共 {len(listings)} 条{cheapest_text}"
         if name == "转卖现价查询":
-            return f"{result.get('name', '')}：当前最低挂单 {result.get('lowest_price', 0)}"
+            return f"{result.get('name', '')}：明细最低挂单价 {result.get('reference_price', 0)}"
         if name == "读取任务":
             return (
                 f"已接任务 {len(result.get('rows') or [])} 个，"

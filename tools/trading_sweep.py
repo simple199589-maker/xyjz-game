@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import statistics
 import threading
 import uuid
 import time
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 
 
 DEFAULT_SWEEP_LANE_GAP = 0.3
+DEFAULT_SWEEP_PROFIT_RATIO = 80.0
 DEFAULT_SWEEP_PRICE_SYNC_MINUTES = 1.0
 _settings_lock = threading.RLock()
 
@@ -109,9 +113,9 @@ def load_bid_lanes(path: Path) -> int:
 
 def load_sweep_profit_ratio(path: Path) -> str:
     try:
-        ratio = parse_profit_ratio(_load_sweep_options(path).get('profit_ratio', 100))
+        ratio = parse_profit_ratio(_load_sweep_options(path).get('profit_ratio', DEFAULT_SWEEP_PROFIT_RATIO))
     except ValueError:
-        ratio = 100.0
+        ratio = DEFAULT_SWEEP_PROFIT_RATIO
     return format(ratio, '.15g')
 
 
@@ -261,36 +265,118 @@ def rule_profit_ratio(value: Any) -> float | None:
     return parse_profit_ratio(value)
 
 
-def item_sync_price(rule: dict[str, Any], listing: Any, *, default_profit_ratio: Any = 100) -> tuple[int, str]:
-    """Use one aggregate response for manual and automatic price synchronization."""
+@lru_cache(maxsize=1)
+def _item_price_floors() -> dict[int, int]:
+    """ItemConfigData 第 35 字段是挂卖窗口使用的 PriceFloor（万分比）。"""
+    from tools.guaji_items import _decode_records, _resolve_config_dir
+
+    path = _resolve_config_dir() / 'ItemConfigData.bytes'
+    result = {}
+    for record in _decode_records(path):
+        fields = record['ints']
+        if fields.get(1) and 0 < fields.get(35, 0) <= 10000:
+            result[fields[1]] = fields[35]
+    return result
+
+
+def minimum_listing_price(config_id: int, average: int) -> int:
+    """按挂卖窗口的动态指导价取整，不是交易行查询的最低挂单价。"""
+    if not 0 < average <= 0x7fffffff:
+        raise ValueError('未找到匹配商品或有效均价，无法计算挂卖指导价')
+    # 旧版本配置目录可能没有该商品的字段，保持兼容并以均价作为保守底价。
+    factor = _item_price_floors().get(config_id, 10000)
+    return max(1, average * factor // 10000)
+
+
+def item_sync_price(
+    rule: dict[str, Any], listing: Any, *, default_profit_ratio: Any = DEFAULT_SWEEP_PROFIT_RATIO,
+) -> tuple[int, str]:
+    """按当前最低挂单价计算利润比，用游戏挂卖指导价托底。"""
     if rule.get('price_mode') == 'fixed':
         price = int(rule['price_limit'])
         return price, f'固定价格（手填），保持单价上限 {price}，不参与价格同步'
     average = int(getattr(listing, 'average_price', 0) or 0)
-    lowest = int(getattr(listing, 'price', 0) or 0)
-    if not 0 < average <= 0x7fffffff:
-        raise ValueError('未找到匹配商品或有效均价')
+    market_lowest = int(getattr(listing, 'price', 0) or 0)
     override = rule_profit_ratio(rule.get('profit_ratio'))
     ratio = parse_profit_ratio(default_profit_ratio) if override is None else override
-    purchase_ratio = Decimal(100) - Decimal(str(ratio))
+    guide = minimum_listing_price(int(rule['config_id']), average)
+    valid_market_lowest = 0 < market_lowest <= 0x7fffffff
     if ratio == 100:
-        new = average
+        target = guide
+        pricing = '直接按游戏挂卖指导价'
     else:
-        if not 0 < lowest <= 0x7fffffff:
-            raise ValueError('未找到有效最低挂单价，无法按利润比同步')
-        # Profit is the share left over; 70% profit means paying 30% of the lowest price.
-        # Round down the bid, then apply the configured average-price floor.
-        new = max(average, int(Decimal(lowest) * purchase_ratio / 100))
+        if not valid_market_lowest:
+            raise ValueError('未找到有效的当前最低挂单价，无法按利润比同步')
+        purchase_ratio = Decimal(100) - Decimal(str(ratio))
+        candidate = int(Decimal(market_lowest) * purchase_ratio / 100)
+        target = max(guide, candidate)
+        pricing = f'采购比例 {purchase_ratio.normalize():f}%，按最低挂单价算得 {candidate}'
+        if candidate < guide:
+            pricing += '，使用挂卖指导价托底'
     old = int(rule['price_limit'])
-    if new > old:
-        change = f'上调至 {new}（+{new - old}）'
-    elif new < old:
-        change = f'下调至 {new}（{new - old}）'
+    if target > old:
+        change = f'上调至 {target}（+{target - old}）'
+    elif target < old:
+        change = f'下调至 {target}（{target - old}）'
     else:
         change = f'保持 {old}'
     source = '统一设置' if override is None else '单品设置'
-    return new, (f'原价 {old}，均价 {average}，最低挂单价 {lowest if lowest > 0 else "无"}，'
-                 f'利润比 {ratio:g}%，采购比例 {purchase_ratio.normalize():f}%，{change}（{source}）')
+    market_text = str(market_lowest) if valid_market_lowest else '无'
+    return target, (f'原价 {old}，交易行均价 {average}，当前最低挂单价 {market_text}，'
+                    f'挂卖指导价 {guide}，利润比 {ratio:g}%，{pricing}，{change}（{source}）')
+
+
+def detect_price_ladder_warning(
+    rows: Any, *, price_limit: int, page_size: int = 10, min_levels: int = 5,
+) -> dict[str, Any] | None:
+    """识别第一页价格过密且接近采购上限的情况。
+
+    绝对价差会随价格规模增长，因此紧凑度使用一个随价格平方根增长的
+    容差。这样低价的 ``50、54、56、60、70`` 会被拦截，而
+    ``5000、5100、5200、5400`` 不会因为绝对差值较大被误报。存在明显
+    大台阶时直接放行，例如 ``50、54、56、120、500``。
+    """
+    try:
+        limit = int(price_limit)
+        page_size = int(page_size)
+        min_levels = int(min_levels)
+    except (TypeError, ValueError):
+        return None
+    if limit <= 0 or page_size <= 0 or min_levels < 2:
+        return None
+    prices: list[int] = []
+    for row in rows or ():
+        try:
+            raw_price = row.get('price', 0) if isinstance(row, dict) else getattr(row, 'price', 0)
+            price = int(raw_price)
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            prices.append(price)
+    prices = sorted(prices)[:page_size]
+    if len(prices) < min_levels:
+        return None
+    median = float(statistics.median(prices))
+    # 小额商品至少允许 20 金币的自然波动，价格越高允许的跨度按平方根增长。
+    allowed_spread = max(20.0, math.sqrt(max(1.0, median)) * 3.0)
+    spread = float(prices[-1] - prices[0])
+    gaps = [(current - previous) / max(previous, 1)
+            for previous, current in zip(prices, prices[1:])]
+    # 采购价附近才有利润被压平的风险。小额商品给出最低绝对缓冲，
+    # 避免 32 对 50 这类价格因整数档位被误判为完全脱离采购价。
+    proximity_limit = limit + max(20.0, limit * 0.75)
+    if median > proximity_limit or spread > allowed_spread:
+        return None
+    if any(gap >= 0.50 for gap in gaps):
+        return None
+    return {
+        'prices': tuple(prices),
+        'median': int(round(median)),
+        'spread': int(round(spread)),
+        'allowed_spread': int(math.floor(allowed_spread)),
+        'price_limit': limit,
+        'proximity_limit': int(math.floor(proximity_limit)),
+    }
 
 
 def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:

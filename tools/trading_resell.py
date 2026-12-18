@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,16 @@ from typing import Any
 
 _lock = threading.RLock()
 MARKET_TAX_PERCENT = Decimal("10")
+DEFAULT_MIN_LIST_COUNT = 10
+_LOW_PRICE_CLUSTER_MAX_ROWS = 3
+_LOW_PRICE_GAP_PERCENT = 50
+
+
+@dataclass(frozen=True)
+class ResellMarketQuote:
+    lowest_price: int
+    detail_count: int
+    low_price_gap: tuple[int, int] | None = None
 
 
 def parse_positive_int(value: Any, label: str, *, allow_unlimited: bool = False) -> int:
@@ -48,7 +59,8 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
     if price_mode not in ("market", "fixed"):
         raise ValueError("上架价格模式无效")
     target_count = parse_positive_int(raw.get("target_count", -1), "上架数量", allow_unlimited=True)
-    price_ratio = _percentage(raw.get("price_ratio", 100), "最低价比例") if price_mode == "market" else Decimal(100)
+    min_list_count = parse_positive_int(raw.get("min_list_count", DEFAULT_MIN_LIST_COUNT), "起挂数量")
+    price_ratio = _percentage(raw.get("price_ratio", 100), "最低挂单价比例") if price_mode == "market" else Decimal(100)
     fixed_price = parse_positive_int(raw.get("fixed_price", 1), "手动上架价格") if price_mode == "fixed" else 0
     money_type = int(raw.get("money_type", 0) or 0)
     if not 0 <= money_type <= 0x7FFFFFFF:
@@ -85,6 +97,7 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
         "price_mode": price_mode,
         "price_ratio": float(price_ratio),
         "fixed_price": fixed_price,
+        "min_list_count": min_list_count,
         "target_count": target_count,
         "remaining_count": remaining,
         "pending_listing": pending,
@@ -144,13 +157,34 @@ def save_pending_listing(path: Path, rule_id: str, pending: dict[str, Any] | Non
         save_rules(path, rules)
 
 
-def listing_price(rule: dict[str, Any], market_lowest: int | None = None) -> int:
+def analyze_resell_market(rows: Any) -> ResellMarketQuote:
+    """取明细最低价，并检查最便宜的几笔挂单后是否有明显断层。"""
+    prices: list[int] = []
+    for row in rows or ():
+        raw = row.get("price") if isinstance(row, dict) else getattr(row, "price", 0)
+        try:
+            price = int(raw or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if price > 0:
+            prices.append(price)
+    if not prices:
+        raise ValueError("明细中没有有效挂单价格")
+    prices.sort()
+    for index in range(min(_LOW_PRICE_CLUSTER_MAX_ROWS, len(prices) - 1)):
+        lower, upper = prices[index], prices[index + 1]
+        if (upper - lower) * 100 >= lower * _LOW_PRICE_GAP_PERCENT:
+            return ResellMarketQuote(prices[0], len(prices), (lower, upper))
+    return ResellMarketQuote(prices[0], len(prices))
+
+
+def listing_price(rule: dict[str, Any], market_reference: int | None = None) -> int:
     rule = normalize_rule(rule)
     if rule["price_mode"] == "fixed":
         return rule["fixed_price"]
-    if market_lowest is None or int(market_lowest) <= 0:
-        raise ValueError("没有有效的当前最低挂单价")
-    amount = Decimal(int(market_lowest)) * Decimal(str(rule["price_ratio"])) / Decimal(100)
+    if market_reference is None or int(market_reference) <= 0:
+        raise ValueError("没有有效的明细参考价")
+    amount = Decimal(int(market_reference)) * Decimal(str(rule["price_ratio"])) / Decimal(100)
     price = int(amount.to_integral_value(rounding=ROUND_FLOOR))
     if not 1 <= price <= 0x7FFFFFFF:
         raise ValueError("计算出的上架价格无效")
@@ -170,13 +204,14 @@ def profit_preview(*, ask_price: int, cost_price: int, tax_percent: Any = MARKET
             "profit_percent": float(margin) if margin is not None else None}
 
 
-def available_to_list(*, item_count: int, remaining_count: int) -> int:
-    count, remaining = int(item_count), int(remaining_count)
-    if count < 0 or remaining < -1:
-        raise ValueError("背包数量或剩余目标无效")
+def available_to_list(*, item_count: int, remaining_count: int, min_list_count: int = 1) -> int:
+    count, remaining, minimum = int(item_count), int(remaining_count), int(min_list_count)
+    if count < 0 or remaining < -1 or minimum <= 0:
+        raise ValueError("背包数量、剩余目标或起挂数量无效")
     if remaining == 0:
         return 0
-    return count if remaining == -1 else min(count, remaining)
+    quantity = count if remaining == -1 else min(count, remaining)
+    return quantity if quantity >= minimum else 0
 
 
 _SALE_ITEM_RE = re.compile(r"(?<!未)成功出售\s*(.+?)\s*[xX×]\s*(\d+)")

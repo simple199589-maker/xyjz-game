@@ -45,8 +45,10 @@ from tools.trading_bank import QUALITY_NAMES, SORT_TYPES, format_remaining, trad
 from tools.trading_sweep import (load_rules, normalize_rule, save_rules, parse_sweep_interval,
                                  load_sweep_interval, load_sweep_lane_gap, parse_sweep_lane_gap, load_bid_lanes, parse_bid_lanes,
                                  save_sweep_interval, item_sync_price, load_sweep_profit_ratio, parse_profit_ratio,
-                                 load_sweep_price_sync_minutes, parse_sweep_price_sync_minutes)
-from tools.trading_resell import (load_rules as load_resell_rules,
+                                 load_sweep_price_sync_minutes, parse_sweep_price_sync_minutes,
+                                 DEFAULT_SWEEP_PROFIT_RATIO)
+from tools.trading_resell import (DEFAULT_MIN_LIST_COUNT,
+                                  load_rules as load_resell_rules,
                                   normalize_rule as normalize_resell_rule,
                                   save_rules as save_resell_rules,
                                   listing_price as resell_listing_price,
@@ -366,6 +368,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._refresh_trading_resell_window = None
         self._sweep_enabled = False
         self._resell_enabled = False
+        self._delist_running = False
         self._sweep_stopping = False
         self._sweep_diagnostic_only = False
         self._sweep_round = 0
@@ -3184,35 +3187,43 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
         resell_card = ttk.LabelFrame(parent, text="低吸高抛", style="Card.TLabelframe", padding=8)
         resell_card.grid(row=2, column=0, sticky="ew", pady=(0, 6))
-        resell_card.columnconfigure(5, weight=1)
+        resell_card.columnconfigure(4, weight=1)
         self._resell_toggle_btn = ttk.Button(resell_card, text="开启低吸高抛", style="Uniform.TButton",
                                              command=self._toggle_trading_resell)
         self._resell_toggle_btn.grid(row=0, column=0)
-        self._resell_delist_btn = ttk.Button(resell_card, text="下架", style="Uniform.TButton",
-                                             command=self._delist_and_resell_once)
-        self._resell_delist_btn.grid(row=0, column=1, padx=(10, 0))
         self._resell_config_btn = ttk.Button(resell_card, text="转卖配置…", style="Uniform.TButton",
                                              command=self._manage_trading_resell_rules)
-        self._resell_config_btn.grid(row=0, column=2, padx=(10, 0))
+        self._resell_config_btn.grid(row=0, column=1, padx=(10, 0))
         self._resell_status_var = tk.StringVar(value=f"转卖配置：{len(self._resell_rules)} 条")
         ttk.Label(resell_card, textvariable=self._resell_status_var, style="Muted.TLabel").grid(
-            row=0, column=3, sticky="w", padx=(10, 0))
+            row=0, column=2, sticky="w", padx=(10, 0))
         self._resell_progress = ttk.Progressbar(
             resell_card, mode="determinate", maximum=100, length=165,
             style="Task.Horizontal.TProgressbar")
-        self._resell_progress.grid(row=0, column=4, sticky="w", padx=(10, 0))
+        self._resell_progress.grid(row=0, column=3, sticky="w", padx=(10, 0))
         self._resell_history_font = tkfont.Font(
             root=self, font=style.lookup("Muted.TLabel", "font") or "TkDefaultFont")
         self._resell_history_font.configure(underline=True)
         self._resell_history_label = ttk.Label(
             resell_card, text="查看售出记录", font=self._resell_history_font,
             foreground="#1d5b9a", cursor="hand2", takefocus=True)
-        self._resell_history_label.grid(row=0, column=5, sticky="w", padx=(10, 0))
+        self._resell_history_label.grid(row=0, column=4, sticky="w", padx=(10, 0))
         for event in ("<Button-1>", "<Return>", "<space>"):
             self._resell_history_label.bind(event, self._show_trading_resell_history)
         self._resell_summary_var = tk.StringVar(value=self._resell_summary_text())
         ttk.Label(resell_card, textvariable=self._resell_summary_var, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
+            row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
+        common_card = ttk.LabelFrame(parent, text="常用操作", style="Card.TLabelframe", padding=8)
+        common_card.grid(row=3, column=0, sticky="ew")
+        self._common_delist_btn = ttk.Button(
+            common_card, text="全部下架", style="Uniform.TButton", command=self._delist_all_once)
+        self._common_delist_btn.grid(row=0, column=0)
+        self._common_reprice_btn = ttk.Button(
+            common_card, text="批量改价（暂未开放）", style="Uniform.TButton", state="disabled")
+        self._common_reprice_btn.grid(row=0, column=1, padx=(10, 0))
+        ttk.Label(common_card, text="全部下架只回收挂单，不会自动重新上架",
+                  style="Muted.TLabel").grid(row=0, column=2, padx=(12, 0), sticky="w")
 
         self._set_task_progress(self._sweep_progress, self._sweep_rules)
         self._set_task_progress(self._resell_progress, self._resell_rules)
@@ -4548,7 +4559,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         for row, (label, value, hint) in enumerate((
             ("轮询间隔（秒）：", interval_var, "例如 0.5 或 0.5-1（随机）"),
             ("组内串行间隔（秒）：", lane_gap_var, "同组两笔查询之间的等待，两组仍可同时查"),
-            ("统一利润比（%）：", profit_ratio_var, "70% 按最低挂单价的 30%，不低于均价；单品设置优先"),
+            ("统一利润比（%）：", profit_ratio_var, "默认 80%，先按当前最低挂单价的 20% 算，再用挂卖指导价托底。单品优先"),
             ("价格同步间隔（分钟）：", price_sync_minutes_var, "默认 1 分钟，支持小数；价格有变化才写日志"),
             ("出价路数：", bid_lanes_var, "0、1 或无效输入按原顺序排队；2–100 路可同时等回执，同商品排队"),
         )):
@@ -4690,9 +4701,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 widget.grid(row=row_index, column=1, sticky="ew", padx=10, pady=4)
                 field_widgets[key] = (label_widget, widget)
             profit_hint = ttk.Label(editor, text=('默认跟随统一设置；填写百分数可单独设置，选“跟随统一”可恢复。\n'
-                                                  '同步价格：最低挂单价 ×（100% − 利润比），且不低于均价。\n'
-                                                  '例如利润比 70% 按最低挂单价的 30%；100% 按均价。\n'
-                                                  '取整向下；同步会按结果上调或下调单价上限。'),
+                                                  '当前最低挂单价 ×（100% − 利润比），向下取整，再用游戏挂卖指导价托底。\n'
+                                                  '挂卖指导价由交易行均价 × 物品 PriceFloor 比例向下取整得出。\n'
+                                                  '利润比 100% 时直接用游戏挂卖指导价。'),
                                     style='Muted.TLabel', wraplength=390)
             profit_hint.grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=10, pady=4)
             fixed_hint = ttk.Label(editor, text='固定价格只使用上方手填的单价上限；手动和自动价格同步都跳过本条规则。',
@@ -4929,23 +4940,24 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         syncing = [False]
         rows.bind("<<ListboxSelect>>", update_order_buttons)
 
-        def sync_averages() -> None:
+        def sync_purchase_prices() -> None:
             item_rules = [(i, dict(rule)) for i, rule in enumerate(self._sweep_rules)
                           if rule['kind'] == '道具']
             if not item_rules:
-                messagebox.showinfo("同步均价", "没有已选定商品的道具规则。", parent=window)
+                messagebox.showinfo("同步采购价", "没有已选定商品的道具规则。", parent=window)
                 return
             try:
                 default_profit_ratio = (parse_profit_ratio(profit_ratio_var.get())
-                                        if any(rule.get('price_mode') != 'fixed' for _, rule in item_rules) else 100)
+                                        if any(rule.get('price_mode') != 'fixed' for _, rule in item_rules)
+                                        else DEFAULT_SWEEP_PROFIT_RATIO)
             except ValueError as exc:
-                messagebox.showerror('同步均价', str(exc), parent=window)
+                messagebox.showerror('同步采购价', str(exc), parent=window)
                 return
             syncing[0] = True
             update_order_buttons()
             for button in (add_button, edit_button, delete_button, sync_button, close_button):
                 button.configure(state="disabled")
-            sync_button.configure(text="查询均价中…")
+            sync_button.configure(text="查询采购价中…")
             def work() -> None:
                 updates, results = [], []
                 try:
@@ -4963,31 +4975,31 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                             if client is None:
                                 client = self.session._trading_client_or_create()
                             listing = self.session.lookup_sweep_item_aggregate(
-                                client, rule, source='手动同步均价', log_record=False)
+                                client, rule, source='手动同步采购价', log_record=False)
                             new_price, detail = item_sync_price(rule, listing, default_profit_ratio=default_profit_ratio)
                             if new_price != old_price:
-                                log = f"手动同步均价：{name} {detail}；{self.session._sweep_trade_record(listing)}"
+                                log = f"手动同步采购价：{name} {detail}；{self.session._sweep_trade_record(listing)}"
                                 updates.append((index, rule['rule_id'], new_price, log))
                             results.append(f"{name}：{detail}")
                         except Exception as exc:
                             results.append(f"{name}：原价 {old_price}，未同步（{exc}）")
-                            self.session._sweep_log(f"手动同步均价：{name} 未同步（{exc}），保留原价")
+                            self.session._sweep_log(f"手动同步采购价：{name} 未同步（{exc}），保留原价")
                 except Exception as exc:
                     results.extend(f"{rule['keyword'] or '未选商品'}：原价 {rule['price_limit']}，未同步（{exc}）"
                                    for _, rule in item_rules)
-                    self.session._sweep_log(f"手动同步均价：未同步（{exc}），保留原价")
+                    self.session._sweep_log(f"手动同步采购价：未同步（{exc}），保留原价")
                 def finish() -> None:
                     syncing[0] = False
                     for button in (add_button, edit_button, delete_button, sync_button, close_button):
                         button.configure(state="normal")
-                    sync_button.configure(text="同步均价")
+                    sync_button.configure(text="同步采购价")
                     for index, rule_id, new_price, log in updates:
                         if self._sweep_rules[index]['rule_id'] == rule_id:
                             self._sweep_rules[index]['price_limit'] = new_price
                             self.session._sweep_log(log)
                     refresh()
                     result_window = tk.Toplevel(window)
-                    result_window.title("同步均价结果")
+                    result_window.title("同步采购价结果")
                     result_window.transient(window)
                     result_window.withdraw()
                     result_window.geometry("640x320")
@@ -5007,7 +5019,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     result_window.grab_set()
                 self.after(0, finish)
             threading.Thread(target=work, name="sweep-average-sync", daemon=True).start()
-        sync_button = ttk.Button(buttons, text="同步均价", command=sync_averages, state=edit_state)
+        sync_button = ttk.Button(buttons, text="同步采购价", command=sync_purchase_prices, state=edit_state)
         sync_button.pack(side="left", padx=(6, 0))
         def close() -> None:
             if syncing[0]:
@@ -5083,7 +5095,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 f"{'，最少可买数量 ' + str(rule.get('min_available', 1)) if rule['kind'] == '道具' else ''}"
                 for rule in self._sweep_rules
             )
-            if not messagebox.askyesno("开启自动扫货", f"符合条件时会自动提交购买，请核对规则：\n\n{summary}\n\n运行中每 {self._sweep_price_sync_minutes} 分钟同步选择了“利润比同步”的道具价格，统一利润比 {self._sweep_profit_ratio}%，单品单独设置优先；同步结果可能上调或下调价格。固定价格始终使用手填上限。采购数量按购买回执中的实际成交数量扣减。回执超时后可能重试，存在重复购买的可能。\n\n是否开启？", parent=self):
+            if not messagebox.askyesno("开启自动扫货", f"符合条件时会自动提交购买，请核对规则：\n\n{summary}\n\n运行中每 {self._sweep_price_sync_minutes} 分钟同步道具采购价。按当前最低挂单价计算利润比，用游戏挂卖指导价托底，100% 时直接用挂卖指导价。统一利润比 {self._sweep_profit_ratio}%，单品设置优先。固定价格始终使用手填上限。采购数量按购买回执中的实际成交数量扣减。回执超时后可能重试，存在重复购买的可能。\n\n是否开启？", parent=self):
                 return
             try:
                 save_rules(TRADING_SWEEP_SETTINGS_PATH, self._sweep_rules)
@@ -5594,7 +5606,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             "kind": "道具", "name": str(row["name"]).strip(),
             "config_id": int(row.get("config_id") or 0), "money_type": row.get("price_type") or 0,
             "price_mode": "market",
-            "target_count": 1, "price": int(row.get("price") or 0),
+            "target_count": DEFAULT_MIN_LIST_COUNT, "price": int(row.get("price") or 0),
         })
 
     def _manage_trading_resell_rules(self, initial_item: dict[str, Any] | None = None) -> None:
@@ -5612,7 +5624,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Label(
             window,
             text="转卖商品可从交易行道具查询结果右键“添加到低吸高抛”，或在扫货配置选中规则“添加到倒卖”；"
-                 "也可以在这里新增。启动后批量提取在售物品、领取邮件，再按规则上架。"
+                 "也可以在这里新增。启动后批量提取交易行物品、领取邮件，再处理背包内符合规则的可售商品。"
                  "上架结果不明时规则会标记待确认，右键规则可核对后清除。",
             style="Muted.TLabel", wraplength=590,
         ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 5))
@@ -5624,7 +5636,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ratio_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
         ttk.Label(ratio_row, text="统一挂单比例（%）：").pack(side="left")
         ttk.Entry(ratio_row, textvariable=unified_ratio_var, width=8).pack(side="left")
-        ttk.Label(ratio_row, text="按汇总最低价 × 比例；新增规则默认沿用此值",
+        ttk.Label(ratio_row, text="明细最低挂单价 × 比例，新规则默认沿用此值",
                   style="Muted.TLabel").pack(side="left", padx=8)
         apply_ratio_btn = ttk.Button(ratio_row, text="应用到全部规则")
         apply_ratio_btn.pack(side="right")
@@ -5658,40 +5670,37 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 found[f"{name}（编号 {config_id}，已保存）"] = (config_id, name, money_type)
             return found
 
-        def reference_price(rule: dict[str, Any]) -> int:
-            matches = [
-                row for row in self._trading_rows
-                if int(row.get("config_id") or 0) == rule["config_id"]
-                and str(row.get("name") or "").strip() == rule["name"]
-                and int(row.get("price_type") or 0) == rule["money_type"]
-                and int(row.get("price") or 0) > 0
-            ]
-            return min((int(row["price"]) for row in matches), default=0)
+        references: dict[tuple[int, int], dict[str, Any]] = {}
 
         def preview(rule: dict[str, Any]) -> str:
-            try:
-                ref = reference_price(rule)
-                ask = resell_listing_price(rule, ref if rule["price_mode"] == "market" else None)
-                net_after_tax = resell_profit_preview(ask_price=ask, cost_price=0)["net_after_tax"]
-                return f"预估上架 {ask}；税后到手 {net_after_tax}/件。"
-            except (TypeError, ValueError):
-                return "当前没有同商品行情；启动后会现查，或在扫货开启时复用其汇总行情。"
+            detail = references.get((rule['config_id'], rule['money_type']))
+            gap = detail.get('low_price_gap') if detail else None
+            if rule['price_mode'] == 'market':
+                if detail is None:
+                    return "点击“刷新明细”查看最低挂单价和估价。上架时重新校价。"
+                if gap:
+                    return f"低价断层 {gap[0]} → {gap[1]}，自动转卖本轮跳过，下一轮重新查价。"
+                ref = detail['reference_price']
+                label = f"明细最低挂单价 {ref}，预估上架"
+                ask = resell_listing_price(rule, ref)
+            else:
+                label = "手动上架"
+                ask = rule['fixed_price']
+            net = resell_profit_preview(ask_price=ask, cost_price=0)['net_after_tax']
+            text = f"{label} {ask}，税后到手 {net}/件。"
+            if gap:
+                text += f" 明细低价断层 {gap[0]} → {gap[1]}，保留手动填价。"
+            return text
 
         def display(rule: dict[str, Any]) -> str:
             remaining = "不限" if rule["remaining_count"] == -1 else str(rule["remaining_count"])
             target = "不限" if rule["target_count"] == -1 else str(rule["target_count"])
             price_text = (f"手动 {rule['fixed_price']}" if rule["price_mode"] == "fixed"
-                          else f"最低价 {rule['price_ratio']:g}%")
-            try:
-                ref = reference_price(rule)
-                ask = resell_listing_price(rule, ref if rule["price_mode"] == "market" else None)
-                market = f" · 行情 {ref}" if ref > 0 else ""
-                preview_text = f" · 预估上架 {ask}"
-            except (TypeError, ValueError):
-                market, preview_text = "", ""
+                          else f"最低挂单价 × {rule['price_ratio']:g}%")
             pending = " · 待确认上架" if rule.get("pending_listing") else ""
-            return (f"{rule['name']} · {price_text} · 目标 {target} / 剩余 {remaining}"
-                    f"{market}{preview_text}{pending}")
+            return (f"{rule['name']} · {price_text} · 起挂≥{rule['min_list_count']}"
+                    f" · 目标 {target} / 剩余 {remaining}"
+                    f"{pending}")
 
         def refresh(selection: int | None = None) -> None:
             if selection is None and rows.curselection():
@@ -5713,7 +5722,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
         def apply_unified_ratio() -> None:
             if not any(rule.get("price_mode") == "market" for rule in self._resell_rules):
-                messagebox.showinfo("统一挂单比例", "当前没有按最低挂单价定价的规则。", parent=window)
+                messagebox.showinfo("统一挂单比例", "当前没有按最低挂单价比例定价的规则。", parent=window)
                 return
             try:
                 updated = [
@@ -5748,10 +5757,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 editor, value="手动填写" if values.get("price_mode") == "fixed" else "最低挂单价比例")
             ratio_var = tk.StringVar(
                 editor, value=str(values.get("price_ratio", unified_ratio_var.get())))
+            min_list_count_var = tk.StringVar(
+                editor, value=str(values.get("min_list_count", DEFAULT_MIN_LIST_COUNT)))
             fixed_var = tk.StringVar(editor, value=str(values.get("fixed_price", values.get("price", 1))))
-            target_var = tk.StringVar(editor, value=str(values.get("target_count", 1)))
+            target_var = tk.StringVar(editor, value=str(values.get("target_count", DEFAULT_MIN_LIST_COUNT)))
             remaining_var = tk.StringVar(
-                editor, value=str(values.get("remaining_count", values.get("target_count", 1))))
+                editor, value=str(values.get("remaining_count", values.get("target_count", DEFAULT_MIN_LIST_COUNT))))
             preview_var = tk.StringVar()
             fields = (
                 ("转卖商品（交易行查询结果）", ttk.Combobox(
@@ -5761,6 +5772,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     content, textvariable=mode_var, values=("最低挂单价比例", "手动填写"),
                     state="readonly", width=20)),
                 ("最低挂单价比例（%）", ttk.Entry(content, textvariable=ratio_var, width=22)),
+                ("起挂数量（低于不挂）", ttk.Entry(content, textvariable=min_list_count_var, width=22)),
             )
             for index, (label, widget) in enumerate(fields):
                 ttk.Label(content, text=label).grid(row=index, column=0, sticky="w", pady=3)
@@ -5769,18 +5781,21 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             fixed_row = ttk.Frame(content)
             fixed_entry = ttk.Entry(fixed_row, textvariable=fixed_var, width=18)
             fixed_entry.pack(side="left", fill="x", expand=True)
-            sync_btn = ttk.Button(fixed_row, text="刷新", width=6)
-            sync_btn.pack(side="left", padx=(6, 0))
-            fixed_label.grid(row=3, column=0, sticky="w", pady=3)
-            fixed_row.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+            sync_btn = ttk.Button(content, text="刷新明细", width=10)
+            sync_btn.grid(row=2, column=2, padx=(6, 0))
+            fixed_row_index = len(fields)
+            fixed_label.grid(row=fixed_row_index, column=0, sticky="w", pady=3)
+            fixed_row.grid(row=fixed_row_index, column=1, sticky="ew", padx=(10, 0), pady=3)
+            target_row_start = fixed_row_index + 1
             for offset, (label, widget) in enumerate((
                     ("上架目标数量（-1 不限）", ttk.Entry(content, textvariable=target_var, width=22)),
                     ("剩余目标数量（-1 不限）", ttk.Entry(content, textvariable=remaining_var, width=22))),
-                    start=4):
+                    start=target_row_start):
                 ttk.Label(content, text=label).grid(row=offset, column=0, sticky="w", pady=3)
                 widget.grid(row=offset, column=1, sticky="ew", padx=(10, 0), pady=3)
+            preview_row = target_row_start + 2
             ttk.Label(content, textvariable=preview_var, style="Muted.TLabel",
-                      wraplength=430).grid(row=6, column=0, columnspan=2,
+                      wraplength=430).grid(row=preview_row, column=0, columnspan=2,
                                           sticky="w", pady=(7, 3))
 
             def values_for_normalize() -> dict[str, Any]:
@@ -5793,6 +5808,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     "money_type": product[2], "attributes": (),
                     "price_mode": "fixed" if mode_var.get() == "手动填写" else "market",
                     "price_ratio": ratio_var.get(), "fixed_price": fixed_var.get(),
+                    "min_list_count": min_list_count_var.get(),
                     "target_count": target_var.get(),
                     "remaining_count": remaining_var.get(),
                     "pending_listing": (existing or {}).get("pending_listing"),
@@ -5812,6 +5828,16 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     fixed_label.grid_remove()
                     fixed_row.grid_remove()
 
+            def accept_reference(detail: dict[str, Any]) -> None:
+                # 查询期间可能切换商品或定价模式，仅更新仍匹配的输入。
+                product = choices.get(product_var.get())
+                if product != (detail['config_id'], detail['name'], detail['money_type']):
+                    return
+                references[(product[0], product[2])] = detail
+                if mode_var.get() == '手动填写' and detail['fill_fixed'] and not detail.get('low_price_gap'):
+                    fixed_var.set(str(detail['reference_price']))
+                update_preview()
+
             def sync_current_price() -> None:
                 product = choices.get(product_var.get())
                 if product is None:
@@ -5825,7 +5851,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 self._resell_price_query_context = {
                     "editor": editor, "window": window,
                     "config_id": int(config_id), "money_type": int(money_type),
-                    "name": str(name), "fixed_var": fixed_var,
+                    "name": str(name), "accept": accept_reference,
+                    "fill_fixed": mode_var.get() == "手动填写",
                     "sync_button": sync_btn,
                 }
                 sync_btn.config(state="disabled", text="查询中…")
@@ -5834,12 +5861,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         config_id=int(config_id), money_type=int(money_type), name=str(name))
                 except Exception as exc:
                     self._resell_price_query_context = None
-                    sync_btn.config(state="normal", text="刷新")
+                    sync_btn.config(state="normal", text="刷新明细")
                     messagebox.showerror("刷新价格", str(exc), parent=editor)
 
             sync_btn.config(command=sync_current_price)
-            for variable in (product_var, mode_var, ratio_var, fixed_var,
-                             target_var, remaining_var):
+            for variable in (product_var, mode_var, ratio_var, min_list_count_var,
+                             fixed_var, target_var, remaining_var):
                 variable.trace_add("write", update_preview)
             mode_var.trace_add("write", sync_fixed_visibility)
             sync_fixed_visibility()
@@ -5865,7 +5892,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 editor.destroy()
 
             action_row = ttk.Frame(content)
-            action_row.grid(row=len(fields) + 1, column=0, columnspan=2,
+            action_row.grid(row=preview_row + 1, column=0, columnspan=2,
                             sticky="e", pady=(8, 0))
             ttk.Button(action_row, text="取消", command=editor.destroy).pack(side="right")
             ttk.Button(action_row, text="保存", command=commit).pack(side="right", padx=(0, 8))
@@ -5967,11 +5994,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         lines = []
         for rule in self._resell_rules:
-            price = (f"最低挂单价 × {rule['price_ratio']:g}%" if rule["price_mode"] == "market"
+            price = (f"明细最低挂单价 × {rule['price_ratio']:g}%" if rule["price_mode"] == "market"
                      else f"手动单价 {rule['fixed_price']}")
             target = "不限" if rule["target_count"] == -1 else str(rule["target_count"])
             remaining = "不限" if rule["remaining_count"] == -1 else str(rule["remaining_count"])
-            lines.append(f"{rule['kind']} {rule['name']}：{price}，目标 {target}，剩余 {remaining}")
+            lines.append(f"{rule['kind']} {rule['name']}：{price}，起挂≥{rule['min_list_count']}，"
+                         f"目标 {target}，剩余 {remaining}")
         warning = ("启动后会请求批量提取当前交易行挂单，并按每日任务的邮件领取流程收取未领取附件；"
                    "之后只上架配置匹配、且背包变化能确认的物品。上架请求结果不明时会停止并保留待确认记录，不自动重试。\n\n")
         if not messagebox.askyesno("开启低吸高抛", warning + "\n".join(lines) + "\n\n是否开启？", parent=self):
@@ -5984,40 +6012,39 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._set_resell_state(True, "准备中")
 
-    def _delist_and_resell_once(self) -> None:
+    def _delist_all_once(self) -> None:
         if self._resell_enabled:
-            messagebox.showinfo("下架回收", "低吸高抛正在运行，请先关闭后再执行下架。", parent=self)
-            return
-        if self._resell_config_window is not None and self._resell_config_window.winfo_exists():
-            messagebox.showinfo("下架回收", "请先保存并关闭转卖配置，再执行下架。", parent=self)
-            return
-        if not self._resell_rules:
-            messagebox.showerror("下架回收", "请先配置至少一件要转卖的商品。", parent=self)
-            return
-        if any(rule.get("pending_listing") for rule in self._resell_rules):
-            messagebox.showerror("下架回收", "存在结果未确认的上架记录；请先在配置中核对后清除待确认状态。",
-                                 parent=self)
+            messagebox.showinfo("全部下架", "低吸高抛正在运行，请先关闭后再执行全部下架。", parent=self)
             return
         if not messagebox.askyesno(
-                "下架回收并转卖",
-                "将下架交易行中全部在售挂单并回收道具，随后按当前转卖配置执行一次转卖上架。\n\n是否继续？",
+                "全部下架",
+                "将下架并回收交易行中本人全部在售挂单，不会自动重新上架。\n\n是否继续？",
                 parent=self):
             return
         try:
-            save_resell_rules(TRADING_RESELL_SETTINGS_PATH, self._resell_rules)
-            self.session.run_trading_resell_once(self._resell_rules,
-                                                 progress_path=TRADING_RESELL_SETTINGS_PATH)
+            self.session.start_trading_delist_all()
         except Exception as exc:
-            messagebox.showerror("下架回收", str(exc), parent=self)
+            messagebox.showerror("全部下架", str(exc), parent=self)
             return
-        self._set_resell_state(True, "下架中")
+        self._set_delist_state(True)
+
+    def _set_delist_state(self, enabled: bool) -> None:
+        if not hasattr(self, "_common_delist_btn"):
+            return
+        self._delist_running = bool(enabled)
+        self._resell_toggle_btn.config(state="disabled" if enabled else "normal")
+        self._common_delist_btn.config(
+            text="下架中…" if enabled else "全部下架",
+            state="disabled" if enabled or self._resell_enabled else "normal")
 
     def _set_resell_state(self, enabled: bool, text: str = "") -> None:
         self._resell_enabled = enabled
-        self._resell_toggle_btn.config(text="关闭低吸高抛" if enabled else "开启低吸高抛", state="normal")
+        self._resell_toggle_btn.config(text="关闭低吸高抛" if enabled else "开启低吸高抛",
+                                       state="disabled" if self._delist_running else "normal")
         self._resell_config_btn.config(state="disabled" if enabled else "normal")
-        if hasattr(self, "_resell_delist_btn"):
-            self._resell_delist_btn.config(state="disabled" if enabled else "normal")
+        if hasattr(self, "_common_delist_btn"):
+            self._common_delist_btn.config(
+                state="disabled" if enabled or getattr(self, "_delist_running", False) else "normal")
         if enabled:
             label = str(text or "运行中").strip() or "运行中"
             if len(label) > 14:
@@ -6342,6 +6369,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         self._set_sweep_state(bool(payload.get("enabled")))
                     elif kind == "resell_state" and isinstance(payload, dict):
                         self._set_resell_state(bool(payload.get("enabled")), str(payload.get("text") or ""))
+                    elif kind == "delist_state" and isinstance(payload, dict):
+                        self._set_delist_state(bool(payload.get("enabled")))
                     elif kind == "resell_sales" and isinstance(payload, dict):
                         self._resell_sales_stats = payload
                         self._resell_summary_var.set(self._resell_summary_text())
@@ -6842,15 +6871,15 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 self._resell_price_query_context = None
                 editor = context.get("editor")
                 if editor is not None and editor.winfo_exists():
-                    context["sync_button"].config(state="normal", text="刷新")
+                    context["sync_button"].config(state="normal", text="刷新明细")
                     detail = payload.get("detail")
                     if (ok and isinstance(detail, dict)
                             and int(detail.get("config_id") or 0) == context["config_id"]
                             and int(detail.get("money_type") or 0) == context["money_type"]
                             and str(detail.get("name") or "") == context["name"]):
-                        price = int(detail.get("lowest_price") or 0)
+                        price = int(detail.get("reference_price") or 0)
                         if price > 0:
-                            context["fixed_var"].set(str(price))
+                            context["accept"]({**detail, "fill_fixed": context["fill_fixed"]})
                     elif not ok and message:
                         messagebox.showerror("刷新价格", message, parent=editor)
         if action == "交易行购买":
