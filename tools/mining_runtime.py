@@ -24,23 +24,24 @@ def buff_active(expire_time: int, now_ms: int) -> bool:
 def strict_entries(pm, dictionary):
     if not dictionary:
         raise RuntimeError("采集字典不可读取")
-    count = _read_i32(pm, dictionary + 32)
-    if count is None or not 0 <= count <= 4096:
+    header = _read(pm, dictionary + 24, 16)
+    if header is None or len(header) != 16:
+        raise RuntimeError("采集字典头不可读取")
+    array, count = struct.unpack_from('<Qi', header)
+    if not 0 <= count <= 4096:
         raise RuntimeError("采集字典长度不可读取")
-    if count == 0:
-        return []
-    array = _read_ptr(pm, dictionary + 24)
-    length = _read_i64(pm, array + 24) if array else None
-    raw = _read(pm, array + 32, count * 24) if array else None
+    length = _read_i64(pm, array + 24) if array else 0
+    raw = _read(pm, array + 32, count * 24) if count and array else b''
     if length is None or not count <= length <= 4096 or raw is None or len(raw) != count * 24:
         raise RuntimeError("采集字典读取不完整")
     result = []
     for offset in range(0, len(raw), 24):
         if struct.unpack_from("<i", raw, offset)[0] >= 0:
             key, value = struct.unpack_from("<qQ", raw, offset + 8)
-            if value:
-                result.append((key, value))
-    if _read_i32(pm, dictionary + 32) != count or _read_ptr(pm, dictionary + 24) != array:
+            if not value:
+                raise RuntimeError("采集字典存在不可读取的对象")
+            result.append((key, value))
+    if _read(pm, dictionary + 24, 16) != header:
         raise RuntimeError("采集字典读取时变化")
     return result
 
@@ -59,23 +60,39 @@ class MiningReader:
         self.bag_reader = BagReader(pm, bridge)
         self.mineral_items = {cid for cid, name in item_config_names().items() if "矿" in name}
 
-    def component(self, unit, klass):
-        matches = [c for _, c in strict_entries(self.pm, _read_ptr(self.pm, unit + 64))
-                   if _read_ptr(self.pm, c) == klass]
+    def component(self, unit, klass, *, optional=False):
+        tree = _read_ptr(self.pm, unit + 64)
+        entries = strict_entries(self.pm, tree)
+        matches = set()
+        for _, address in entries:
+            component_class = _read_ptr(self.pm, address)
+            if not component_class:
+                raise RuntimeError("采集组件列表读取不完整")
+            if component_class == klass:
+                matches.add(address)
+        if (_read_ptr(self.pm, unit + 64) != tree
+                or strict_entries(self.pm, tree) != entries):
+            raise RuntimeError("采集组件列表读取时变化")
+        if not matches and optional:
+            return 0
         if len(matches) != 1:
             raise RuntimeError("采集组件缺失或不唯一")
-        component = matches[0]
+        component = next(iter(matches))
         if (_read_ptr(self.pm, component + 80) != unit or
                 _read_ptr(self.pm, component + 56) != _read_ptr(self.pm, unit + 56) or
                 _read(self.pm, component + 32, 1) != b"\x00"):
             raise RuntimeError("采集组件已失效")
         return component
 
-    def buff_records(self, unit, scene, *, now_ms=None):
+    def buff_records(self, unit, scene, *, now_ms=None, optional=False):
         if (_read_ptr(self.pm, unit) != self.unit_class or
                 _read_ptr(self.pm, unit + 56) != scene):
             raise RuntimeError("采集单位不属于当前场景")
-        component = self.component(unit, self.buff_component)
+        component = self.component(unit, self.buff_component, optional=optional)
+        # 未加过 Buff 的矿可以没有 UBuffDataComponent。只有完整读取并复核
+        # 组件树后确认缺失才表示没有占用 Buff；读失败仍保持 unknown。
+        if not component:
+            return []
         now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
         result = []
         for _, buff in strict_entries(self.pm, _read_ptr(self.pm, component + 88)):
@@ -95,7 +112,7 @@ class MiningReader:
         return result
 
     def buffs(self, unit, scene):
-        return {record["config_id"] for record in self.buff_records(unit, scene)}
+        return {record["config_id"] for record in self.buff_records(unit, scene, optional=True)}
 
     def hero_state(self, scene, hero):
         if _read_ptr(self.pm, scene + 104) != hero:
@@ -131,17 +148,19 @@ class MiningReader:
 
     def status(self, scene, hero, mine):
         self.last_error = ""
+        checking = "角色采集状态"
         try:
             collecting, target = self.hero_state(scene, hero)
             if not mine:
                 return "missing", collecting
+            checking = "矿物占用状态"
             address = int(str(mine["unit_address"]), 0)
             buffs = self.buffs(address, scene)
             if collecting and target == int(mine["unit_id"]):
                 return "self", True
             return ("other" if ORE_OWNER_BUFF in buffs else "free"), collecting
         except (RuntimeError, ValueError, TypeError, KeyError) as exc:
-            self.last_error = str(exc)
+            self.last_error = f"{checking}：{exc}"
             return "unknown", False
 
     def bag_state(self, scene):
@@ -152,6 +171,7 @@ class MiningReader:
     def start(self, scene, hero, mine, *, may_dispatch=None):
         state, collecting = self.status(scene, hero, mine)
         if state != "free" or collecting:
-            return {"dispatched": False, "occupied": state == "other"}
+            return {"dispatched": False, "occupied": state == "other",
+                    "reason": self.last_error or ("角色正在采集" if collecting else f"矿物状态={state}")}
         return json.loads(self.bridge.mining_action(scene_address=scene,
                           unit_address=int(str(mine["unit_address"]), 0), may_dispatch=may_dispatch))

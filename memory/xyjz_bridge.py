@@ -19,10 +19,10 @@ from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_re
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121708
+BUILD_ID = 2026121901
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
-MINING_BUILD = 2026121401
+MINING_BUILD = 2026121901
 CHAT_SEND_BUILD = 2026121002
 TRADING_MAIN_QUERY_BUILD = 2026120806
 DEAL_ACTION_BUILD = 2026121501
@@ -1649,7 +1649,7 @@ class XyjzBridge:
                       may_dispatch: Callable[[], bool] | None = None) -> str:
         """核实采矿入口或点击指定矿物；派发不代表采集成功。"""
         if self.build_id < MINING_BUILD:
-            raise RuntimeError("野矿需要更新采矿桥接并重启游戏；当前桥不支持挖矿")
+            raise RuntimeError("当前游戏仍使用旧采矿校验，请重启游戏和助手以加载修复版桥接")
         self._require_capability(CAP_DUNGEON_DOOR, "采矿交互")
         scene, unit = int(scene_address), int(unit_address)
         if not 0x10000 <= scene < 0x0000800000000000:

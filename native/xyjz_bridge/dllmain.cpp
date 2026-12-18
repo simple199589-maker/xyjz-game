@@ -7286,25 +7286,37 @@ static bool InvokeChatSend() {
 
 // 只在游戏线程再次检查矿物、距离和归属后走原客户端点击流程。
 // 100022=采集物归属 Buff；100023=角色采集 Buff（20261030 配置）。
-static int MiningBuffState(void* unit, void* component_class, void* buff_class, int32_t wanted) {
+static int MiningBuffState(void* unit, void* component_class, void* buff_class, int32_t wanted,
+                           bool optional_component = false) {
   __try {
     void* dict = *reinterpret_cast<void**>(static_cast<uint8_t*>(unit) + 64);
     if (!dict) return -1;
+    void* tree = dict;
     void* entries = *reinterpret_cast<void**>(static_cast<uint8_t*>(dict) + 24);
     int32_t count = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(dict) + 32);
-    if (!entries || count < 0 || count > 4096 ||
-        static_cast<uint64_t>(count) > *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(entries) + 24)) return -1;
+    if (count < 0 || count > 4096 || (count && (!entries ||
+        static_cast<uint64_t>(count) > *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(entries) + 24)))) return -1;
     void* component = nullptr;
     for (int32_t i = 0; i < count; ++i) {
       auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
       if (*reinterpret_cast<int32_t*>(entry) < 0) continue;
       void* value = *reinterpret_cast<void**>(entry + 16);
-      if (value && ReadObjectClass(value) == component_class) {
-        if (component) return -1;
+      void* klass = value ? ReadObjectClass(value) : nullptr;
+      if (!klass) return -1;
+      if (klass == component_class) {
+        if (component && component != value) return -1;
         component = value;
       }
     }
-    if (!component || *reinterpret_cast<void**>(static_cast<uint8_t*>(component) + 80) != unit ||
+    if (*reinterpret_cast<void**>(static_cast<uint8_t*>(unit) + 64) != tree ||
+        *reinterpret_cast<void**>(static_cast<uint8_t*>(tree) + 24) != entries ||
+        *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(tree) + 32) != count) return -1;
+    // A loaded ore with a readable component tree can have no Buff component
+    // until a buff is added. Absence is different from an unreadable tree.
+    if (!component) return optional_component ? 0 : -1;
+    if (*reinterpret_cast<void**>(static_cast<uint8_t*>(component) + 80) != unit ||
+        *reinterpret_cast<void**>(static_cast<uint8_t*>(component) + 56) !=
+          *reinterpret_cast<void**>(static_cast<uint8_t*>(unit) + 56) ||
         *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(component) + 32)) return -1;
     dict = *reinterpret_cast<void**>(static_cast<uint8_t*>(component) + 88);
     if (!dict) return -1;
@@ -7313,13 +7325,17 @@ static int MiningBuffState(void* unit, void* component_class, void* buff_class, 
     if (count == 0) return 0;
     if (!entries || count < 0 || count > 4096 ||
         static_cast<uint64_t>(count) > *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(entries) + 24)) return -1;
+    const int64_t now_ms = static_cast<int64_t>(TradingUtcFileTime() / 10000ULL) - 11644473600000LL;
     for (int32_t i = 0; i < count; ++i) {
       auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
       if (*reinterpret_cast<int32_t*>(entry) < 0) continue;
       void* buff = *reinterpret_cast<void**>(entry + 16);
       if (!buff || ReadObjectClass(buff) != buff_class) return -1;
       if (!*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(buff) + 32) &&
-          *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(buff) + 88) == wanted) return 1;
+          *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(buff) + 88) == wanted) {
+        const int64_t expires = *reinterpret_cast<int64_t*>(static_cast<uint8_t*>(buff) + 136);
+        if (expires <= 0 || expires > now_ms) return 1;
+      }
     }
     return 0;
   } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
@@ -7347,16 +7363,22 @@ static bool InvokeMining() {
   void* set_data = event_class ? FindMethod(&api, event_class, "SetData", 1) : nullptr;
   void* list_class = set_data ? api.class_from_type(api.method_get_param(set_data, 0)) : nullptr;
   bool ok = scene_class && unit_class && buff_component && buff_class && handler_class && list_class;
+  const char* reason = "mining_entry_unavailable";
   void* hero = nullptr;
   int64_t unit_id = 0;
   int occupied = -1;
+  int collecting = -1;
+  float distance_sq = -1.0f;
   __try {
+    if (ok) reason = "scene_invalid";
     ok = ok && scene && ReadObjectClass(scene) == scene_class;
     if (ok) hero = *reinterpret_cast<void**>(static_cast<uint8_t*>(scene) + 104);
+    if (ok) reason = "hero_invalid_or_dead";
     ok = ok && hero && ReadObjectClass(hero) == unit_class &&
       !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 32) &&
       !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 127);
     if (ok && !probe) {
+      reason = "ore_invalid_or_gone";
       void* config = unit ? *reinterpret_cast<void**>(static_cast<uint8_t*>(unit) + 192) : nullptr;
       ok = unit && ReadObjectClass(unit) == unit_class && config &&
         *reinterpret_cast<void**>(static_cast<uint8_t*>(unit) + 56) == scene &&
@@ -7367,13 +7389,24 @@ static bool InvokeMining() {
         unit_id = *reinterpret_cast<int64_t*>(static_cast<uint8_t*>(unit) + 16);
         float dx = *reinterpret_cast<float*>(static_cast<uint8_t*>(hero) + 160) - *reinterpret_cast<float*>(static_cast<uint8_t*>(unit) + 160);
         float dz = *reinterpret_cast<float*>(static_cast<uint8_t*>(hero) + 168) - *reinterpret_cast<float*>(static_cast<uint8_t*>(unit) + 168);
-        ok = unit_id > 0 && dx * dx + dz * dz <= 16.0f;
-        occupied = MiningBuffState(unit, buff_component, buff_class, 100022);
-        ok = ok && occupied == 0 && MiningBuffState(hero, buff_component, buff_class, 100023) == 0;
+        distance_sq = dx * dx + dz * dz;
+        reason = unit_id <= 0 ? "ore_id_invalid" : "ore_out_of_range";
+        ok = unit_id > 0 && distance_sq <= 16.0f;
+        if (ok) {
+          occupied = MiningBuffState(unit, buff_component, buff_class, 100022, true);
+          reason = occupied < 0 ? "ore_buff_unreadable" : "ore_occupied";
+          ok = occupied == 0;
+        }
+        if (ok) {
+          collecting = MiningBuffState(hero, buff_component, buff_class, 100023);
+          reason = collecting < 0 ? "hero_buff_unreadable" : "hero_already_collecting";
+          ok = collecting == 0;
+        }
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+  } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; reason = "mining_state_unreadable"; }
   if (ok && !probe) {
+    reason = "mining_click_handler_failed";
     void* list = api.object_new(list_class);
     void* event = api.object_new(event_class);
     void* handler = api.object_new(handler_class);
@@ -7390,10 +7423,13 @@ static bool InvokeMining() {
     void* handler_args[] = {event};
     DoorInvoke(&api, FindMethod(&api, handler_class, "Handler", 1), handler, handler_args, &ok);
   }
+  if (ok) reason = probe ? "probe_ok" : "dispatched";
   BridgeDetachThread(api, thread);
-  AppendResponse("{\"available\":%s,\"dispatched\":%s,\"occupied\":%d}",
-                 ok ? "true" : "false", ok && !probe ? "true" : "false", occupied);
-  SetNote(ok ? "mining click/probe complete" : "mining rejected: stale, occupied, out of range or unreadable");
+  // 距离可能因失效对象变成 NaN；只输出有效 JSON 数字。
+  if (!(distance_sq >= 0.0f && distance_sq <= 1.0e12f)) distance_sq = -1.0f;
+  AppendResponse("{\"available\":%s,\"dispatched\":%s,\"occupied\":%d,\"collecting\":%d,\"distance_sq\":%.3f,\"reason\":\"%s\"}",
+                 ok ? "true" : "false", ok && !probe ? "true" : "false", occupied, collecting, distance_sq, reason);
+  SetNote(reason);
   return true; // 明确拒绝也返回结构化结果，不产生重发歧义。
 }
 

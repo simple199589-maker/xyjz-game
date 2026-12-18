@@ -16,6 +16,7 @@ class SessionMiningIO:
         self.reader = MiningReader(host._pm, host._bridge)
         self.run = None
         self.route = None
+        self.motion_active = False
         self.replans = 0
         self.recovery_origin = None
         self.bag_at = 0.0
@@ -110,14 +111,15 @@ class SessionMiningIO:
         return points
 
     def invalidate_route(self):
+        # 丢弃路径缓存不会撤销客户端正在执行的移动；后续暂停/采集仍须停步。
+        self.motion_active = bool(self.route) or getattr(self, "motion_active", False)
         self.route = None
         self.replans = 0
         self.recovery_origin = None
 
     def halt(self, *, force=False):
-        route = self.route
         self.invalidate_route()
-        if (not route and not force) or self.host._stop.is_set():
+        if (not self.motion_active and not force) or self.host._stop.is_set():
             return
         if not force:
             self.allowed()
@@ -128,6 +130,7 @@ class SessionMiningIO:
         from tools.live_pathing import resolve_move_manager
         h._bridge.hero_start_move_by_point(manager_address=resolve_move_manager(h._pm, h._bridge, h._scene_address),
                                            target=h._position, timeout=1.5)
+        self.motion_active = False
 
     def counter(self, frame, now):
         self.allowed()
@@ -152,7 +155,9 @@ class SessionMiningIO:
 
     def start(self, frame, mine):
         self.allowed()
-        return self.reader.start(frame["scene"], frame["hero"], mine, may_dispatch=self.may_dispatch)
+        result = self.reader.start(frame["scene"], frame["hero"], mine, may_dispatch=self.may_dispatch)
+        self.log(f"采矿点击回执：矿物ID={mine['unit_id']}，结果={result}")
+        return result
 
     def switch(self, state, now, line):
         def send(target):
@@ -218,6 +223,7 @@ class SessionMiningIO:
                     if not move_command_accepted(response):
                         self.route = None
                     else:
+                        self.motion_active = True
                         state.update(waypoint=(following[0], following[2]), waypoint_is_corner=corner,
                                      last_position=(player[0], player[2]), progress_at=now)
                         return "moving"
@@ -242,6 +248,7 @@ class SessionMiningIO:
             self.log(f"寻路未推进 {self.replans}/3：{result.get('reason')}，角色={player}，目标={target}")
             return "failed" if self.replans >= 3 else "moving"
         waypoint = result.get("waypoint")
+        self.motion_active = True
         if waypoint:
             self.route = dict(waypoint=(waypoint[0], waypoint[2]),
                               waypoint_is_corner=bool(result.get("waypoint_is_corner")),

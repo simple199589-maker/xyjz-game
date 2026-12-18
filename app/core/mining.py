@@ -350,7 +350,8 @@ class MiningRun:
                     self.collection_ended_at = None
                     response = io.start(frame, mine)
                     if response.get("dispatched") is False:
-                        self.skip(io, "点击前矿物状态已变化，本轮跳过", "occupied" if response.get("occupied") in (True, 1) else None)
+                        reason = response.get("reason") or "点击前矿物状态已变化"
+                        self.skip(io, f"采矿点击未派发：{reason}，本轮跳过", "occupied" if response.get("occupied") in (True, 1) else None)
                     else:
                         self.stage, self.message = "等待采集", "已点击矿物，等待采集状态确认"
         self.publish(io, line)

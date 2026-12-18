@@ -413,52 +413,91 @@ def read_unit_health(pm: Any, unit_address: int) -> tuple[int, int] | None:
     return int(current), int(values.get(PROPERTY_MAX_HP) or 0)
 
 
-_MONSTER_OWNER_COMPONENTS: dict[tuple[Any, int], tuple[int, int]] = {}
+MONSTER_OWNER_COMPONENT_CLASS = "Sining.UMonsterComponent"
 
 
-def read_monster_first_hurt_owner(pm: Any, unit_address: int, unit_id: int) -> str | None:
-    """Read the first-hit owner synchronized by H_M2C_UpdateFirstHurtOwner.
+def resolve_monster_owner_component_class(bridge: Any) -> int:
+    """Resolve the current client class once, without relying on raw class names."""
+    spec = json.loads(bridge.reflect_class(MONSTER_OWNER_COMPONENT_CLASS, timeout=1.0))
+    if f"{spec.get('namespace')}.{spec.get('class')}" != MONSTER_OWNER_COMPONENT_CLASS:
+        return 0
+    return int(str(spec.get("class_address") or "0"), 0)
 
-    Live reflection: UMonsterComponent.Unit +80, OwnerName +96. Empty
-    means unclaimed, None means unreadable. Neither describes current aggro.
+
+def read_monster_first_hurt_owner(
+    pm: Any, unit_address: int, unit_id: int, *, scene: int = 0, component_class: int = 0,
+) -> str | None:
+    """Read 1000083 (H_M2C_UpdateFirstHurtOwner) as applied by the client.
+
+    This is the same OwnerName used by the game's target panel, also initialized
+    from MonsterInfo when a unit enters view. Empty means unclaimed; None means
+    the current owner couldn't be read. This field does not describe aggro.
     """
     import struct
 
-    from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr, read_utf16_string
+    from tools.mail_object_reader import _read, _read_i32, _read_ptr
+    from tools.task_live_reader import _dictionary_entries, il2cpp_class_name
 
     if unit_address < 0x10000 or unit_id <= 0:
         return None
-    key = (pm, unit_address)
-    cached = _MONSTER_OWNER_COMPONENTS.get(key)
-    if cached is None:
-        component = _find_child_component(pm, unit_address, "Sining.UMonsterComponent")
-        if not component or not (class_address := _read_ptr(pm, component)):
+    # Read the current Unit's ID, generation, scene and component table together.
+    # A recycled component can still point at the old Unit address, so a cached
+    # component address is not enough even with a valid Unit back-pointer.
+    identity_address = unit_address + 16
+    identity = _read(pm, identity_address, 56)
+    if identity is None or len(identity) != 56:
+        return None
+    current_id, = struct.unpack_from("<q", identity)
+    current_scene, tree = struct.unpack_from("<QQ", identity, 40)
+    if current_id != unit_id or identity[16] or (scene and scene != current_scene) or not tree:
+        return None
+
+    def read_field(pointer: int) -> str | None:
+        if not pointer:
+            return ""
+        length = _read_i32(pm, pointer + 16)
+        if length == 0:
+            return ""
+        if length is None or not 0 < length <= 256:
             return None
-    else:
-        component, class_address = cached
-    raw = _read(pm, component, 104)
-    if not raw or len(raw) != 104:
-        _MONSTER_OWNER_COMPONENTS.pop(key, None)
+        text = _read(pm, pointer + 20, length * 2)
+        if text is None or len(text) != length * 2:
+            return None
+        try:
+            owner = text.decode("utf-16le").strip()
+        except UnicodeDecodeError:
+            return None
+        return owner if owner and "\ufffd" not in owner and not any(ord(c) < 32 for c in owner) else None
+
+    for _, component in _dictionary_entries(pm, tree):
+        klass = _read_ptr(pm, component)
+        if component_class:
+            if klass != component_class:
+                continue
+        elif il2cpp_class_name(pm, klass) != MONSTER_OWNER_COMPONENT_CLASS:
+            continue
+        raw = _read(pm, component, 104)
+        if raw is None or len(raw) != 104 or raw[32]:
+            return None
+        if struct.unpack_from("<Q", raw)[0] != klass:
+            return None
+        parent, = struct.unpack_from("<Q", raw, 40)
+        if parent != unit_address:
+            return None
+        # The handler can set OwnerName between reading the component and the
+        # string. Retry once on a changed pointer, including the null-to-name case.
+        owner_pointer = struct.unpack_from("<Q", raw, 96)[0]
+        for _ in range(2):
+            owner = read_field(owner_pointer)
+            current = _read(pm, component + 96, 8)
+            if current is None or len(current) != 8:
+                return None
+            pointer, = struct.unpack("<Q", current)
+            if pointer == owner_pointer:
+                return owner if _read(pm, identity_address, 56) == identity else None
+            owner_pointer = pointer
         return None
-    current_class, = struct.unpack_from("<Q", raw)
-    unit, = struct.unpack_from("<Q", raw, 80)
-    if current_class != class_address or unit != unit_address:
-        _MONSTER_OWNER_COMPONENTS.pop(key, None)
-        return None
-    if cached is None:
-        if len(_MONSTER_OWNER_COMPONENTS) >= 1024:
-            _MONSTER_OWNER_COMPONENTS.clear()
-        _MONSTER_OWNER_COMPONENTS[key] = (component, class_address)
-    # Even an empty owner must belong to this very monster (units are pooled).
-    if _read_i64(pm, unit_address + 16) != unit_id:
-        return None
-    owner_ptr, = struct.unpack_from("<Q", raw, 96)
-    if not owner_ptr:
-        return ""
-    owner = read_utf16_string(pm, owner_ptr)
-    if not owner:
-        return "" if _read_i32(pm, owner_ptr + 16) == 0 else None
-    return None if "\ufffd" in owner else owner
+    return None
 
 
 # ── 客户端缓存的出手和移动信息 ────────────────────────────────────

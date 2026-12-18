@@ -365,6 +365,7 @@ class FeatureSession:
         self._task_reflection: str | None = None
         self._flight_reflection: str | None = None
         self._task_layout: Any = None
+        self._farm_owner_component_class = 0
         self._relation_class = 0
         self._scene_address = 0
         self._map_component_address = 0
@@ -5301,6 +5302,12 @@ class FeatureSession:
         self._flight_reflection = bridge.flight_reflect()
         self._task_layout = layout_from_reflection(self._task_reflection)
         try:
+            from tools.live_combat import resolve_monster_owner_component_class
+
+            self._farm_owner_component_class = resolve_monster_owner_component_class(bridge)
+        except Exception:  # 旧桥接仍可通过组件的完整类名读取归属。
+            self._farm_owner_component_class = 0
+        try:
             from tools.live_camera import _camera_layout
 
             self._camera_layout_info = _camera_layout(self._flight_reflection)
@@ -5679,26 +5686,35 @@ class FeatureSession:
             return min(float(value), 3.0)
         return float(value)
 
-    def _farm_first_hurt_skip(self, pm: Any, role: str, row: dict[str, Any],
-                              fields: dict[str, Any], now: float) -> str:
-        """Filter only on a directly read foreign first-hit owner."""
+    def _read_farm_first_hurt_owner(self, pm: Any, fields: dict[str, Any], scene: int) -> str | None:
         from tools.live_combat import read_monster_first_hurt_owner
 
         if fields.get("_lost_observation"):
-            return ""
+            return None
         try:
-            unit_id = int(fields.get("unit_id") or 0)
-            address = int(str(fields.get("unit_address") or "0"), 0)
-            owner = read_monster_first_hurt_owner(pm, address, unit_id)
+            return read_monster_first_hurt_owner(
+                pm, int(str(fields.get("unit_address") or "0"), 0),
+                int(fields.get("unit_id") or 0), scene=scene,
+                component_class=self._farm_owner_component_class,
+            )
         except Exception:  # noqa: BLE001 — 没读到归属就照常选怪
-            return ""
+            return None
+
+    def _farm_first_hurt_skip(self, pm: Any, role: str, row: dict[str, Any],
+                             fields: dict[str, Any], now: float, scene: int) -> str:
+        owner = self._read_farm_first_hurt_owner(pm, fields, scene)
+        return self._farm_foreign_first_hurt(role, row, int(fields.get("unit_id") or 0), owner, now)
+
+    def _farm_foreign_first_hurt(self, role: str, row: dict[str, Any], unit_id: int,
+                                owner: str | None, now: float) -> str:
         if not owner or (role and "\ufffd" not in role and owner == role):
             return ""
         if now >= self._farm_first_hurt_log_at:
             self._farm_first_hurt_log_at = now + 3.0
-            self._log("挂机", f"跳过 {row.get('name') or '怪物'}：首伤归属 {owner}")
+            self._log("挂机", f"跳过 {row.get('name') or '怪物'}（ID {unit_id}）：首伤归属 {owner}")
             self._combat_event("farm_first_hurt_owner_skip", target_id=unit_id,
-                               target_name=row.get("name"), owner=owner)
+                               target_name=row.get("name"), owner=owner,
+                               source="UMonsterComponent.OwnerName")
         return owner
 
     def _farm_release_foreign_target(self, bridge: Any, scene: int, unit_id: int) -> None:
@@ -5782,7 +5798,7 @@ class FeatureSession:
                     # 偏离去簇路线太远：不为了路边怪横向拐过去再掉头回来。
                     continue
             if best is None or distance < best[2]:
-                if not elite and self._farm_first_hurt_skip(pm, role, row, fields, now):
+                if not elite and self._farm_first_hurt_skip(pm, role, row, fields, now, scene):
                     continue
                 best = (float(position[0]), float(position[2]), float(distance))
                 best_meta = (
@@ -8286,10 +8302,6 @@ class FeatureSession:
             unit_distance,
         )
         from tools.mail_object_reader import _read_ptr
-        def select_and_attack(*args: Any, **kwargs: Any) -> Any:
-            if dungeon is not None:
-                return _select_and_attack(*args, **kwargs)
-            return self._farm_action(_select_and_attack, *args, **kwargs)
         if snapshot is None:
             snapshot = self._read_farm_snapshot()
         if snapshot is None:
@@ -8520,7 +8532,8 @@ class FeatureSession:
             elite = dungeon is None and unit_id in elite_unit_ids
             current_target = bool(unit_id and unit_id == self._auto_farm_last_target)
             if (check_first_hurt and not elite and current_target
-                    and (owner := self._farm_first_hurt_skip(pm, role, row, fields, now))):
+                    and (owner := self._farm_first_hurt_skip(
+                        pm, role, row, fields, now, snapshot.scene_address))):
                 blocked.append((distance, monster_name, f"首伤归属 {owner}"))
                 release_foreign_target = unit_id
                 continue
@@ -8583,7 +8596,8 @@ class FeatureSession:
                     continue
             # 普通打怪才限制首伤；抢尾刀允许打别人的怪，精英和 Boss 允许共斗。
             if (check_first_hurt and not elite and not current_target
-                    and (owner := self._farm_first_hurt_skip(pm, role, row, fields, now))):
+                    and (owner := self._farm_first_hurt_skip(
+                        pm, role, row, fields, now, snapshot.scene_address))):
                 blocked.append((distance, monster_name, f"首伤归属 {owner}"))
                 continue
             if claim_active and is_guaji:
@@ -9123,23 +9137,32 @@ class FeatureSession:
         ):
             # 同一目标按攻击间隔出手，避免每次 tick 重新选中把攻击动作打断。
             return
-        if (check_first_hurt and unit_id not in elite_unit_ids
-                and self._farm_first_hurt_skip(pm, role, row, fields, time.monotonic())):
-            # 从选怪到出手之间，服务器可能刚同步了别人的首伤归属。
-            self._farm_release_foreign_target(bridge, snapshot.scene_address, unit_id)
-            return
-        try:
-            result = select_and_attack(
-                pm,
-                bridge,
-                snapshot.scene_address,
-                hero,
-                unit_address,
-                distance=distance,
-                range_value=range_value,
-                range_label=range_label,
+        first_hurt_note = ""
+        first_hurt_read: dict[str, Any] | None = None
+
+        def dispatch_attack() -> Any:
+            nonlocal first_hurt_note, first_hurt_read
+            if check_first_hurt and unit_id not in elite_unit_ids:
+                # 在拿到躲避动作锁之后再读。选怪或下马等待期间，游戏可能
+                # 刚将首伤归属消息应用到这只怪的组件。
+                owner = self._read_farm_first_hurt_owner(pm, fields, snapshot.scene_address)
+                foreign = self._farm_foreign_first_hurt(role, row, unit_id, owner, time.monotonic())
+                first_hurt_note = "未读到" if owner is None else (owner or "无人归属")
+                first_hurt_read = {"status": "unreadable" if owner is None else ("owned" if owner else "unclaimed"),
+                                   "owner": owner, "source": "UMonsterComponent.OwnerName"}
+                if foreign:
+                    return None
+            return _select_and_attack(
+                pm, bridge, snapshot.scene_address, hero, unit_address,
+                distance=distance, range_value=range_value, range_label=range_label,
                 force_attack=dungeon is not None,
             )
+
+        try:
+            result = dispatch_attack() if dungeon is not None else self._farm_action(dispatch_attack)
+            if result is None:
+                self._farm_release_foreign_target(bridge, snapshot.scene_address, unit_id)
+                return None
         except _FarmDodgePriority:
             raise
         except Exception as exc:  # noqa: BLE001 — 单次选中/攻击失败不能拖住整个挂机循环。
@@ -9166,7 +9189,7 @@ class FeatureSession:
             self._log("性能", f"选中/攻击客户端耗时 {command_cost:.2f}s")
         self._combat_event("attack", target_id=unit_id, target_name=str(row["name"]),
                            target_position=fields.get("position"), distance=distance,
-                           attack_range=range_value, result=result)
+                           attack_range=range_value, result=result, first_hurt=first_hurt_read)
         if unit_id != self._auto_farm_last_target:
             self._auto_farm_last_target = unit_id
             self._auto_farm_last_unit = unit_address
@@ -9181,7 +9204,8 @@ class FeatureSession:
             self._log(
                 "挂机",
                 f"{row['name']} 距离 {distance:.1f}m"
-                f"（范围 {range_value:.1f}m {range_label}）{health_note}{target_note}",
+                f"（范围 {range_value:.1f}m {range_label}）{health_note}{target_note}"
+                + (f"，首伤归属：{first_hurt_note}（ID {unit_id}）" if first_hurt_note else ""),
             )
         elif self._auto_farm_counter % 10 == 0:
             target_note = "" if result.get("target_ok") else "，TargetUnit 回读失败"
