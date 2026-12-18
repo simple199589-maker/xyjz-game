@@ -29,6 +29,7 @@ from app.core.logging import disk_log, disk_log_exception, disk_operation_log
 from app.core.npc_data import NpcCatalog, load_npc_catalog
 from app.core.preset_points import PresetPoint, find_preset, load_preset_points
 from app.core.session import (
+    FARM_HEAL_DEFAULT_THRESHOLD,
     HEIGHT_MAX,
     HEIGHT_MIN,
     SPEED_MAX,
@@ -51,6 +52,7 @@ from tools.trading_resell import (DEFAULT_MIN_LIST_COUNT,
                                   load_rules as load_resell_rules,
                                   normalize_rule as normalize_resell_rule,
                                   save_rules as save_resell_rules,
+                                  save_pending_listing as save_resell_pending_listing,
                                   listing_price as resell_listing_price,
                                   profit_preview as resell_profit_preview)
 from common.paths import local_root
@@ -139,11 +141,14 @@ def _load_farm_settings() -> dict[str, Any]:
         "auto_meditate": False,
         "last_hit": False,
         "meditation_threshold": 65.0,
+        "auto_heal": False,
+        "heal_threshold": FARM_HEAL_DEFAULT_THRESHOLD,
         "place_delay": 60.0,
         "place_keep": 0,
         "reuse_existing": True,
         "wander": False,
         "line_auto": False,
+        "death_line_switch": True,
         "line_interval_min": 120.0,
         "counter_attack": False,
         "counter_hits": 2,
@@ -192,6 +197,12 @@ def _load_farm_settings() -> dict[str, Any]:
             line_interval_min = 120.0
     except (TypeError, ValueError):
         line_interval_min = 120.0
+    try:
+        heal_threshold = float(data.get("heal_threshold", FARM_HEAL_DEFAULT_THRESHOLD))
+    except (ValueError, TypeError):
+        heal_threshold = FARM_HEAL_DEFAULT_THRESHOLD
+    if not math.isfinite(heal_threshold) or not 1 <= heal_threshold <= 99:
+        heal_threshold = FARM_HEAL_DEFAULT_THRESHOLD
     return {
         "name_filter": str(data.get("name_filter") or "").strip()[:200],
         "elite_mode": mode,
@@ -202,11 +213,14 @@ def _load_farm_settings() -> dict[str, Any]:
         "auto_meditate": bool(data.get("auto_meditate", False)),
         "last_hit": bool(data.get("last_hit", False)),
         "meditation_threshold": meditation_threshold,
+        "auto_heal": bool(data.get("auto_heal", False)),
+        "heal_threshold": heal_threshold,
         "place_delay": min(300.0, max(0.0, place_delay)),
         "place_keep": min(10, max(0, place_keep)),
         "reuse_existing": bool(data.get("reuse_existing", True)),
         "wander": bool(data.get("wander", False)),
         "line_auto": bool(data.get("line_auto", False)),
+        "death_line_switch": bool(data.get("death_line_switch", True)),
         "line_interval_min": line_interval_min,
         "counter_attack": bool(data.get("counter_attack", False)),
         "counter_hits": min(5, max(1, int(float(data.get("counter_hits", 2) or 2)))),
@@ -225,18 +239,21 @@ def _save_farm_settings(
     auto_meditate: bool = False,
     last_hit: bool = False,
     meditation_threshold: float = 65.0,
+    auto_heal: bool = False,
+    heal_threshold: float = FARM_HEAL_DEFAULT_THRESHOLD,
     place_delay: float = 60.0,
     place_keep: int = 0,
     reuse_existing: bool = True,
     wander: bool = False,
     line_auto: bool = False,
+    death_line_switch: bool | None = None,
     line_interval_min: float = 120.0,
     counter_attack: bool | None = None,
     counter_hits: int | None = None,
     loot_drops: bool | None = None,
 ) -> None:
     """原子写入挂机设置，避免进程退出后丢失。"""
-    if counter_attack is None or counter_hits is None or loot_drops is None:
+    if counter_attack is None or counter_hits is None or loot_drops is None or death_line_switch is None:
         # 别的卡片保存时没带这些设置：保留文件里的值，别被重置。
         existing = _load_farm_settings()
         if counter_attack is None:
@@ -245,6 +262,8 @@ def _save_farm_settings(
             counter_hits = existing["counter_hits"]
         if loot_drops is None:
             loot_drops = existing["loot_drops"]
+        if death_line_switch is None:
+            death_line_switch = existing["death_line_switch"]
     payload = {
         "name_filter": str(name or "").strip()[:200],
         "elite_mode": str(elite_mode or "ignore"),
@@ -255,11 +274,14 @@ def _save_farm_settings(
         "auto_meditate": bool(auto_meditate),
         "last_hit": bool(last_hit),
         "meditation_threshold": float(meditation_threshold),
+        "auto_heal": bool(auto_heal),
+        "heal_threshold": float(heal_threshold),
         "place_delay": round(float(place_delay or 0.0), 1),
         "place_keep": int(place_keep or 0),
         "reuse_existing": bool(reuse_existing),
         "wander": bool(wander),
         "line_auto": bool(line_auto),
+        "death_line_switch": bool(death_line_switch),
         "line_interval_min": round(float(line_interval_min or 120.0), 1),
         "counter_attack": bool(counter_attack),
         "counter_hits": min(5, max(1, int(counter_hits or 2))),
@@ -446,6 +468,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self._range_farm_auto_pending = False
         self._wander_var = tk.BooleanVar(value=bool(farm_settings["wander"]))
         self._line_auto_var = tk.BooleanVar(value=bool(farm_settings["line_auto"]))
+        self._farm_death_line_switch_var = tk.BooleanVar(value=farm_settings["death_line_switch"])
+        self.session.set_farm_death_line_switch(self._farm_death_line_switch_var.get())
         self._line_interval_var = tk.StringVar(
             value=f"{farm_settings['line_interval_min']:g}")
         self._farm_meditate_var = tk.BooleanVar(value=bool(farm_settings["auto_meditate"]))
@@ -460,6 +484,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         setter = getattr(self.session, "set_farm_meditation_threshold", None)
         if callable(setter):
             setter(farm_settings["meditation_threshold"])
+        self._farm_heal_var = tk.BooleanVar(value=farm_settings["auto_heal"])
+        self._farm_heal_threshold_var = tk.StringVar(value=f"{farm_settings['heal_threshold']:g}")
+        self.session.set_farm_heal(farm_settings["auto_heal"], farm_settings["heal_threshold"])
         self._guaji_place_var = tk.BooleanVar(value=bool(farm_settings["auto_place"]))
         self._guaji_place_delay_var = tk.StringVar(
             value=f"{farm_settings['place_delay']:g}"
@@ -2650,6 +2677,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             auto_meditate=existing["auto_meditate"],
             last_hit=existing["last_hit"],
             meditation_threshold=existing["meditation_threshold"],
+            auto_heal=existing["auto_heal"],
+            heal_threshold=existing["heal_threshold"],
             place_delay=existing["place_delay"],
             place_keep=existing["place_keep"],
             reuse_existing=existing["reuse_existing"],
@@ -2673,6 +2702,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             auto_meditate=existing["auto_meditate"],
             last_hit=existing["last_hit"],
             meditation_threshold=existing["meditation_threshold"],
+            auto_heal=existing["auto_heal"],
+            heal_threshold=existing["heal_threshold"],
             place_delay=existing["place_delay"],
             place_keep=existing["place_keep"],
             reuse_existing=existing["reuse_existing"],
@@ -3813,6 +3844,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Label(left, text="选“攻击+躲技能”额外打范围内精英；心镜怪仍按名称筛选", style="Muted.TLabel",
                   wraplength=320).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
+        ttk.Checkbutton(left, text="死亡切线（同线连续死亡 2 次）",
+                        variable=self._farm_death_line_switch_var,
+                        command=self._apply_farm_death_line_switch).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
         ttk.Checkbutton(right, text="打坐回血", variable=self._farm_meditate_var,
                         command=self._toggle_farm_meditation).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         threshold_row = ttk.Frame(right)
@@ -3824,10 +3860,20 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ttk.Label(threshold_row, text="% 时打坐").pack(side="left")
         threshold_entry.bind("<FocusOut>", lambda _event: self._apply_farm_meditation_threshold())
         threshold_entry.bind("<Return>", lambda _event: self._apply_farm_meditation_threshold())
+        heal_row = ttk.Frame(right)
+        heal_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(heal_row, text="生命低于", variable=self._farm_heal_var,
+                        command=self._apply_farm_heal).pack(side="left")
+        heal_entry = ttk.Entry(heal_row, textvariable=self._farm_heal_threshold_var,
+                               width=5, style="Uniform.TEntry")
+        heal_entry.pack(side="left", padx=(6, 2))
+        ttk.Label(heal_row, text="% 时释放一气吞元功").pack(side="left")
+        heal_entry.bind("<FocusOut>", lambda _event: self._apply_farm_heal())
+        heal_entry.bind("<Return>", lambda _event: self._apply_farm_heal())
         ttk.Checkbutton(right, text="自动放心镜", variable=self._guaji_place_var,
-                        command=self._toggle_guaji_place).grid(row=2, column=0, columnspan=2, sticky="w", pady=2)
+                        command=self._toggle_guaji_place).grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
         self._guaji_place_row = ttk.Frame(right)
-        self._guaji_place_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
+        self._guaji_place_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
         place_row = self._guaji_place_row
         ttk.Label(place_row, text="消失后延迟(秒)").pack(side="left")
         place_delay_entry = ttk.Entry(place_row, textvariable=self._guaji_place_delay_var, width=5, style="Uniform.TEntry")
@@ -3839,11 +3885,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         place_keep_entry.bind("<FocusOut>", lambda _event: self._apply_guaji_place())
         self._guaji_reuse_check = ttk.Checkbutton(right, text="复用场上正在打的怪",
                                                    variable=self._guaji_reuse_var, command=self._apply_guaji_place)
-        self._guaji_reuse_check.grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+        self._guaji_reuse_check.grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
         ttk.Button(right, text="复活、修理、锁定与出售设置", command=self._open_maintenance_settings).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Label(right, textvariable=self._maintenance_status, style="Muted.TLabel", wraplength=320).grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=(2, 0))
+            row=7, column=0, columnspan=2, sticky="w", pady=(2, 0))
         self._sync_guaji_place_ui()
 
     def _add_selected_farm_name(self) -> None:
@@ -4085,11 +4131,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             auto_meditate=bool(self._farm_meditate_var.get()),
             last_hit=bool(self._farm_last_hit_var.get()),
             meditation_threshold=self.session._farm_meditation_threshold,
+            auto_heal=bool(self._farm_heal_var.get()),
+            heal_threshold=self.session._farm_heal_threshold,
             place_delay=place_delay,
             place_keep=place_keep,
             reuse_existing=bool(self._guaji_reuse_var.get()),
             wander=bool(self._wander_var.get()),
             line_auto=bool(self._line_auto_var.get()),
+            death_line_switch=self._farm_death_line_switch_var.get(),
             line_interval_min=line_interval_min,
         )
 
@@ -4125,6 +4174,10 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._save_farm_current()
 
+    def _apply_farm_death_line_switch(self) -> None:
+        self.session.set_farm_death_line_switch(self._farm_death_line_switch_var.get())
+        self._save_farm_current()
+
     def _apply_farm_line_auto(self) -> None:
         try:
             minutes = float(str(self._line_interval_var.get() or "120").strip())
@@ -4141,6 +4194,18 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("范围挂机", str(exc))
             return
+        self._save_farm_current()
+
+    def _apply_farm_heal(self) -> None:
+        try:
+            threshold = float(self._farm_heal_threshold_var.get().strip())
+            self.session.set_farm_heal(self._farm_heal_var.get(), threshold)
+        except (ValueError, TypeError):
+            self._farm_heal_var.set(self.session._farm_heal_enabled)
+            self._farm_heal_threshold_var.set(f"{self.session._farm_heal_threshold:g}")
+            messagebox.showerror("挂机", "一气吞元功的血量阈值请输入 1 到 99 之间的百分比")
+            return
+        self._farm_heal_threshold_var.set(f"{threshold:g}")
         self._save_farm_current()
 
     def _apply_farm_meditation_threshold(self) -> None:
@@ -5068,6 +5133,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             refresh(target)
 
         def add_selected_to_resell() -> None:
+            if self._resell_enabled:
+                messagebox.showinfo("添加到倒卖", "请先停止低吸高抛，再修改转卖配置。", parent=window)
+                return
             selected = rows.curselection()
             if not selected:
                 messagebox.showinfo("添加到倒卖", "请先选中要添加的扫货规则。", parent=window)
@@ -5951,6 +6019,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         })
 
     def _manage_trading_resell_rules(self, initial_item: dict[str, Any] | None = None) -> None:
+        if self._resell_enabled:
+            messagebox.showinfo("低吸高抛配置", "请先停止低吸高抛，再修改转卖配置。", parent=self)
+            return
         if self._resell_config_window is not None and self._resell_config_window.winfo_exists():
             self._resell_config_window.lift()
             return
@@ -6273,8 +6344,15 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                     "请先在游戏中确认该物品是否已上架。清除后若实际上架失败，规则可能下一次再次提交。"
                     "\n\n已完成核对并清除待确认状态？", parent=window):
                 return
-            self._resell_rules[index]["pending_listing"] = None
-            save_current()
+            rule = self._resell_rules[index]
+            try:
+                save_resell_pending_listing(TRADING_RESELL_SETTINGS_PATH, rule["rule_id"], None)
+            except (OSError, RuntimeError, ValueError) as exc:
+                messagebox.showerror("核对上架结果", f"未能清除待确认记录：{exc}", parent=window)
+                return
+            rule["pending_listing"] = None
+            self._resell_summary_var.set(self._resell_summary_text())
+            refresh(index)
 
         context_menu = tk.Menu(window, tearoff=False)
         context_menu.add_command(label="核对后清除待确认", command=clear_pending)

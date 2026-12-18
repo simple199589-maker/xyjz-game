@@ -413,12 +413,57 @@ def read_unit_health(pm: Any, unit_address: int) -> tuple[int, int] | None:
     return int(current), int(values.get(PROPERTY_MAX_HP) or 0)
 
 
-# ── 怪物仇恨目标（客户端缓存）────────────────────────────────────
-# ``UMonsterComponent`` 只有 ``OwnerName``（野怪为空），没有仇恨字段；
-# 但单位身上有 ``USkillComponent.CacheSkillStartMessage``（最近一次
-# ``H_M2C_SkillStart``，含 AttackerId/TargetId）和
-# ``UMoveDataComponent.MoveTargetPoint``（正在走向哪），据此可以判断
-# 这只怪现在在打谁、正朝谁走。
+_MONSTER_OWNER_COMPONENTS: dict[tuple[Any, int], tuple[int, int]] = {}
+
+
+def read_monster_first_hurt_owner(pm: Any, unit_address: int, unit_id: int) -> str | None:
+    """Read the first-hit owner synchronized by H_M2C_UpdateFirstHurtOwner.
+
+    Live reflection: UMonsterComponent.Unit +80, OwnerName +96. Empty
+    means unclaimed, None means unreadable. Neither describes current aggro.
+    """
+    import struct
+
+    from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr, read_utf16_string
+
+    if unit_address < 0x10000 or unit_id <= 0:
+        return None
+    key = (pm, unit_address)
+    cached = _MONSTER_OWNER_COMPONENTS.get(key)
+    if cached is None:
+        component = _find_child_component(pm, unit_address, "Sining.UMonsterComponent")
+        if not component or not (class_address := _read_ptr(pm, component)):
+            return None
+    else:
+        component, class_address = cached
+    raw = _read(pm, component, 104)
+    if not raw or len(raw) != 104:
+        _MONSTER_OWNER_COMPONENTS.pop(key, None)
+        return None
+    current_class, = struct.unpack_from("<Q", raw)
+    unit, = struct.unpack_from("<Q", raw, 80)
+    if current_class != class_address or unit != unit_address:
+        _MONSTER_OWNER_COMPONENTS.pop(key, None)
+        return None
+    if cached is None:
+        if len(_MONSTER_OWNER_COMPONENTS) >= 1024:
+            _MONSTER_OWNER_COMPONENTS.clear()
+        _MONSTER_OWNER_COMPONENTS[key] = (component, class_address)
+    # Even an empty owner must belong to this very monster (units are pooled).
+    if _read_i64(pm, unit_address + 16) != unit_id:
+        return None
+    owner_ptr, = struct.unpack_from("<Q", raw, 96)
+    if not owner_ptr:
+        return ""
+    owner = read_utf16_string(pm, owner_ptr)
+    if not owner:
+        return "" if _read_i32(pm, owner_ptr + 16) == 0 else None
+    return None if "\ufffd" in owner else owner
+
+
+# ── 客户端缓存的出手和移动信息 ────────────────────────────────────
+# CacheSkillStartMessage 只描述一次施法；MoveTargetPoint 只是坐标。
+# 两者都不代表怪物当前仇恨。UMonsterComponent.OwnerName 是首伤归属。
 SKILL_COMPONENT_CLASS = "Sining.USkillComponent"
 MOVE_DATA_COMPONENT_CLASS = "Sining.UMoveDataComponent"
 _SKILL_MESSAGE_OFFSET = 88          # USkillComponent.CacheSkillStartMessage
@@ -430,7 +475,7 @@ _MOVE_STATE_OFFSET = 116             # UMoveDataComponent.IsMoveState
 
 
 def read_monster_threat(pm: Any, unit_address: int) -> dict[str, Any]:
-    """读怪物的仇恨线索：最近一次技能的攻击者/目标 + 当前移动目标点。
+    """读单位最近一次技能的攻击者/目标及移动目标点，供识别直接出手。
 
     返回 ``{"skill_message": 消息地址, "rpc_id": 出手序号, "attacker_id": int,
     "target_id": int, "move_target": (x, z), "moving": bool}``；读不到的字段不出现。

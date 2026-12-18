@@ -3223,7 +3223,9 @@ static void* RollSceneComponent(void* scene, void* klass) {
   return found;
 }
 
-static bool InvokeDodgeRoll() {
+static bool InvokeEquippedSkill(bool healing) {
+  const int32_t first_id = healing ? 11510101 : 11700501;
+  int32_t skill_type = healing ? 4 : 5;
   ClearResponse();
   Il2CppApi api{};
   if (!g_shared || !LoadIl2Cpp(&api)) return false;
@@ -3244,29 +3246,31 @@ static bool InvokeDodgeRoll() {
   void* martial = ok ? RollSceneComponent(scene, martial_class) : nullptr;
   void* entries = nullptr;
   int32_t count = 0;
-  ok = ok && martial && RollDictionary(RollPtr(martial, 96), &entries, &count);
-  void* roll = nullptr;
+  // 气功位在 ShortcutBarCategory；翻滚是 JHJLShortcutBar 的江湖伎俩。
+  ok = ok && martial && RollDictionary(RollPtr(martial, healing ? 88 : 96), &entries, &count);
+  void* equipped = nullptr;
   for (int32_t i = 0; ok && i < count; ++i) {
     auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
     if (RollInt(entry, 0) < 0) continue;
     void* candidate = RollPtr(entry, 16);
     int64_t id = RollInt(candidate, 88);
-    if (id < 11700501 || id > 11700516) continue;
-    if (roll || ReadObjectClass(candidate) != item_class || RollPtr(candidate, 56) != scene ||
-        !RollAlive(candidate) || RollInt(candidate, 92) != 5) { ok = false; break; }
-    roll = candidate;
+    if (id < first_id || id > first_id + 15) continue;
+    if (equipped || ReadObjectClass(candidate) != item_class || RollPtr(candidate, 56) != scene ||
+        !RollAlive(candidate) || RollInt(candidate, 92) != skill_type) { ok = false; break; }
+    equipped = candidate;
   }
-  if (!ok || !roll) {
-    AppendResponse("{\"ready\":false,\"dispatched\":false,\"reason\":\"roll_not_equipped_or_unreadable\"}");
+  if (!ok || !equipped) {
+    AppendResponse("{\"ready\":false,\"dispatched\":false,\"reason\":\"%s\"}",
+        healing ? "skill_not_equipped_or_unreadable" : "roll_not_equipped_or_unreadable");
     BridgeDetachThread(api, thread);
     return true;
   }
-  int32_t config_id = static_cast<int32_t>(RollInt(roll, 88));
-  int64_t have_id = RollInt(roll, 80, true);
-  void* config = RollPtr(roll, 96);
+  int32_t config_id = static_cast<int32_t>(RollInt(equipped, 88));
+  int64_t have_id = RollInt(equipped, 80, true);
+  void* config = RollPtr(equipped, 96);
   int32_t group = static_cast<int32_t>(RollInt(config, 20));
   ok = ReadObjectClass(config) == config_class && RollInt(config, 16) == config_id &&
-      RollInt(config, 56) == 5 && group == 11700501 && have_id > 0;
+      RollInt(config, 56) == skill_type && group == first_id && have_id > 0;
   void* time_class = RollClass(&api, domain, "TimeHelper", "Sining");
   void* now_method = FindMethod(&api, time_class, "get_Now", 0);
   void* exception = nullptr;
@@ -3288,6 +3292,44 @@ static bool InvokeDodgeRoll() {
       if (expires < 0) { ok = false; break; }
       if (expires - now > remaining) remaining = expires - now;
     }
+  }
+  if (healing) {
+    const bool ready = ok && remaining <= 0;
+    bool dispatched = false;
+    const char* reason = !ok ? "skill_state_unreadable" : !ready ? "cooldown" : "target_unavailable";
+    if (ready) {
+      auto* selected = RollSceneComponent(scene, RollClass(&api, domain, "SelectTargetComponent", "Sining"));
+      unsigned long long bits = 0;
+      void* unit = nullptr;
+      if (sscanf_s(g_shared->note, "%llu", &bits) == 1 && bits >= 0x10000 && bits < 0x0000800000000000ULL)
+        unit = reinterpret_cast<void*>(static_cast<uintptr_t>(bits));
+      int64_t target = 0;
+      if (unit && unit != hero && unit == RollPtr(selected, 88) &&
+          ReadObjectClass(unit) == unit_class && RollPtr(unit, 56) == scene && RollAlive(unit)) {
+        __try {
+          if (!*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(unit) + 127))
+            target = RollInt(unit, 16, true);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { target = 0; }
+      }
+      if (target > 0) {
+        void* play_class = RollClass(&api, domain, "PlaySkillHelper", "Sining");
+        void* play = FindMethod(&api, play_class, "HeroPlaySkill", 5);
+        reason = "handler_unavailable";
+        if (play) {
+          // 一气吞元功攻击选中的敌人，护盾是施放后的自身效果。
+          void* args[] = {scene, &skill_type, &group, &target, nullptr};
+          exception = nullptr;
+          api.runtime_invoke(play, nullptr, args, &exception);
+          dispatched = exception == nullptr;
+          reason = dispatched ? "submitted" : "handler_rejected";
+        }
+      }
+    }
+    AppendResponse("{\"ready\":%s,\"dispatched\":%s,\"skill_id\":%d,\"cooldown_ms\":%lld,\"skill_cd_ms\":%lld,\"reason\":\"%s\"}",
+        ready ? "true" : "false", dispatched ? "true" : "false", config_id, remaining,
+        static_cast<long long>(RollInt(config, 64)), reason);
+    BridgeDetachThread(api, thread);
+    return true;
   }
   // 全局翻滚冷却的枚举值从客户端字面量读取，不能猜序号。
   using FieldStaticValue = void (*)(void*, void*);
@@ -3339,7 +3381,7 @@ static bool InvokeDodgeRoll() {
     void* key_method = FindMethod(&api, key_class, "KeyCodeChangeState", 4);
     void* stop_method = FindMethod(&api, manager_class, "EndMove", 0);
     if (aligned && play && key_method && stop_method) {
-      int32_t key = 104, state = 1, skill_type = 5;
+      int32_t key = 104, state = 1;
       int64_t target = 0;
       void* key_args[] = {scene, &key, &state, nullptr};
       exception = nullptr;
@@ -3562,8 +3604,99 @@ static bool InvokePickupDrop() {
   return true;
 }
 
+static bool SetIdleAfterMeditationStop(Il2CppApi* api, void* domain, void* scene) {
+  // Z normalizes the hero's animation before OpenSit. Only do that for the
+  // run animation left over after stopping the old route, not for a skill or a hit.
+  void* hero = RollPtr(scene, 104);
+  void* unit_class = RollClass(api, domain, "Unit", "Sining");
+  void* anim_class = RollClass(api, domain, "UAnimationComponent", "Sining");
+  void* entries = nullptr;
+  int32_t count = 0;
+  if (!unit_class || ReadObjectClass(hero) != unit_class || !RollAlive(hero) || !anim_class ||
+      !RollDictionary(RollPtr(hero, 64), &entries, &count)) return true;
+  for (int32_t i = 0; i < count; ++i) {
+    auto* entry = static_cast<uint8_t*>(entries) + 32 + i * 24;
+    if (RollInt(entry, 0) < 0) continue;
+    void* animation = RollPtr(entry, 16);
+    if (ReadObjectClass(animation) != anim_class || RollPtr(animation, 40) != hero ||
+        !RollAlive(animation)) continue;
+    if (RollInt(animation, 208) != 2) return true;  // AnimTypeState.Run
+    void* system = RollClass(api, domain, "UAnimationComponentSystem", "Sining");
+    void* idle = FindMethod(api, system, "Idle", 3);
+    if (!idle) return true;  // OpenSit still enforces its own animation check.
+    bool force = true;
+    void* exception = nullptr;
+    void* args[] = {animation, nullptr, &force};
+    api->runtime_invoke(idle, nullptr, args, &exception);
+    return exception == nullptr;
+  }
+  return true;
+}
+
+static bool InvokeMeditate() {
+  ClearResponse();
+  const uint64_t scene_bits = static_cast<uint64_t>(g_shared->argument0);
+  if (scene_bits < 0x10000 || scene_bits >= 0x0000800000000000ULL) {
+    SetNote("meditate: invalid scene");
+    return false;
+  }
+  Il2CppApi api{};
+  if (!LoadIl2Cpp(&api)) { SetNote("meditate: IL2CPP unavailable"); return false; }
+  void* domain = api.domain_get();
+  void* thread = domain ? BridgeAttachThread(api, domain) : nullptr;
+  if (!thread) { SetNote("meditate: thread attach failed"); return false; }
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  void* scene_class = RollClass(&api, domain, "Scene", "Sining");
+  void* sit_class = RollClass(&api, domain, "MartialSkillHelper", "Sining");
+  void* sit = FindMethod(&api, sit_class, "OpenSit", 1);
+  if (!scene_class || ReadObjectClass(scene) != scene_class || !RollAlive(scene) || !sit ||
+      !api.method_get_param || !api.class_from_type ||
+      api.class_from_type(api.method_get_param(sit, 0)) != scene_class) {
+    BridgeDetachThread(api, thread);
+    SetNote("meditate: scene or MartialSkillHelper.OpenSit unavailable");
+    return false;
+  }
+  void* exception = nullptr;
+  if (g_shared->note[0]) {
+    unsigned long long manager_bits = 0;
+    void* manager_class = RollClass(&api, domain, "HeroMoveControlManager", "Sining");
+    void* end_move = FindMethod(&api, manager_class, "EndMove", 0);
+    const bool parsed = sscanf_s(g_shared->note, "%llu", &manager_bits) == 1 &&
+        manager_bits >= 0x10000 && manager_bits < 0x0000800000000000ULL;
+    auto* manager = parsed ? reinterpret_cast<void*>(static_cast<uintptr_t>(manager_bits)) : nullptr;
+    if (!manager || !end_move || ReadObjectClass(manager) != manager_class) {
+      BridgeDetachThread(api, thread);
+      SetNote("meditate: movement manager unavailable");
+      return false;
+    }
+    if ((RollInt(manager, 16) & 0xff) != 0) {
+      api.runtime_invoke(end_move, manager, nullptr, &exception);
+      if (exception) {
+        BridgeDetachThread(api, thread);
+        SetNote("meditate: stop movement raised exception");
+        return false;
+      }
+      if (!SetIdleAfterMeditationStop(&api, domain, scene)) {
+        BridgeDetachThread(api, thread);
+        SetNote("meditate: idle after stop raised exception");
+        return false;
+      }
+    }
+  }
+  // Z and the game UI both use this entry; it retains the game's sit restrictions.
+  void* args[] = {scene};
+  api.runtime_invoke(sit, nullptr, args, &exception);
+  BridgeDetachThread(api, thread);
+  if (exception) { SetNote("meditate: OpenSit raised exception"); return false; }
+  AppendResponse("{\"method\":\"Sining.MartialSkillHelper.OpenSit\"}");
+  SetNote("meditate: OpenSit invoked");
+  return true;
+}
+
 static bool InvokePauseAutoAttack() {
-  if (g_shared && g_shared->argument1 == 117005) return InvokeDodgeRoll();
+  if (g_shared && g_shared->argument1 == 117005) return InvokeEquippedSkill(false);
+  if (g_shared && g_shared->argument1 == 115101) return InvokeEquippedSkill(true);
+  if (g_shared && g_shared->argument1 == 122) return InvokeMeditate();
   ClearResponse();
   if (!g_shared) return false;
   const uint64_t bits = static_cast<uint64_t>(g_shared->argument0);
@@ -3589,15 +3722,14 @@ static bool InvokePauseAutoAttack() {
     return false;
   }
   const int64_t requested_key = g_shared->argument1;
-  if (requested_key != 0 && requested_key != 122 && requested_key != 101 &&
+  if (requested_key != 0 && requested_key != 101 &&
       requested_key != 104 && requested_key != 102) {
     BridgeDetachThread(api, thread);
     SetNote("key dispatch rejected: unsupported key");
     return false;
   }
   int32_t key = 104;
-  if (requested_key == 122) key = 122;       // Z 打坐
-  else if (requested_key == 101) key = 101;  // E 上下马
+  if (requested_key == 101) key = 101;       // E 上下马
   else if (requested_key == 102) key = 102;  // F 拾取掉落
   // 0/104 都走 H 翻滚/停自动攻击
   int32_t press = 1;

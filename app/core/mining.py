@@ -6,7 +6,7 @@ from tools.line_switch import LineSwitch
 from tools.mining_catalog import validate_settings
 from tools.scene_search import SceneSearch
 
-# 只在近处复查历史点；远处尚未加载的单位不能据此判空。
+# 30 米内优先行进中复查；靠近时若仍缺有效证据，再停下来核对。
 EMPTY_CHECK_DISTANCE = 8.0
 EMPTY_CONFIRM_SECONDS = 0.6
 POINT_REFRESH_SECONDS = 1.0
@@ -105,6 +105,8 @@ class MiningRun:
             return
         frame = io.frame(now)
         if not frame:
+            self.search.reset()
+            self.empty_since = self.empty_observed_at = None
             io.halt()
             self.stage, self.message = "等待", "等待场景和位置确认"
             self.publish(io)
@@ -217,8 +219,7 @@ class MiningRun:
             return
         all_visible = io.visible_points(frame)
         visible = [p for p in all_visible if not self.was_visited(p)]
-        # 导航点只提供候选位置。历史点附近尚未加载出来的单位不能作为空点证据；
-        # 只有到达矿点附近后才确认，避免客户端尚未刷新时把真实矿提前跳过。
+        # 历史点只提供位置；行进中用完整新快照确认是否刷新。
         if self.known_points is None or now >= self.points_refresh_at:
             self.known_points = io.points(self.map_id, self.names)
             self.points_refresh_at = now + POINT_REFRESH_SECONDS
@@ -242,49 +243,64 @@ class MiningRun:
             self.known_points = None
             self.points_refresh_at = 0.0
             self.heading = None
-        # 历史点尚未见矿时，随场景加载立即接管真实矿。已经锁定的真实矿
-        # 不会因某一帧暂时缺项而改向；消失必须经过连续完整快照确认。
-        if visible and (not self.target or not self.target_live):
-            nearest = min(visible, key=lambda p: distance(p["position"], frame["position"]))
-            self.target, self.target_live = nearest, True
-            self.search.reset()
-            self.empty_since = self.empty_observed_at = None
-            io.invalidate_route()
-            state, collecting, mine = io.observe(self.target, frame)
-        if not self.target:
-            available = [p for p in points if not self.was_visited(p)]
-            if not available:
-                io.halt()
-                self.wait_until = now + 30
-                self.stage = "等待"
-                self.message = "当前地图没有所选品类的已知矿点，等待新记录" if not points else "本轮已巡完，等待 30 秒再巡"
-                self.publish(io, line)
-                return
-            route = getattr(io, "route", None)
-            heading = self.heading
-            if route:
-                waypoint = route.get("waypoint")
-                if waypoint:
-                    heading = (waypoint[0] - frame["position"][0],
-                               waypoint[1] - frame["position"][2])
-            ahead = []
-            hlen = math.hypot(*heading) if heading else 0.0
-            if hlen >= 0.1:
-                for candidate in available:
-                    v = (candidate["position"][0] - frame["position"][0],
-                         candidate["position"][2] - frame["position"][2])
-                    d = math.hypot(*v)
-                    if d >= 0.1 and (heading[0] * v[0] + heading[1] * v[1]) / (hlen * d) > 0.15:
-                        ahead.append(candidate)
-            # 优先在行进方向前方就近选点；只有前方没有候选时才掉头。
-            # 这样连续确认多个历史点为空时不会因为各自更近而反复折返。
-            self.target = min(ahead or available,
-                              key=lambda p: distance(p["position"], frame["position"]))
-            self.target_live = False
-            self.empty_since = self.empty_observed_at = None
-            self.search.reset()
-            io.invalidate_route()
-            state, collecting, mine = io.observe(self.target, frame)
+        for _ in range(2):
+            # 历史点尚未见矿时，随场景加载立即接管真实矿。已经锁定的真实矿
+            # 不会因某一帧暂时缺项而改向；消失必须经过连续完整快照确认。
+            if visible and (not self.target or not self.target_live):
+                nearest = min(visible, key=lambda p: distance(p["position"], frame["position"]))
+                self.target, self.target_live = nearest, True
+                self.search.reset()
+                self.empty_since = self.empty_observed_at = None
+                io.invalidate_route()
+                state, collecting, mine = io.observe(self.target, frame)
+            if not self.target:
+                available = [p for p in points if not self.was_visited(p)]
+                if not available:
+                    io.halt()
+                    self.wait_until = now + 30
+                    self.stage = "等待"
+                    self.message = "当前地图没有所选品类的已知矿点，等待新记录" if not points else "本轮已巡完，等待 30 秒再巡"
+                    self.publish(io, line)
+                    return
+                route = getattr(io, "route", None)
+                heading = self.heading
+                if route:
+                    waypoint = route.get("waypoint")
+                    if waypoint:
+                        heading = (waypoint[0] - frame["position"][0],
+                                   waypoint[1] - frame["position"][2])
+                ahead = []
+                hlen = math.hypot(*heading) if heading else 0.0
+                if hlen >= 0.1:
+                    for candidate in available:
+                        v = (candidate["position"][0] - frame["position"][0],
+                             candidate["position"][2] - frame["position"][2])
+                        d = math.hypot(*v)
+                        if d >= 0.1 and (heading[0] * v[0] + heading[1] * v[1]) / (hlen * d) > 0.15:
+                            ahead.append(candidate)
+                # 优先在行进方向前方就近选点；只有前方没有候选时才掉头。
+                # 这样连续确认多个历史点为空时不会因为各自更近而反复折返。
+                self.target = min(ahead or available,
+                                  key=lambda p: distance(p["position"], frame["position"]))
+                self.target_live = False
+                self.empty_since = self.empty_observed_at = None
+                self.search.reset()
+                io.invalidate_route()
+                state, collecting, mine = io.observe(self.target, frame)
+            if state in ("unknown", "other") or not self.target:
+                break
+            target_pos = mine["position"] if mine else self.target["position"]
+            if not self.search.missing(
+                    (self.map_id, line, self.target["key"]), [(target_pos[0], target_pos[2])],
+                    player_xz, frame.get("snapshot"), now, present=bool(mine)):
+                break
+            label = "已见矿点确认消失" if self.target_live else "确认历史矿点未刷新"
+            io.log(f"{label}：{self.target['name']} {target_pos}，前往下一点")
+            self.skip(io, f"{label}，前往下一点", "empty", halt=False)
+            # 下一候选同一轮接手，不插入停止命令；新点仍需自己的观测。
+        else:
+            self.publish(io, line)
+            return
         if state == "other":
             self.skip(io, "有人正在采矿，直接去下一点", "occupied")
         elif state == "unknown":
@@ -292,12 +308,7 @@ class MiningRun:
         else:
             target_pos = mine["position"] if mine else self.target["position"]
             target_distance = distance(frame["position"], target_pos)
-            empty_ahead = self.target_live and self.search.missing(
-                (self.map_id, line, self.target["key"]), [(target_pos[0], target_pos[2])],
-                (frame["position"][0], frame["position"][2]), frame.get("snapshot"), now, present=bool(mine))
-            if empty_ahead:
-                self.skip(io, "已见矿点连续确认消失，转向下一点", "empty", halt=False)
-            elif not mine and target_distance <= EMPTY_CHECK_DISTANCE:
+            if not mine and target_distance <= EMPTY_CHECK_DISTANCE:
                 io.halt()
                 snapshot = frame.get("snapshot")
                 observed_at = (getattr(snapshot, "observed_at", 0.0) if snapshot is not None

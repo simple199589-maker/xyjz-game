@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tools.bag_preview import BagReader, _layout, _list_pointers
+from tools.bag_preview import BagReader, BagSnapshotChanged, _layout, _list_pointers
 from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr
 from tools.task_live_reader import _dictionary_entries, _valid_game_scene, find_scene_component
 
@@ -42,12 +42,12 @@ def read_bag_identities(reader: BagReader, scene: int) -> dict[int, tuple[int, i
                 raise RuntimeError('背包物品 ID 或配置无效')
             result[identity] = (config, item)
         if _read_ptr(pm, bag + 96) != listing or _list_pointers(pm, listing, 600) != objects:
-            raise RuntimeError('读取期间背包发生变化')
+            raise BagSnapshotChanged('读取期间背包发生变化')
         return result
 
     first = snapshot()
     if snapshot() != first:
-        raise RuntimeError('读取期间背包物品发生变化')
+        raise BagSnapshotChanged('读取期间背包物品发生变化')
     return first
 
 

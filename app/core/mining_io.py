@@ -2,7 +2,7 @@
 import math
 
 from app.core.session import (SessionPhase, FARM_MOUNT_TICK_INTERVAL,
-                              FARM_MOUNT_WANDER_DISTANCE, FARM_WAYPOINT_PREFETCH_DISTANCE)
+                              FARM_MOUNT_WANDER_DISTANCE)
 from tools.live_combat import parsed_entities
 from tools.mail_object_reader import _read, _read_i64, _read_ptr
 from tools.mining_catalog import mineral_categories, mineral_route
@@ -17,6 +17,7 @@ class SessionMiningIO:
         self.run = None
         self.route = None
         self.replans = 0
+        self.recovery_origin = None
         self.bag_at = 0.0
         self.bag = None
         self.bag_scene = 0
@@ -111,6 +112,7 @@ class SessionMiningIO:
     def invalidate_route(self):
         self.route = None
         self.replans = 0
+        self.recovery_origin = None
 
     def halt(self, *, force=False):
         route = self.route
@@ -179,21 +181,28 @@ class SessionMiningIO:
                 self.halt(force=True)
                 return "moving"
         state = self.route
+        current = (player[0], player[2])
+        goal = (target[0], target[2])
+        resume_goal = False
         if state:
             moved = math.hypot(player[0] - state["last_position"][0], player[2] - state["last_position"][1])
             if moved >= 0.3:
                 state.update(last_position=(player[0], player[2]), progress_at=now)
-                # 脱困有实际进展后，下一段恢复朝矿点规划，不能一直左右挪。
-                self.replans = 0
+                # 小幅脱困可刷新位移计时，但不能把同一障碍的失败计数清零。
+                if (not state.get("recovery") and self.recovery_origin is not None
+                        and math.dist(current, self.recovery_origin) >= 5.0):
+                    self.replans = 0
+                    self.recovery_origin = None
             waypoint = state["waypoint"]
             arrival = h._farm_route_arrival_distance(state, player=player)
-            advance = (max(arrival, FARM_WAYPOINT_PREFETCH_DISTANCE)
-                       if not state.get("waypoint_is_corner") and
-                       (state.get("remaining_waypoints") or remaining > 7.0) else arrival)
+            advance = (0.65 if state.get("recovery") else
+                       h._farm_route_handoff_distance(state, player, arrival))
             reached = math.hypot(player[0] - waypoint[0], player[2] - waypoint[1]) <= advance
             if not reached and now - state["progress_at"] > 2.5:
                 self.route = None
                 self.replans += 1
+                if self.recovery_origin is None:
+                    self.recovery_origin = current
                 self.log(f"寻路停滞，重新规划 {self.replans}/3：角色={player}，路点={waypoint}，目标={target}")
                 reset_scene_cache(h._pm, scene)
                 if self.replans >= 3:
@@ -213,17 +222,23 @@ class SessionMiningIO:
                                      last_position=(player[0], player[2]), progress_at=now)
                         return "moving"
                 else:
+                    resume_goal = True
                     self.route = None
         self.allowed()
-        result = step_move_toward(h._pm, h._bridge, scene, hero, player, (target[0], target[2]),
+        detour = self.replans > 0 and not resume_goal
+        result = step_move_toward(h._pm, h._bridge, scene, hero, player, goal,
                                  stop_distance=2.0, require_path=True, preserve_turns=True,
                                  continuous=True, cache_turns=True, route_to_goal=True,
                                  move_speed=h._speed, wall_clearance_map=self.run.map_id,
                                  may_dispatch=self.may_dispatch,
                                  recovery_search=self.replans > 0,
-                                 detour_side=(1 if self.replans % 2 else -1) if self.replans else 0)
+                                 detour_side=(1 if self.replans % 2 else -1) if detour else 0)
         if not result.get("moved"):
+            if result.get("reason") == "already-there":
+                return "moving"
             self.replans += 1
+            if self.recovery_origin is None:
+                self.recovery_origin = current
             self.log(f"寻路未推进 {self.replans}/3：{result.get('reason')}，角色={player}，目标={target}")
             return "failed" if self.replans >= 3 else "moving"
         waypoint = result.get("waypoint")
@@ -232,5 +247,5 @@ class SessionMiningIO:
                               waypoint_is_corner=bool(result.get("waypoint_is_corner")),
                               remaining_waypoints=list(result.get("remaining_waypoints") or []),
                               remaining_corners=list(result.get("remaining_corners") or []),
-                              last_position=(player[0], player[2]), progress_at=now)
+                              last_position=current, progress_at=now, recovery=detour)
         return "moving"

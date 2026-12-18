@@ -591,8 +591,11 @@ class SkillDodge:
                 if first:
                     self._log("已预探副本走位区域，优先使用客户端确认的路线")
 
+    def _actions_allowed(self) -> bool:
+        return True
+
     def _watch_once(self) -> None:
-        if not self._enabled:
+        if not self._enabled or not self._actions_allowed():
             return
         with self._lock:
             pm, bridge = self._pm, self._bridge
@@ -614,12 +617,17 @@ class SkillDodge:
         started = time.monotonic()
         with self._lock:
             self._scan_units(pm, units, now, player)
-            if player and (self._zones or self._walk_owner is not None):
+            if self._enabled and self._actions_allowed() and player and (self._zones or self._walk_owner is not None):
                 result = self._dodge(pm, bridge, player, now, scene, hero)
-                self.active = bool(result.get("handled"))
+                self.active = bool(result.get("handled")) and self._enabled and self._actions_allowed()
             else:
                 self.active = False
-        self.casting = now < self._casting_until
+            # 关闭期间在途扫描仍可能登记施法；不能把旧状态留给下次开启。
+            if not self._enabled or not self._actions_allowed():
+                self._zones.clear()
+                self._walk_owner = None
+                self._casting_until = 0.0
+            self.casting = now < self._casting_until
         cost = time.monotonic() - started
         if cost >= 0.2 and now - self._slow_log_at >= 10.0:
             # 扫描一圈超过 0.2s 会直接拖慢识别，打日志便于复盘。
@@ -2429,6 +2437,8 @@ class SkillDodge:
         try:
             # 与自动打怪主循环互斥：躲避走位期间不允许它再下发寻路/攻击。
             with self.move_lock:
+                if not self._actions_allowed():
+                    return
                 response = self._issue_move(
                     pm, bridge, manager, target, before, attempt, scene_address, hero
                 )
@@ -2657,6 +2667,8 @@ class SkillDodge:
             return
         try:
             with self.move_lock:
+                if not self._actions_allowed():
+                    return
                 response = bridge.hero_start_move_by_point(
                     manager_address=manager,
                     target=(

@@ -183,8 +183,8 @@ class FarmRoll:
             self._casts.read(host._hero)
             self._buffs.read(host._hero)
             with host.move_lock:
-                if (host._thread is not None and (not host._enabled or host._stop_event is None
-                        or host._stop_event.is_set())):
+                if (not host._actions_allowed() or (host._thread is not None and
+                        (not host._enabled or host._stop_event is None or host._stop_event.is_set()))):
                     return False
                 dispatch_started = True
                 response = json.loads(bridge.dodge_roll(scene_address=host._scene,

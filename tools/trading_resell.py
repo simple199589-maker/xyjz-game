@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -12,10 +13,15 @@ from typing import Any
 
 
 _lock = threading.RLock()
+_PERMISSION_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
 MARKET_TAX_PERCENT = Decimal("10")
 DEFAULT_MIN_LIST_COUNT = 10
 _LOW_PRICE_CLUSTER_MAX_ROWS = 3
 _LOW_PRICE_GAP_PERCENT = 50
+
+
+class PendingListingConflict(RuntimeError):
+    """Do not overwrite a pending listing or submit another request."""
 
 
 @dataclass(frozen=True)
@@ -104,10 +110,12 @@ def normalize_rule(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_rules(path: Path) -> list[dict[str, Any]]:
+def load_rules(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
     if not isinstance(data, list):
         return []
@@ -121,40 +129,87 @@ def load_rules(path: Path) -> list[dict[str, Any]]:
     return rules
 
 
+def _retry_permission(operation):
+    for delay in _PERMISSION_RETRY_DELAYS:
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(delay)
+    return operation()
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A separate name per write prevents another process from truncating our temp file.
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        _retry_permission(lambda: temporary.replace(path))
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass  # A locked temp file must not obscure the original write error.
+
+
 def save_rules(path: Path, rules: list[dict[str, Any]]) -> None:
     payload = [normalize_rule(rule) for rule in rules]
     ids = [row["rule_id"] for row in payload]
     if len(set(ids)) != len(ids):
         raise ValueError("转卖规则编号重复")
     with _lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        try:
+            current = _retry_permission(lambda: load_rules(path, strict=True))
+        except FileNotFoundError:
+            current = []
+        pending_by_id = {row["rule_id"]: row["pending_listing"] for row in payload}
+        if any(row["pending_listing"] and pending_by_id.get(row["rule_id"]) != row["pending_listing"]
+               for row in current):
+            raise PendingListingConflict("存在待确认上架记录，请核对后单独清除，不可覆盖配置")
+        _write_json_atomic(path, payload)
+
+
+def _load_rule_for_update(path: Path, rule_id: str):
+    rules = _retry_permission(lambda: load_rules(path, strict=True))
+    matches = [row for row in rules if row["rule_id"] == str(rule_id)]
+    if len(matches) != 1:
+        raise RuntimeError("无法保存上架进度：规则不存在或重复")
+    return rules, matches[0]
+
+
+def _set_rule_remaining(rule: dict[str, Any], remaining: int) -> None:
+    value, target = int(remaining), rule["target_count"]
+    if (target == -1 and value != -1) or (target != -1 and not 0 <= value <= target):
+        raise ValueError("上架剩余数量超出目标范围")
+    rule["remaining_count"] = value
 
 
 def save_rule_remaining(path: Path, rule_id: str, remaining: int) -> None:
     with _lock:
-        rules = load_rules(path)
-        matches = [row for row in rules if row["rule_id"] == str(rule_id)]
-        if len(matches) != 1:
-            raise RuntimeError("无法保存上架进度：规则不存在或重复")
-        value = int(remaining)
-        target = int(matches[0]["target_count"])
-        if (target == -1 and value != -1) or (target != -1 and not 0 <= value <= target):
-            raise ValueError("上架剩余数量超出目标范围")
-        matches[0]["remaining_count"] = value
-        save_rules(path, rules)
+        rules, rule = _load_rule_for_update(path, rule_id)
+        _set_rule_remaining(rule, remaining)
+        _write_json_atomic(path, [normalize_rule(row) for row in rules])
 
 
 def save_pending_listing(path: Path, rule_id: str, pending: dict[str, Any] | None) -> None:
     with _lock:
-        rules = load_rules(path)
-        matches = [row for row in rules if row["rule_id"] == str(rule_id)]
-        if len(matches) != 1:
-            raise RuntimeError("无法保存待确认上架：规则不存在或重复")
-        matches[0]["pending_listing"] = pending
-        save_rules(path, rules)
+        rules, rule = _load_rule_for_update(path, rule_id)
+        if pending is not None and rule["pending_listing"] is not None:
+            raise PendingListingConflict("已有待确认上架记录，禁止覆盖或再次派发")
+        rule["pending_listing"] = pending
+        _write_json_atomic(path, [normalize_rule(row) for row in rules])
+
+
+def save_listing_confirmation(path: Path, rule_id: str, pending: dict[str, Any], remaining: int) -> None:
+    """Commit the remaining quantity and clear the matching intent in one replace."""
+    with _lock:
+        rules, rule = _load_rule_for_update(path, rule_id)
+        if rule["pending_listing"] != pending:
+            raise PendingListingConflict("待确认上架记录已变化，无法保存确认结果")
+        _set_rule_remaining(rule, remaining)
+        rule["pending_listing"] = None
+        _write_json_atomic(path, [normalize_rule(row) for row in rules])
 
 
 def analyze_resell_market(rows: Any) -> ResellMarketQuote:
@@ -320,11 +375,7 @@ def load_sales_stats(path: Path) -> dict[str, Any]:
 
 def _save_sales_stats(path: Path, stats: dict[str, Any]) -> None:
     with _lock:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        _write_json_atomic(Path(path), stats)
 
 
 def reset_sales_stats(path: Path | None) -> dict[str, Any]:

@@ -69,6 +69,7 @@ TRANSITION_SECONDS = 3.0
 MAP_JUMP_DISTANCE = 80.0
 TELEPORT_GRACE_SECONDS = 3.0
 RESELL_PERIODIC_SECONDS = 30 * 60
+RESELL_RETRY_SECONDS = 5.0
 FORWARD_MIN = 0.5
 FORWARD_MAX = 50.0
 HEIGHT_MIN = 10.0
@@ -92,6 +93,7 @@ TRADING_SWEEP_SLOW_INTERVAL = 1800.0
 TRADING_SWEEP_SLOW_DURATION = 180.0
 TRADING_SWEEP_SLOW_MULTIPLIER = 2.0
 FARM_ELITE_MODES = ("ignore", "avoid", "fight")
+FARM_HEAL_DEFAULT_THRESHOLD = 50.0
 FARM_ELITE_HP = 100_000
 FARM_DODGE_STEP = 7.0
 FARM_MOVE_INTERVAL = 1.5
@@ -102,16 +104,11 @@ FARM_WAYPOINT_ADVANCE_DISTANCE = 2.0
 # 客户端每段都停一下，提前量放大后整段连续跑。
 FARM_WAYPOINT_PREFETCH_DISTANCE = 4.5
 # 没怪赶路（返程/复活回挂机点/地图找门）按正常寻路处理：超过该距离才骑马，
-# 不再套用攻击距离；进攻击范围前有 ensure_dismounted 兜底。近距离（<12m）
-# 步行更快：上马/下马各要读条 1~3 秒，反而拖住攻击和移动。
+# 不再套用攻击距离。近距离（<12m）步行，避免上马读条拖慢赶路。
 FARM_MOUNT_JOURNEY_DISTANCE = 12.0
 # 范围挂机游走：超过 20m 的簇间赶路就上马；短距离步行，减少上下马读条。
 FARM_MOUNT_WANDER_DISTANCE = 20.0
 FARM_MOUNT_TICK_INTERVAL = 1.0
-# 骑乘巡图接战：走到“攻击距离 - 2m”才下马。骑乘每 tick 位移较大，加上
-# 下马读条 1~3 秒，只留 1m 会在攻击距离边缘就下马，结果站着够不着、还要
-# 再挪两步才能出招。
-FARM_MOUNT_WANDER_DISMOUNT_MARGIN = 2.0
 # 巡图赶路去下一簇时，只接“顺路”的指定怪：怪离玩家→簇心的连线超过
 # 这段距离就不追。以前只要在 30m 前视里就往旁边拐，追不到又要掉头回来，
 # 画面就是边走边犹豫。
@@ -302,6 +299,8 @@ class FeatureSession:
         self._speed_lock = threading.Lock()
         self._points_lock = threading.Lock()
         self._trading_lock = threading.Lock()
+        # 同一角色的挂机出售与转卖背包操作互斥；行情查询不占这把锁。
+        self._bag_operation_lock = threading.Lock()
         self.trading_purchase_history = TradingPurchaseHistory()
         self.trading_resell_history = TradingResellHistory()
         self._task_lock = threading.Lock()
@@ -325,6 +324,7 @@ class FeatureSession:
         self._resell_thread: threading.Thread | None = None
         self._resell_stop = threading.Event()
         self._resell_wake = threading.Event()
+        self._resell_retry_soon = False
         self._resell_rules: list[dict[str, Any]] = []
         self._resell_refresh_markets: set[tuple[int, int]] = set()
         self._resell_progress_path = None
@@ -443,24 +443,13 @@ class FeatureSession:
         self._auto_farm_hp_at = 0.0
         self._auto_farm_damage_log_at = 0.0
         self._auto_farm_skip: dict[int, float] = {}
-        # 别人正在打的怪：unit_id -> 跳过截止时间。客户端没有可靠的怪物
-        # 仇恨目标字段（UMonsterComponent 只有 OwnerName，野怪为空），
-        # 用“我们没打它却在掉血”间接判定。
-        self._farm_other_attack: dict[int, float] = {}
-        # 自己刚打过的怪：unit_id -> 保护截止时间。切换目标后血量下降仍是
-        # 自己的伤害，不能误判成“别人在打”。
-        self._farm_own_attacks: dict[int, float] = {}
+        self._farm_first_hurt_log_at = 0.0
         # 采点节流：地图 + config_id -> 上次采样时间，过图后立即允许采新点。
         self._farm_point_sample_at: dict[tuple[int, int], float] = {}
         self._scene_points_lock = threading.Lock()
         self._scene_points_context: tuple[int, int] | None = None
         self._scene_points_next_at = 0.0
         self._scene_points_gates: dict[int, set[int]] | None = None
-        # (采样时间, 当前生命, 上限生命)：上限变了说明读到的是另一只怪。
-        self._farm_hp_samples: dict[tuple[int, int], tuple[float, int, int]] = {}
-        # (技能消息地址, 首次看到时间)：用来判断仇恨线索是否新鲜。
-        self._farm_threat_msg: dict[tuple[int, int], tuple[int, float]] = {}
-        self._farm_other_attack_log_at = 0.0
         # 客户端 A* 连续返回空路径时只能直线推进：连续次数用于日志告警。
         self._farm_unstick_streak = 0
         self._farm_unstick_log_at = 0.0
@@ -479,6 +468,11 @@ class FeatureSession:
         self._watch_guard_log_at = 0.0
         self._watch_guard_attack_released = False
         self._farm_remote_attack_range = 8.0
+        self._farm_heal_enabled = False
+        self._farm_heal_threshold = FARM_HEAL_DEFAULT_THRESHOLD
+        self._farm_heal_next_at = 0.0
+        self._farm_heal_pending: dict[str, Any] | None = None
+        self._farm_heal_failure_at = float('-inf')
         self._farm_meditation_enabled = False
         self._farm_meditation_threshold = 65.0
         # 抢尾刀：多人打同一只怪时，快死阶段停手，等血量进入一击范围再出手。
@@ -507,6 +501,8 @@ class FeatureSession:
         self._farm_meditation_retry_at = 0.0
         self._farm_meditation_hp = 0
         self._farm_meditation_progress_at = 0.0
+        self._farm_meditation_confirm_by = 0.0
+        self._farm_meditation_confirmed = False
         # 精英处理：ignore / avoid（走出仇恨范围等待）/ fight（照常打并躲红圈）
         self._auto_farm_elite_mode = "ignore"
         self._auto_farm_hate_radius = 20.0
@@ -611,6 +607,7 @@ class FeatureSession:
         self._range_farm_line_auto = False
         self._range_farm_line_interval = FARM_LINE_SWITCH_INTERVAL
         self._range_farm_line_next_at = 0.0
+        self._farm_death_line_switch = True
         # 同一条线连续死亡 2 次就切线；死亡边沿检测 + 复活后执行。
         self._farm_death_active = False
         self._farm_line_deaths = 0
@@ -740,15 +737,11 @@ class FeatureSession:
             self._auto_farm_hp_at = 0.0
             self._auto_farm_damage_log_at = 0.0
             self._auto_farm_skip = {}
-            self._farm_other_attack = {}
-            self._farm_own_attacks = {}
+            self._farm_first_hurt_log_at = 0.0
             self._farm_point_sample_at = {}
             self._scene_points_context = None
             self._scene_points_next_at = 0.0
             self._scene_points_gates = None
-            self._farm_hp_samples = {}
-            self._farm_threat_msg = {}
-            self._farm_other_attack_log_at = 0.0
             self._auto_farm_counter = 0
             self._auto_farm_attack_at = 0.0
             self._auto_farm_idle_logged = False
@@ -1563,8 +1556,10 @@ class FeatureSession:
             if int(before.get("line") or 0) == line:
                 message = f"已经在 {line} 线，无需切换"
             else:
-                if self._stop.is_set() or (may_dispatch is not None and not may_dispatch()):
+                if self._stop.is_set():
                     raise RuntimeError("会话正在关闭，未发送切线请求")
+                if may_dispatch is not None and not may_dispatch():
+                    raise RuntimeError("切线条件已取消，未发送切线请求")
                 # 调用可能超时，只有回读确认才能认定切换成功。
                 dispatched = True
                 if may_dispatch is None:
@@ -1829,6 +1824,16 @@ class FeatureSession:
         self._tick_auto_farm(patrol=range_enabled, allow_move=False)
         return True
 
+    def set_farm_heal(self, enabled: bool, value: float) -> None:
+        threshold = float(value)
+        if not math.isfinite(threshold) or not 1 <= threshold <= 99:
+            raise ValueError("一气吞元功的血量阈值须在 1 到 99% 之间")
+        with self._state_lock:
+            self._farm_heal_enabled = bool(enabled)
+            self._farm_heal_threshold = threshold
+            if not enabled:
+                self._farm_heal_pending = None
+
     def set_farm_meditation(self, enabled: bool) -> None:
         """设置两种挂机共用的空闲打坐开关。"""
         with self._state_lock:
@@ -1910,12 +1915,8 @@ class FeatureSession:
             self._auto_farm_hp_at = 0.0
             self._auto_farm_damage_log_at = 0.0
             self._auto_farm_skip = {}
-            self._farm_other_attack = {}
-            self._farm_own_attacks = {}
+            self._farm_first_hurt_log_at = 0.0
             self._farm_point_sample_at = {}
-            self._farm_hp_samples = {}
-            self._farm_threat_msg = {}
-            self._farm_other_attack_log_at = 0.0
             self._auto_farm_counter = 0
             self._auto_farm_attack_at = 0.0
             self._auto_farm_idle_logged = False
@@ -1934,8 +1935,8 @@ class FeatureSession:
             self._auto_farm_dodge_side = 1
             self._auto_farm_pending_warnings = {}
             self._nav_pause_logged = False
-        if self._farm_dodge is not None:
-            self._farm_dodge.set_enabled(bool((self._auto_farm or self._range_farm) and mode == "fight"))
+        if self._farm_dodge is not None and not self._farm_dodge_allowed():
+            self._farm_dodge.set_enabled(False)
         name_note = self._auto_farm_name or "全部"
         elite_note = {
             "ignore": "不处理",
@@ -2028,8 +2029,8 @@ class FeatureSession:
             # 精英处理两种挂机共用。
             self._auto_farm_elite_mode = mode
             self._auto_farm_hate_radius = hate
-        if self._farm_dodge is not None:
-            self._farm_dodge.set_enabled(bool((self._auto_farm or self._range_farm) and mode == "fight"))
+        if self._farm_dodge is not None and not self._farm_dodge_allowed():
+            self._farm_dodge.set_enabled(False)
         name_note = self._range_farm_name or "全部"
         self._log(
             "范围挂机",
@@ -2051,8 +2052,8 @@ class FeatureSession:
             self._auto_farm_idle_logged = False
             if mode != "avoid":
                 self._auto_farm_avoiding = False
-        if self._farm_dodge is not None:
-            self._farm_dodge.set_enabled(bool((self._auto_farm or self._range_farm) and mode == "fight"))
+        if self._farm_dodge is not None and not self._farm_dodge_allowed():
+            self._farm_dodge.set_enabled(False)
         self._log("挂机", f"精英处理：{mode}（攻击时自动躲技能并采集训练记录）")
 
     def set_counter_attack(self, enabled: bool, hits: int = 2) -> None:
@@ -2174,6 +2175,14 @@ class FeatureSession:
                 self._range_farm_anchor = None
         self._log("巡图", f"游走模式{'开启' if enabled else '关闭'}（按刷怪簇轮巡）")
         self._emit("notice", f"范围挂机游走已{'开启' if enabled else '关闭'}")
+
+    def set_farm_death_line_switch(self, enabled: bool) -> None:
+        with self._state_lock:
+            self._farm_death_line_switch = bool(enabled)
+            if not enabled:
+                self._farm_line_deaths = 0
+                self._farm_line_death_at = 0.0
+                self._farm_line_switch_pending = False
 
     def set_range_farm_line_auto(self, enabled: bool, *, interval: float | None = None) -> None:
         """定时切线：每隔 ``interval`` 秒切到下一线。
@@ -2316,7 +2325,7 @@ class FeatureSession:
         from memory.session import ProcessSession
         from memory.xyjz_bridge import XyjzBridge
         from tools.bag_operations import OutcomeUnknown, _index, lock_one_direct, read_role
-        from tools.bag_preview import BagReader
+        from tools.bag_preview import BagReader, BagSnapshotChanged
         from tools.bag_repair_preview import RepairCancelled, dispatch_repair, repair_once, repair_snapshot
         from tools.bag_sell_operations import SaleRejected, prepare_sale_channel, sell_one
         from tools.bag_policy import protection_reasons
@@ -2325,6 +2334,7 @@ class FeatureSession:
         from tools.mail_object_reader import _read, _read_ptr
 
         pm = bridge = None
+        sale_locked = False
         action = '检查'
         allowed = lambda allow_uncertain=False: self._maintenance_allowed(generation, scene, allow_uncertain=allow_uncertain)
         allowed_revive = lambda: (not self._revive_uncertain
@@ -2434,6 +2444,10 @@ class FeatureSession:
                         self._maintenance_log(action, '金锤修理成功，装备耐久已确认')
             if settings.get('sell') and allowed(True):
                 action = '出售'
+                sale_locked = self._bag_operation_lock.acquire(blocking=False)
+                if not sale_locked:
+                    # 不更新基线或消费装备候选，下一轮继续处理。
+                    return
                 if bridge.build_id < 2026112804:
                     raise RuntimeError('消息触发出售需要新版桥，请重启游戏')
                 key = (generation, scene, role_id)
@@ -2446,11 +2460,12 @@ class FeatureSession:
                 try:
                     messages = read_system_messages(reader, scene)
                     identities = read_bag_identities(reader, scene)
+                except BagSnapshotChanged:
+                    raise
                 except Exception:
                     self._sale_baseline = None
                     raise
                 previous = self._sale_baseline
-                self._sale_baseline = (key, messages, identities)
                 targets = []
                 if previous and previous[0] == key:
                     previous_messages, previous_items = previous[1:]
@@ -2460,6 +2475,7 @@ class FeatureSession:
                     if new_ids and new_messages:
                         rows = list(_index(reader.inspect(scene, keep)).values())
                         targets = correlate(previous_messages, messages, previous_items, identities, rows)
+                self._sale_baseline = (key, messages, identities)
                 self._sale_candidates.update((row['item_id'], row) for row in targets)
                 # 未派发的候选跨轮保留；只来自获得通知，不扫描出售旧装备。
                 self._sale_candidates = {ident: row for ident, row in self._sale_candidates.items()
@@ -2483,21 +2499,29 @@ class FeatureSession:
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；词条：{details}；{why}）")
                         continue
                     self._maintenance_log(action, f"准备出售 {row['name']}（{row['item_id']}；词条：{details}）")
-                    # 此件一旦尝试派发就不自动重发；结果不明只补查回执。
-                    self._sale_candidates.pop(row['item_id'], None)
                     try:
                         result = sell_one(reader, scene, row['item_id'], expected_role=role_name,
                                           keep=keep, direct=True, may_dispatch=lambda: allowed(True),
                                           is_protected=lambda item: bool(protection_reasons(item, keep_names, keep_qualities)))
+                    except BagSnapshotChanged:
+                        # 仅在派发前会抛出快照错误；候选留到下一轮。
+                        raise
                     except SaleRejected as exc:
+                        self._sale_candidates.pop(row['item_id'], None)
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；{exc}）")
                         continue
                     except OutcomeUnknown as exc:
+                        # 此件一旦可能已派发就不自动重发；结果不明只补查回执。
+                        self._sale_candidates.pop(row['item_id'], None)
                         self._sale_channel_ready = False
                         self._maintenance_log(action, f"跳过 {row['name']}（{row['item_id']}；结果不明：{exc}）", ok=False)
                         if not allowed():
                             return
                         continue
+                    except Exception:
+                        self._sale_candidates.pop(row['item_id'], None)
+                        raise
+                    self._sale_candidates.pop(row['item_id'], None)
                     actual = result['item']
                     attrs = '、'.join(attr['name'] for attr in actual['attributes']) or '无附加词条'
                     self._maintenance_log(action, f"出售成功 {actual['name']}（{actual['item_id']}；词条：{attrs}）")
@@ -2512,9 +2536,13 @@ class FeatureSession:
             else:
                 # 修理、出售、锁定单次失败不影响后续保障，下一轮照常继续。
                 self._maintenance_log(action, f'结果不明，本轮已跳过，下一轮继续：{exc}', ok=False)
+        except BagSnapshotChanged as exc:
+            self._maintenance_log(action, f'本轮跳过，下一轮继续：{exc}', ok=False)
         except Exception as exc:
             self._maintenance_log(action, f'本次操作停止：{exc}', ok=False)
         finally:
+            if sale_locked:
+                self._bag_operation_lock.release()
             if bridge is not None:
                 bridge.close()
             if pm is not None:
@@ -2688,6 +2716,15 @@ class FeatureSession:
                     sine = math.sqrt(max(0.0, 1.0 - min(1.0, cosine) ** 2))
                     arrival = max(arrival, min(1.5, b * 0.5, 0.75 / max(sine, 1e-6)))
         return arrival
+
+    def _farm_route_handoff_distance(self, state: dict[str, Any], player: Any, arrival: float) -> float:
+        points = state.get('remaining_waypoints')
+        if state.get('waypoint_is_corner') or not state.get('waypoint') or not points:
+            return arrival
+        from tools.live_pathing import straight_handoff_distance
+        return straight_handoff_distance(
+            (float(player[0]), float(player[2])), state['waypoint'], points[0],
+            arrival=arrival, speed=self._speed, floor=FARM_WAYPOINT_PREFETCH_DISTANCE)
 
     def set_guaji_auto_place(
         self,
@@ -3699,14 +3736,17 @@ class FeatureSession:
                     break
                 self._emit("resell_state", {"enabled": True, "text": "等待中"})
                 # 购买成交优先唤醒；没有购买时按半小时定时执行一次完整提取与核对。
-                deadline = time.monotonic() + RESELL_PERIODIC_SECONDS
+                retry_soon = self._resell_retry_soon
+                wait_seconds = RESELL_RETRY_SECONDS if retry_soon else RESELL_PERIODIC_SECONDS
+                deadline = time.monotonic() + wait_seconds
                 while not self._resell_stop.is_set() and not self._stop.is_set():
                     if self._resell_wake.is_set():
                         self._resell_wake.clear()
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        self._resell_log("定时核对（每 30 分钟）：提取交易行物品、邮件并检查挂单")
+                        if not retry_soon:
+                            self._resell_log("定时核对（每 30 分钟）：提取交易行物品、邮件并检查挂单")
                         break
                     self._resell_wake.wait(min(0.5, remaining))
         except Exception as exc:
@@ -3715,10 +3755,10 @@ class FeatureSession:
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
     def _trading_resell_cycle(self, *, first_cycle: bool) -> bool:
-        from tools.trading_resell import (available_to_list, listing_price,
+        from tools.trading_resell import (PendingListingConflict, available_to_list, listing_price,
                                           profit_preview, record_sale_mails,
-                                          save_pending_listing, save_rule_remaining)
-        from tools.bag_preview import BagReader, read_bag_inventory
+                                          save_listing_confirmation, save_pending_listing)
+        from tools.bag_preview import BagReader, BagSnapshotChanged, read_bag_inventory
         from tools.mail_daily import claim_all, read_mail_details, read_mail_states
 
         def sellable_by_config(inventory: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
@@ -3729,7 +3769,28 @@ class FeatureSession:
             return by_config
 
         client = None
+        self._resell_retry_soon = False
+        bag_locked = False
+
+        def try_bag_operation() -> bool:
+            nonlocal bag_locked
+            bag_locked = self._bag_operation_lock.acquire(blocking=False)
+            if not bag_locked:
+                self._resell_retry_soon = True
+                self._resell_log(f"背包操作繁忙，本轮跳过，{RESELL_RETRY_SECONDS:g} 秒后重试")
+            return bag_locked
+
+        def release_bag_operation() -> None:
+            nonlocal bag_locked
+            if bag_locked:
+                self._bag_operation_lock.release()
+                bag_locked = False
+
         try:
+            if any(rule.get("pending_listing") for rule in self._resell_rules):
+                raise PendingListingConflict("有待确认上架记录")
+            if not try_bag_operation():
+                return True
             if first_cycle:
                 self._resell_log("后台启动；先批量提取挂单，再收取邮件并确认背包后上架")
             else:
@@ -3856,6 +3917,7 @@ class FeatureSession:
             if self._resell_stop.is_set() or self._stop.is_set():
                 return True
             sellable_inventory = sellable_by_config(read_bag_inventory(pm, bridge, scene, reader=reader))
+            release_bag_operation()
             blocked_markets: set[tuple[int, int]] = set()
             announce = first_cycle or mail_changed
             for rule in tuple(self._resell_rules):
@@ -3932,90 +3994,78 @@ class FeatureSession:
                         break
                     if self._trading_scene() != scene:
                         raise RuntimeError("游戏场景已变化，停止转卖")
-                    qty = min(int(item["count"]), planned_left)
-                    if qty <= 0:
+                    try:
+                        price_info = self._query_resell_price_version(
+                            client, config_id=config_id,
+                            should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
+                    except Exception as exc:
+                        self._resell_log(f"{rule['name']}：无法获取上架价格版本（{exc}），本条跳过")
                         break
-                    listing_attempts = 3
-                    confirmed = False
-                    failed_version: int | None = None
-                    for listing_attempt in range(listing_attempts):
-                        if self._resell_stop.is_set() or self._stop.is_set():
-                            break
+                    price_version = int(price_info["version"])
+                    if not try_bag_operation():
+                        return True
+                    if self._resell_stop.is_set() or self._stop.is_set():
+                        return True
+                    if self._trading_scene() != scene:
+                        raise RuntimeError("游戏场景已变化，停止转卖")
+                    # 查价期间挂机仍可出售；派发前重新核对原堆叠和可售总量。
+                    sellable_inventory = sellable_by_config(read_bag_inventory(pm, bridge, scene, reader=reader))
+                    fresh_candidates = [row for row in sellable_inventory.get(config_id, ())
+                                        if not row["name"] or row["name"] == rule["name"]]
+                    fresh_item = next((row for row in fresh_candidates if row["item_id"] == item["item_id"]), None)
+                    if planned_left == planned_total and sum(row["count"] for row in fresh_candidates) < rule["min_list_count"]:
+                        self._resell_log(f"{rule['name']}：派发前可售数量已低于起挂门槛，本条跳过")
+                        release_bag_operation()
+                        break
+                    if fresh_item is None:
+                        release_bag_operation()
+                        continue
+                    baseline_count = int(fresh_item["count"])
+                    qty = min(baseline_count, planned_left)
+                    pending = {"item_id": item["item_id"], "count": qty, "price": ask}
+                    if self._resell_progress_path is not None:
                         try:
-                            price_info = self._query_resell_price_version(
-                                client, config_id=rule["config_id"],
-                                should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
-                        except Exception as exc:
-                            if listing_attempt == 0:
-                                raise RuntimeError(f"{rule['name']}：无法获取上架价格版本：{exc}")
-                            self._resell_log(f"{rule['name']}：价格版本变化后重查价格版本失败：{exc}")
-                            break
-                        price_version = int(price_info.get("version") or 0)
-                        if listing_attempt > 0:
-                            changes = []
-                            if failed_version is not None and price_version != failed_version:
-                                changes.append(f"价格版本 v{failed_version}→v{price_version}")
-                            if rule["price_mode"] == "market":
-                                try:
-                                    fresh_quote, _ = self._lookup_resell_reference(
-                                        client, config_id=config_id, money_type=rule["money_type"], name=rule["name"],
-                                        should_stop=lambda: self._stop.is_set() or self._resell_stop.is_set())
-                                except Exception as exc:
-                                    self._resell_log(f"{rule['name']}：价格版本变化后重查明细失败：{exc}")
-                                    break
-                                if fresh_quote.low_price_gap is not None:
-                                    lower, upper = fresh_quote.low_price_gap
-                                    self._resell_log(
-                                        f"{rule['name']}：上架请求派发后重查发现低价断层 {lower} → {upper}，保留待确认记录")
-                                    break
-                                if fresh_quote.lowest_price != market_reference:
-                                    changes.append(f"最低挂单价 {market_reference}→{fresh_quote.lowest_price}")
-                                    market_reference = fresh_quote.lowest_price
-                                    ask = listing_price(rule, market_reference)
-                                    net_after_tax = profit_preview(ask_price=ask, cost_price=0)["net_after_tax"]
-                            if not changes:
-                                break
-                            self._resell_log(
-                                f"{rule['name']}：游戏提示价格版本变化，已刷新最低挂单价（{'，'.join(changes)}），"
-                                f"改按 {ask} 重新上架（税后到手 {net_after_tax}/件）")
-                        pending = {"item_id": item["item_id"], "count": qty, "price": ask}
-                        if self._resell_progress_path is not None:
                             save_pending_listing(self._resell_progress_path, rule["rule_id"], pending)
-                        self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": pending})
-                        self._resell_log(f"上架请求：{rule['name']} ×{qty}，单价 {ask}；正在等待背包变化确认")
-                        with client.write_guard():
-                            response = json.loads(bridge.trading_list_item(
-                                scene_address=scene, item_id=item["item_id"], count=qty, price=ask,
-                                price_version=price_version))
-                        if response.get("dispatched") != 1:
-                            raise RuntimeError(f"{rule['name']}上架派发状态未知，待确认记录已保留")
-                        baseline_count = int(item["count"])
-                        confirmed = False
-                        for _ in range(50):
-                            if self._resell_stop.wait(0.2) or self._stop.is_set():
-                                break
+                        except OSError as exc:
+                            self._resell_retry_soon = True
+                            self._resell_log(f"{rule['name']}：上架前保存待确认记录失败，未发送上架请求；"
+                                            f"{RESELL_RETRY_SECONDS:g} 秒后重试：{exc}")
+                            return True
+                    # 写前日志已落盘才允许发请求；任何后续异常都必须保留待确认记录。
+                    rule["pending_listing"] = pending
+                    self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": pending})
+                    self._resell_log(f"上架请求：{rule['name']} ×{qty}，单价 {ask}；正在等待背包变化确认")
+                    with client.write_guard():
+                        response = json.loads(bridge.trading_list_item(
+                            scene_address=scene, item_id=item["item_id"], count=qty, price=ask,
+                            price_version=price_version))
+                    if response.get("dispatched") != 1:
+                        raise RuntimeError(f"{rule['name']}上架派发状态未知")
+                    for _ in range(50):
+                        if self._resell_stop.wait(0.2) or self._stop.is_set():
+                            raise RuntimeError(f"{rule['name']}上架确认已中断")
+                        if self._trading_scene() != scene:
+                            raise RuntimeError("游戏场景已变化，无法确认上架结果")
+                        try:
                             current_inventory = read_bag_inventory(pm, bridge, scene, reader=reader)
-                            current_count = sum(row["count"] for row in current_inventory if row["item_id"] == item["item_id"])
-                            if current_count <= baseline_count - qty:
-                                confirmed = True
-                                sellable_inventory = sellable_by_config(current_inventory)
-                                break
-                        if confirmed:
+                        except BagSnapshotChanged:
+                            continue  # 只补读快照，不重发上架。
+                        current_count = sum(row["count"] for row in current_inventory if row["item_id"] == item["item_id"])
+                        if current_count <= baseline_count - qty:
+                            sellable_inventory = sellable_by_config(current_inventory)
                             break
-                        failed_version = price_version
-                        if listing_attempt + 1 >= listing_attempts:
-                            break
-                        if self._resell_stop.is_set() or self._stop.is_set():
-                            break
-                    if not confirmed:
-                        raise RuntimeError(f"{rule['name']}上架结果未能从背包变化确认；待确认记录已保留，禁止自动重试")
+                    else:
+                        raise RuntimeError(f"{rule['name']}上架结果未能从背包变化确认")
+                    release_bag_operation()
                     remaining = -1 if remaining == -1 else max(0, remaining - qty)
                     if self._resell_progress_path is not None:
-                        save_rule_remaining(self._resell_progress_path, rule["rule_id"], remaining)
-                        save_pending_listing(self._resell_progress_path, rule["rule_id"], None)
-                    self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": None})
+                        try:
+                            save_listing_confirmation(self._resell_progress_path, rule["rule_id"], pending, remaining)
+                        except Exception as exc:
+                            raise RuntimeError(f"{rule['name']}背包已确认上架，但保存剩余数量失败：{exc}") from exc
                     rule["remaining_count"] = remaining
                     rule["pending_listing"] = None
+                    self._emit("resell_pending", {"rule_id": rule["rule_id"], "pending_listing": None})
                     self.trading_resell_history.record_listing(
                         name=rule["name"], count=qty, price=ask)
                     self._emit("trading_resell_history", None)
@@ -4025,17 +4075,18 @@ class FeatureSession:
                     if remaining == 0 or planned_left <= 0:
                         break
             return True
-        except RuntimeError as exc:
-            message = str(exc)
-            if "待确认" in message or "上架结果未能从背包变化确认" in message:
-                self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
-                return False
-            self._resell_log(f"本轮异常：{type(exc).__name__}: {exc}")
-            return True
         except Exception as exc:
-            self._resell_log(f"本轮异常：{type(exc).__name__}: {exc}")
+            if isinstance(exc, PendingListingConflict) or any(rule.get("pending_listing") for rule in self._resell_rules):
+                self._resell_log(f"已停止：{type(exc).__name__}: {exc}；待确认记录已保留，请核对游戏挂单，禁止自动重发")
+                return False
+            if isinstance(exc, BagSnapshotChanged):
+                self._resell_retry_soon = True
+                self._resell_log(f"{exc}，本轮跳过，{RESELL_RETRY_SECONDS:g} 秒后重试")
+            else:
+                self._resell_log(f"本轮异常：{type(exc).__name__}: {exc}")
             return True
         finally:
+            release_bag_operation()
             if client is not None:
                 try:
                     client.release_sweep_capture()
@@ -5628,6 +5679,42 @@ class FeatureSession:
             return min(float(value), 3.0)
         return float(value)
 
+    def _farm_first_hurt_skip(self, pm: Any, role: str, row: dict[str, Any],
+                              fields: dict[str, Any], now: float) -> str:
+        """Filter only on a directly read foreign first-hit owner."""
+        from tools.live_combat import read_monster_first_hurt_owner
+
+        if fields.get("_lost_observation"):
+            return ""
+        try:
+            unit_id = int(fields.get("unit_id") or 0)
+            address = int(str(fields.get("unit_address") or "0"), 0)
+            owner = read_monster_first_hurt_owner(pm, address, unit_id)
+        except Exception:  # noqa: BLE001 — 没读到归属就照常选怪
+            return ""
+        if not owner or (role and "\ufffd" not in role and owner == role):
+            return ""
+        if now >= self._farm_first_hurt_log_at:
+            self._farm_first_hurt_log_at = now + 3.0
+            self._log("挂机", f"跳过 {row.get('name') or '怪物'}：首伤归属 {owner}")
+            self._combat_event("farm_first_hurt_owner_skip", target_id=unit_id,
+                               target_name=row.get("name"), owner=owner)
+        return owner
+
+    def _farm_release_foreign_target(self, bridge: Any, scene: int, unit_id: int) -> None:
+        if not unit_id or unit_id != self._auto_farm_last_target:
+            return
+        try:
+            self._farm_action(bridge.pause_auto_attack, scene_address=scene, timeout=1.0)
+        except _FarmDodgePriority:
+            raise
+        except Exception:  # noqa: BLE001 — 尝试换到其他目标
+            pass
+        self._auto_farm_last_target = 0
+        self._auto_farm_last_unit = 0
+        self._auto_farm_hp = None
+        self._farm_last_hit_release()
+
     def _farm_named_target(self, player: tuple[float, float, float], scene: int,
                            radius: float, *, snapshot: Any = None,
                            route_anchor: tuple[float, float] | None = None,
@@ -5654,6 +5741,9 @@ class FeatureSession:
         best_meta: tuple[int, int, str, tuple[float, float, float], bool] | None = None
         seen: list[tuple[int, str]] = []
         now = time.monotonic()
+        pm = self._pm
+        hero = _read_ptr(pm, scene + 104) if pm is not None else 0
+        role = _read_utf16(pm, _read_ptr(pm, hero + 112)) if hero else ""
         for row, fields in parsed_entities(snapshot.entities):
             if fields.get("config_type") != 3 or fields.get("is_dead") or fields.get("is_disposed"):
                 continue
@@ -5669,15 +5759,15 @@ class FeatureSession:
             elif name_tier(name, tiers) is None:
                 continue
             unit_id = int(fields.get('unit_id') or 0)
-            if (self._range_farm_retry_blocked.get(unit_id, 0.0) > now
-                    or self._farm_other_attack.get(unit_id, 0.0) > now
-                    or self._auto_farm_skip.get(unit_id, 0.0) > now):
-                continue
             position = fields.get("position")
             if not position or len(position) < 3:
                 continue
             distance = unit_distance(player, position)
             if distance is None or distance > radius:
+                continue
+            if (self._auto_farm_skip.get(unit_id, 0.0) > now
+                    or (self._range_farm_retry_blocked.get(unit_id, 0.0) > now
+                        and distance > attack_distance)):
                 continue
             if elite and distance > attack_distance:
                 continue
@@ -5692,6 +5782,8 @@ class FeatureSession:
                     # 偏离去簇路线太远：不为了路边怪横向拐过去再掉头回来。
                     continue
             if best is None or distance < best[2]:
+                if not elite and self._farm_first_hurt_skip(pm, role, row, fields, now):
+                    continue
                 best = (float(position[0]), float(position[2]), float(distance))
                 best_meta = (
                     unit_id,
@@ -6009,7 +6101,12 @@ class FeatureSession:
         self._range_farm_return = None
         self._range_farm_move = None
 
-    def _switch_farm_line(self, reason: str) -> bool:
+    def _may_dispatch_death_line_switch(self) -> bool:
+        with self._state_lock:
+            return (self._farm_death_line_switch and self._farm_line_deaths >= 2
+                    and (self._range_farm or self._auto_farm) and not self._farm_death_active)
+
+    def _switch_farm_line(self, reason: str, *, after_death: bool = False) -> bool:
         """发起切到下一线（当前线 +1）；是否真的切成功要等后续回读确认。
 
         游戏侧的切线是异步的：派发成功不代表切过去了。这里只负责发起，
@@ -6018,6 +6115,9 @@ class FeatureSession:
         """
         now = time.monotonic()
         with self._state_lock:
+            if after_death and (not self._farm_death_line_switch or self._farm_line_deaths < 2
+                                or not (self._range_farm or self._auto_farm)):
+                return False
             if self._farm_line_switch_target:
                 return False   # 上一次还在等确认，不重复派发
             if self._farm_death_active:
@@ -6038,7 +6138,12 @@ class FeatureSession:
         except Exception:  # noqa: BLE001 — 读不到线路就按 1 线处理
             line = 0
         state = self._farm_line_state()
-        dispatched = state.start(now, line, self.switch_line,
+        if after_death and not self._may_dispatch_death_line_switch():
+            return False
+        send = self.switch_line
+        if after_death:
+            send = lambda target: self.switch_line(target, may_dispatch=self._may_dispatch_death_line_switch)
+        dispatched = state.start(now, line, send,
                                  lambda message: self._log("范围挂机", f"{reason}，{message}"))
         self._save_farm_line_state(state)
         return dispatched
@@ -6112,7 +6217,7 @@ class FeatureSession:
         """
         now = time.monotonic()
         with self._state_lock:
-            if not (self._range_farm or self._auto_farm):
+            if not self._farm_death_line_switch or not (self._range_farm or self._auto_farm):
                 return
             if self._farm_line_death_at and now - self._farm_line_death_at >= 1800.0:
                 # 半小时没死过：上一次死亡不算“连续”。
@@ -6152,6 +6257,15 @@ class FeatureSession:
         if self._farm_death_active:
             # 复活由保障线程处理；躺尸时不能继续追怪/出手并重建旧战斗状态。
             return
+        with self._state_lock:
+            range_enabled = self._range_farm
+            auto_enabled = self._auto_farm
+            range_value = self._range_farm_range
+            anchor = self._range_farm_anchor
+        if not (range_enabled or auto_enabled):
+            if self._farm_dodge is not None and self._farm_dodge._enabled:
+                self._farm_dodge.set_enabled(False)
+            return
         self._farm_watch_observe(time.monotonic())
         self._log_slow_bridge_commands()
         dodge = self._farm_dodge
@@ -6169,14 +6283,14 @@ class FeatureSession:
             self._range_farm_retry = None
             self._range_farm_retry_target = 0
             self._range_farm_next_move = 0.0
-        with self._state_lock:
-            range_enabled = self._range_farm
-            auto_enabled = self._auto_farm
-            range_value = self._range_farm_range
-            anchor = self._range_farm_anchor
-        if not (range_enabled or auto_enabled):
-            return
         now_tick = time.monotonic()
+        if self._farm_heal_pending:
+            try:
+                self._observe_farm_heal(now_tick)
+            except Exception:  # noqa: BLE001 — 无法回读不能阻断挂机。
+                pending = self._farm_heal_pending
+                if pending and now_tick >= pending['deadline']:
+                    self._farm_heal_pending = None
         # 监测避让优先于巡逻/切线：来人时站街或停手，别继续满图走。
         if self._watch_guard_tick(now_tick, range_enabled=range_enabled):
             return
@@ -6187,12 +6301,11 @@ class FeatureSession:
             self._log("范围挂机", f"切线确认异常：{exc}")
         with self._state_lock:
             retry_at = float(self._farm_line_switch_retry_at or 0.0)
-            deaths = int(self._farm_line_deaths or 0)
-        if retry_at and now_tick >= retry_at and deaths >= 2:
+        if retry_at and now_tick >= retry_at and self._may_dispatch_death_line_switch():
             with self._state_lock:
                 self._farm_line_switch_retry_at = 0.0
             try:
-                self._switch_farm_line("本线连续死亡 2 次")
+                self._switch_farm_line("本线连续死亡 2 次", after_death=True)
             except Exception as exc:  # noqa: BLE001
                 self._log("范围挂机", f"切线重试异常：{exc}")
         # 定时切线：默认两小时一次，到点就切（正在打的怪先打完）。
@@ -6276,6 +6389,11 @@ class FeatureSession:
                 if rejoin_distance is not None and rejoin_distance <= attack_distance + 8.0:
                     self._tick_auto_farm(patrol=True, snapshot=snapshot, local_only=True)
                     return
+        if (self._farm_meditation_enabled and snapshot is not None and snapshot.scene_address == scene
+                and self._farm_recover_between_targets(
+                    pm, bridge, snapshot, _read_ptr(pm, scene + 104), self._auto_farm_last_target,
+                    time.monotonic())):
+            return
         # 范围挂机在没有遇到怪时会直接巡图/返程，此前不会进入打怪内核，
         # 导致面前的掉落盒也完全不检查。拾取独立于选怪，在这里先处理。
         if snapshot is not None and self._farm_loot_drops:
@@ -6374,29 +6492,45 @@ class FeatureSession:
                 self._clear_range_farm_pursuit()
                 self._combat_event('farm_encounter_end', route_anchor=anchor_xz)
             return
+        changed_cluster = False
+        if self._range_farm_wander and snapshot is None:
+            self._wander_search.reset()
         if self._range_farm_wander and snapshot is not None:
             from tools.live_combat import name_tier, parsed_entities, parse_name_tiers
             tiers = parse_name_tiers(self._range_farm_name)
+            positions = self._wander_cluster_positions.get(tuple(anchor_xz), ())
             present = any(
                 fields.get('config_type') == 3 and not fields.get('is_dead') and not fields.get('is_disposed')
                 and (name_tier(row.get('name', ''), tiers) is not None
                      or (self._auto_farm_elite_mode == 'fight'
                          and self._is_farm_elite(pm, fields, name=row.get('name', ''))))
-                for row, fields in parsed_entities(snapshot.entities))
-            # 整个怪簇（不是只看中心）已进入前视区域，才允许提前判空。
-            positions = self._wander_cluster_positions.get(tuple(anchor_xz), ())
+                and any(math.hypot(pos[0] - x, pos[2] - z) <= attack_distance
+                        for x, z in positions)
+                for row, fields in parsed_entities(snapshot.entities)
+                if (pos := fields.get('position')) and len(pos) >= 3)
+            # 只用当前簇附近的怪取消判空；簇外的同名怪不会令路线继续奔向空簇。
             if self._wander_search.missing(
                     (self._map_id, tuple(anchor_xz), self._range_farm_name),
                     positions, (player[0], player[2]), snapshot, time.monotonic(), present=present):
                 # 保障和反击仍有优先权，不能为了提前换簇压住恢复。
+                self._range_farm_idle_return = False
                 self._tick_auto_farm(patrol=True, snapshot=snapshot)
-                if self._range_farm_idle_return:
-                    self._log('巡图', '行进中连续确认前方怪簇无候选，不再走到簇中心')
-                    self._wander_advance(time.monotonic())
-                return
+                if not self._range_farm_idle_return or (
+                        self._farm_dodge is not None and (self._farm_dodge.active or self._farm_dodge.casting)):
+                    return
+                self._log('巡图', '行进中连续确认前方怪簇无候选，不再走到簇中心')
+                self._wander_advance(time.monotonic())
+                next_anchor = self._range_farm_anchor
+                if next_anchor is None or next_anchor == anchor_xz:
+                    return
+                anchor_xz = next_anchor
+                distance = math.hypot(player[0] - anchor_xz[0], player[2] - anchor_xz[1])
+                if distance <= self._wander_arrival_distance():
+                    return
+                changed_cluster = True
         arrive_radius = (self._wander_arrival_distance()
                          if self._range_farm_wander else range_value)
-        if distance <= range_value:
+        if distance <= range_value and not changed_cluster:
             if self._range_farm_wander and distance <= arrive_radius:
                 # 已经走到簇中心附近：这一簇里的怪（哪怕十几米外）都可以追。
                 self._range_farm_wander_arrived = True
@@ -6430,7 +6564,7 @@ class FeatureSession:
             if not self._range_farm_idle_return or distance <= 2.0:
                 self._range_farm_return = None
                 return
-        if distance > range_value:
+        if distance > range_value and not changed_cluster:
             hero = _read_ptr(pm, scene + 104)
             attack_distance = self._farm_attack_distance(pm, bridge, scene, hero)
             nearby = (named_target if named_target is not None
@@ -6515,11 +6649,7 @@ class FeatureSession:
             else:
                 returning['worse_since'] = 0.0
             arrival = self._farm_route_arrival_distance(returning, player=player)
-            # 骑马/加速赶路时提前切下一个队列路点：等到 2m 内才下发，
-            # 客户端每个点都会停一下，画面上就是一顿一顿。
-            advance = (max(arrival, FARM_WAYPOINT_PREFETCH_DISTANCE)
-                       if returning.get('remaining_waypoints') and not returning.get('waypoint_is_corner')
-                       else arrival)
+            advance = self._farm_route_handoff_distance(returning, player, arrival)
             if (math.dist(current, returning['waypoint']) > advance
                     and now - returning['progress_at'] < 2.0):
                 return
@@ -6739,9 +6869,127 @@ class FeatureSession:
                 f"角色=({player[0]:.1f},{player[2]:.1f})，挂机点={anchor_xz}，受阻次数={return_stalls}",
             )
 
+    def _observe_farm_heal(self, now: float) -> None:
+        pending = self._farm_heal_pending
+        if not pending:
+            return
+        if self._scene_address != pending['scene']:
+            self._farm_heal_pending = None
+            return
+        hero, skill_id = pending['hero'], pending['skill_id']
+        cast = pending['casts'].read(hero)
+        buffs = pending['buffs'].read(hero)
+        if ((cast and cast.get('skill_id') == skill_id)
+                or any(buff.get('config_id') in pending['buff_ids'] for buff in buffs)):
+            self._farm_heal_pending = None
+            self._farm_heal_next_at = max(self._farm_heal_next_at, pending['sent_at'] + pending['cooldown'])
+            self._log('挂机', f"PID {self.pid} 一气吞元功已确认施放（技能 {skill_id}，目标 {pending['target']}）")
+        elif now >= pending['deadline']:
+            self._farm_heal_pending = None
+            self._farm_heal_next_at = max(self._farm_heal_next_at, now + 4.0)
+            if now - self._farm_heal_failure_at >= 20.0:
+                self._farm_heal_failure_at = now
+                self._log('挂机', f"PID {self.pid} 一气吞元功未确认（技能 {skill_id}，目标 {pending['target']}），稍后重试")
+
+    def _tick_farm_heal(self, pm: Any, bridge: Any, scene: int, hero: int, now: float,
+                        target: int, target_name: str) -> bool:
+        """一气吞元功需要攻击目标；期间没目标就交给打坐或正常选怪。"""
+        if (not self._farm_heal_enabled or self._farm_recovery or self._farm_meditation_context
+                or self._farm_heal_pending or now < self._farm_heal_next_at or not (hero and target)):
+            return False
+        self._farm_heal_next_at = now + 0.4
+        try:
+            from tools.live_combat import read_unit_health
+            from tools.skill_runtime import BuffReader, SkillStartReader
+
+            health = read_unit_health(pm, hero)
+            if not health:
+                return False
+            current, maximum = health
+            if not (0 < current <= maximum and current * 100 < maximum * self._farm_heal_threshold):
+                return False
+            casts, buffs = SkillStartReader(pm), BuffReader(pm)
+            casts.read(hero)
+            buffs.read(hero)
+
+            def cast() -> dict | None:
+                if (not self._farm_heal_enabled or not (self._auto_farm or self._range_farm)
+                        or (self._dungeon is not None and self._dungeon.active)
+                        or self._scene_address != scene or self._bridge is not bridge):
+                    return None
+                return bridge.cast_farm_heal(scene_address=scene, target_address=target)
+
+            result = self._farm_action(cast)
+            if not result:
+                return False
+            finished = time.monotonic()
+            if result.get('dispatched') is True:
+                skill_id = int(result['skill_id'])
+                info = _farm_skill_catalog().skill(skill_id)
+                self._farm_heal_pending = {
+                    'scene': scene, 'hero': hero, 'skill_id': skill_id, 'target': target_name,
+                    'sent_at': finished, 'deadline': finished + 2.5,
+                    'cooldown': max(1.0, float(result.get('skill_cd_ms') or 45000) / 1000),
+                    'casts': casts, 'buffs': buffs, 'buff_ids': set(getattr(info, 'self_buffs', ())),
+                }
+                self._farm_heal_next_at = finished + 2.5
+                return True
+            cooldown = float(result.get('cooldown_ms') or 0) / 1000
+            self._farm_heal_next_at = finished + min(5.0, max(2.0, cooldown))
+            reason = result.get('reason')
+            if reason and reason != 'cooldown' and finished - self._farm_heal_failure_at >= 20.0:
+                self._farm_heal_failure_at = finished
+                detail = {'skill_not_equipped_or_unreadable': '武学槽未装备或暂不可读',
+                          'target_unavailable': '当前锁定的敌人已失效',
+                          'skill_state_unreadable': '技能冷却状态无法确认'}.get(reason, reason)
+                self._log('挂机', f'PID {self.pid} 一气吞元功未请求：{detail}')
+        except _FarmDodgePriority:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 技能失败不能阻断挂机。
+            self._farm_heal_next_at = time.monotonic() + 30.0
+            self._log('挂机', f'PID {self.pid} 一气吞元功暂不可用：{exc}')
+        return False
+
+    def _begin_farm_meditation(self, pm: Any, bridge: Any, scene: int, hero: int,
+                               now: float, *, task: bool) -> bool:
+        from tools.skill_runtime import read_meditation_state
+
+        already_sitting = read_meditation_state(pm, hero) is True
+        if not already_sitting:
+            binding = self._position_binding
+            manager = int(binding.manager) if binding is not None else 0
+            kwargs: dict[str, Any] = {'scene_address': scene}
+            if (not task and manager and self._scene_address == scene and self._hero_move_manager_class
+                    and _read_ptr(pm, manager) == self._hero_move_manager_class):
+                kwargs['manager_address'] = manager
+            self._farm_action(bridge.meditate, **kwargs)
+        self._farm_meditation_confirmed = already_sitting
+        self._farm_meditation_confirm_by = now + 2.5
+        if not task:
+            self._clear_range_farm_pursuit()
+            self._range_farm_return = None
+            self._range_farm_next_move = 0.0
+            self._range_farm_idle_return = False
+        return already_sitting
+
+    def _farm_meditation_state_error(self, pm: Any, hero: int, now: float) -> str | None:
+        from tools.skill_runtime import read_meditation_state
+
+        sitting = read_meditation_state(pm, hero)
+        if sitting is True:
+            if not self._farm_meditation_confirmed:
+                self._farm_meditation_confirmed = True
+                self._log("挂机", f"PID {self.pid} 已确认打坐（Buff 2172011）")
+            return None
+        if self._farm_meditation_confirmed:
+            return "打坐状态已解除" if sitting is False else None
+        if now >= self._farm_meditation_confirm_by:
+            return "未检测到打坐 Buff" if sitting is False else "无法读回打坐状态"
+        return None
+
     def _farm_meditate_if_needed(self, pm: Any, bridge: Any, scene: int, hero: int,
                                  *, enabled_by_default: bool = False) -> None:
-        """每次无怪阶段最多请求一次，避免重复 Z 切换取消打坐。
+        """无怪时请求打坐，等客户端确认状态后再继续等回血。
 
         挂机页的打坐按阈值判断：生命高于阈值时无怪就直接换簇，不能坐下
         用打坐上下文压住巡图；坐下后生命 8 秒没有增长就放弃本次打坐。
@@ -6769,18 +7017,23 @@ class FeatureSession:
             return
         now = time.monotonic()
         if self._farm_meditation_context == context:
-            if health[0] > self._farm_meditation_hp:
+            reason = self._farm_meditation_state_error(pm, hero, now)
+            if health[0] < self._farm_meditation_hp:
+                reason = "生命下降"
+            elif health[0] > self._farm_meditation_hp:
                 self._farm_meditation_hp = int(health[0])
                 self._farm_meditation_progress_at = now
             elif now - self._farm_meditation_progress_at >= 8.0:
+                reason = reason or "生命 8 秒未增长"
+            if reason:
                 self._farm_meditation_context = None
                 self._farm_meditation_retry_at = now + 8.0
-                self._log("挂机", f"打坐后生命 8 秒未增长（{health[0]}/{health[1]}），继续挂机")
+                self._log("挂机", f"PID {self.pid} {reason}（生命 {health[0]}/{health[1]}），继续挂机")
             return
         if now < self._farm_meditation_retry_at:
             return
         try:
-            self._farm_action(bridge.meditate, scene_address=scene)
+            already_sitting = self._begin_farm_meditation(pm, bridge, scene, hero, now, task=enabled_by_default)
         except _FarmDodgePriority:
             self._farm_meditation_context = None
             raise
@@ -6792,7 +7045,8 @@ class FeatureSession:
             self._farm_meditation_hp = int(health[0])
             self._farm_meditation_progress_at = now
             hint = "" if enabled_by_default else f" 低于 {threshold:g}%"
-            self._log("挂机", f"无怪且生命 {health[0]}/{health[1]}{hint}，请求打坐回血")
+            action = "已在打坐" if already_sitting else "已调用打坐入口，等待状态确认"
+            self._log("挂机", f"PID {self.pid} 无怪且生命 {health[0]}/{health[1]}{hint}，{action}")
 
     def _farm_recover_between_targets(self, pm: Any, bridge: Any, snapshot: Any,
                                       hero: int, previous_target: int, now: float,
@@ -6831,12 +7085,16 @@ class FeatureSession:
                 self._farm_meditation_context = None
                 self._log("挂机", f"生命恢复至 {current}/{maximum}，继续攻击")
                 return False
-            if current < recovery["health"] or now - recovery["progress_at"] >= 8:
-                reason = "生命下降" if current < recovery["health"] else "生命长时间未增长"
+            reason = self._farm_meditation_state_error(pm, hero, now)
+            if current < recovery["health"]:
+                reason = "生命下降"
+            elif now - recovery["progress_at"] >= 8:
+                reason = reason or "生命长时间未增长"
+            if reason:
                 self._farm_recovery = None
                 self._farm_meditation_context = None
                 self._farm_meditation_retry_at = now + 8.0
-                self._log("挂机", f"PID {self.pid} 打坐请求后{reason}（生命 {current}/{maximum}），退出等待")
+                self._log("挂机", f"PID {self.pid} {reason}（生命 {current}/{maximum}），退出等待")
                 return False
             if current > recovery["health"]:
                 recovery["progress_at"] = now
@@ -6844,10 +7102,16 @@ class FeatureSession:
             return True
         if current * 100 >= maximum * threshold:
             return False
-        # 只发送一次 Z；发送失败不阻挡后续战斗。
-        if self._farm_meditation_context != context:
+        # 承接空场分支的同一次打坐请求，避免再次调用取消已经生效的打坐。
+        started = self._farm_meditation_context != context
+        if started:
             try:
-                self._farm_action(bridge.meditate, scene_address=snapshot.scene_address)
+                if not enabled_by_default and self._farm_mount is not None:
+                    if self._farm_action(self._farm_mount.ensure_dismounted, snapshot.scene_address, hero, now,
+                                         interrupt_mount=True):
+                        return True
+                already_sitting = self._begin_farm_meditation(
+                    pm, bridge, snapshot.scene_address, hero, now, task=enabled_by_default)
             except _FarmDodgePriority:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -6861,7 +7125,9 @@ class FeatureSession:
         self._auto_farm_last_target = 0
         self._auto_farm_last_unit = 0
         self._auto_farm_hp = None
-        self._log("挂机", f"PID {self.pid} 生命 {current}/{maximum} 低于 {threshold:g}%，已请求打坐，等待恢复至 {target_percent:g}%")
+        if started:
+            action = "已在打坐" if already_sitting else "已调用打坐入口，等待状态确认"
+            self._log("挂机", f"PID {self.pid} 生命 {current}/{maximum} 低于 {threshold:g}%，{action}，目标 {target_percent:g}%")
         return True
 
     def _task_recover_between_targets(self, snapshot: Any, hero: int, previous_target: int) -> bool:
@@ -7452,7 +7718,7 @@ class FeatureSession:
         with self._state_lock:
             enabled = self._farm_loot_drops
             blocked = ("角色死亡" if self._farm_death_active else
-                       "正在打坐" if self._farm_meditation_context else "")
+                       "等待打坐回血" if self._farm_meditation_context else "")
             if not enabled or snapshot is None:
                 return False
         from tools.live_combat import parsed_entities, unit_distance
@@ -7970,186 +8236,6 @@ class FeatureSession:
                   f"成交：{record['partner'] or '玩家'} 给了 {got_text or '空'}，"
                   f"付 {gave} 通宝")
 
-    def _mark_other_attacks(self, pm: Any, monsters: list[Any], now: float,
-                            current_target: int, snapshot: Any = None) -> None:
-        """有人正在打这只怪时，短时间内不参与选怪（避免抢别人的怪）。
-
-        只认两种硬证据，拿不到就当“没人抢”，照常打：
-        1. 客户端记录的技能目标（``H_M2C_SkillStart.TargetId``）：是别的单位
-           且这条消息是新的 → 别人在打；是我们就立刻解除旧标记。
-        2. 它正在走向谁（``UMoveDataComponent.MoveTargetPoint``）：移动目标落在
-           别的玩家旁边、且它离那个玩家比离我们近 → 被拉走仇恨。
-
-        不再用“掉血 + 附近有玩家”兜底：自己溅射、别的玩家只是路过都会误判，
-        表现就是追过去又掉头走开、过两秒再回来。标记只维持 6 秒。
-        """
-        from tools.live_combat import (is_player_unit, parsed_entities,
-                                       read_unit_health)
-
-        other_players: list[tuple[float, float]] = []
-        hero_unit_id = 0
-        entities = getattr(snapshot, "entities", None) if snapshot is not None else None
-        if entities:
-            hero_position = self._position
-            for _row, fields in parsed_entities(entities):
-                if not hero_unit_id and str(fields.get("kind") or "") == "角色":
-                    hero_unit_id = int(fields.get("unit_id") or 0)
-                if fields.get("is_dead") or fields.get("is_disposed"):
-                    continue
-                # 人形小怪（乌衣弟子等）配置是怪物表 ID，不能当成别的玩家。
-                if not is_player_unit(fields):
-                    continue
-                position = fields.get("position")
-                if not position or len(position) < 3:
-                    continue
-                try:
-                    px, pz = float(position[0]), float(position[2])
-                except (TypeError, ValueError):
-                    continue
-                if hero_position is not None and math.hypot(
-                        px - float(hero_position[0]),
-                        pz - float(hero_position[2])) <= 2.0:
-                    continue   # 本机角色（kind=角色），不是别的玩家
-                other_players.append((px, pz))
-
-        scene = int(self._scene_address or 0)
-        target_position = None
-        if current_target:
-            for _row, tfields, _distance in monsters:
-                if int(tfields.get("unit_id") or 0) == current_target:
-                    target_position = tfields.get("position")
-                    break
-        keep: set[tuple[int, int]] = set()
-        for row, fields, _distance in monsters:
-            unit_id = int(fields.get("unit_id") or 0)
-            if not unit_id:
-                continue
-            key = (scene, unit_id)
-            keep.add(key)
-            sampled = self._farm_hp_samples.get(key)
-            if sampled is not None and now - sampled[0] < 0.8:
-                continue
-            try:
-                health = read_unit_health(
-                    pm, int(str(fields.get("unit_address") or "0"), 0))
-            except Exception:  # noqa: BLE001 — 单只怪读失败不影响选怪
-                continue
-            if not health or health[1] <= 0 or not 0 <= health[0] <= health[1]:
-                continue
-            self._farm_hp_samples[key] = (now, int(health[0]), int(health[1]))
-            if health[0] >= health[1]:
-                # 满血：没人正在打它，旧标记立刻作废（怪刚刷新时也会走到这）。
-                self._farm_other_attack.pop(unit_id, None)
-                continue
-            if sampled is None or int(health[0]) >= sampled[1]:
-                continue   # 首次采样 / 血量没下降（回血不算被攻击）
-            if len(sampled) > 2 and int(sampled[2]) != int(health[1]):
-                # 上限生命变了：这个 unit_id/地址已经换了另一只怪，掉血不是被人抢。
-                self._farm_other_attack.pop(unit_id, None)
-                continue
-            if unit_id == current_target:
-                continue   # 这是我们自己打出来的伤害
-            if self._farm_own_attacks.get(unit_id, 0.0) > now:
-                continue   # 刚被我们攻击过（已切目标，掉血仍是自己的伤害）
-            if sampled[1] - int(health[0]) < max(1, int(health[1] * 0.01)):
-                continue   # 掉血太少，更像读血量抖动/持续伤害余量，不算抢怪
-            position = fields.get("position")
-            if not position or len(position) < 3:
-                continue
-            if (target_position and len(target_position) >= 3
-                    and math.hypot(float(position[0]) - float(target_position[0]),
-                                   float(position[2]) - float(target_position[2])) <= 8.0):
-                continue   # 当前目标附近的掉血多半是我方溅射
-            monster_x, monster_z = float(position[0]), float(position[2])
-            # 必须先拿到“这只怪在打谁/走向谁”的明确证据才让给别人：只凭
-            # “掉血 + 附近有玩家”就跳过会误判（自己溅射、别的玩家路过），
-            # 表现就是追过去又掉头走开、过两秒再回来。
-            verdict, evidence = self._farm_threat_verdict(
-                pm, fields, unit_id, hero_unit_id, other_players,
-                (monster_x, monster_z), now)
-            if verdict == "mine":
-                # 它正在打我们：立刻解除旧标记，马上参与选怪。
-                self._farm_other_attack.pop(unit_id, None)
-                continue
-            if verdict != "other":
-                continue
-            self._farm_other_attack[unit_id] = now + 6.0
-            if now - self._farm_other_attack_log_at >= 5.0:
-                self._farm_other_attack_log_at = now
-                self._log("挂机",
-                          f"{row.get('name')} 正在被其他玩家攻击（{evidence}），"
-                          f"6 秒内不参与选怪")
-        self._farm_hp_samples = {
-            key: value for key, value in self._farm_hp_samples.items() if key in keep
-        }
-        self._farm_threat_msg = {
-            key: value for key, value in self._farm_threat_msg.items() if key in keep
-        }
-        for unit_id in list(self._farm_other_attack):
-            if self._farm_other_attack[unit_id] <= now:
-                self._farm_other_attack.pop(unit_id, None)
-        for unit_id in list(self._farm_own_attacks):
-            if self._farm_own_attacks[unit_id] <= now:
-                self._farm_own_attacks.pop(unit_id, None)
-
-    def _farm_threat_verdict(self, pm: Any, fields: dict[str, Any], unit_id: int,
-                             hero_unit_id: int,
-                             other_players: list[tuple[float, float]],
-                             monster_xz: tuple[float, float],
-                             now: float) -> tuple[str, str]:
-        """判断“这只怪现在在打谁”：返回 (结论, 证据文本)。
-
-        结论 ``mine`` 是我们的怪、``other`` 明确是别人在打、``unknown`` 没线索。
-        先读客户端缓存的技能目标（``H_M2C_SkillStart.TargetId``）：是自己就是
-        我们的怪；是别的单位、且这条技能消息是最近 10 秒内新出现的，才判为
-        别人在打（老消息可能是很久以前打过别人，不能一直据此跳过）。
-        没有技能目标时看它正走向谁：移动目标落在别的玩家旁边、且它离那个玩家
-        比离我们更近，才算别人拉走了仇恨。
-        """
-        from tools.live_combat import read_monster_threat
-
-        try:
-            threat = read_monster_threat(
-                pm, int(str(fields.get("unit_address") or "0"), 0))
-        except Exception:  # noqa: BLE001 — 读不到就当没线索，交给保守判定
-            threat = {}
-        key = (int(self._scene_address or 0), int(unit_id))
-        message = int(threat.get("skill_message") or 0)
-        fresh = False
-        if message:
-            seen = self._farm_threat_msg.get(key)
-            if not seen or seen[0] != message:
-                # 技能消息对象换了 = 又放了一次技能，目标信息是新的。
-                self._farm_threat_msg[key] = (message, now)
-                fresh = True
-            else:
-                fresh = now - seen[1] <= 10.0
-        else:
-            self._farm_threat_msg.pop(key, None)
-        target_id = int(threat.get("target_id") or 0)
-        if target_id and hero_unit_id:
-            if target_id == hero_unit_id:
-                return "mine", "技能目标是自己"
-            if fresh:
-                return "other", "技能目标是别的单位"
-        move_target = threat.get("move_target")
-        hero_xz = self._position
-        if move_target is not None and hero_xz is not None:
-            if math.hypot(move_target[0] - float(hero_xz[0]),
-                          move_target[1] - float(hero_xz[2])) <= 3.0:
-                return "mine", "正在走向自己"
-        if move_target is not None and other_players:
-            for px, pz in other_players:
-                if math.hypot(move_target[0] - px, move_target[1] - pz) > 3.0:
-                    continue
-                if hero_xz is None:
-                    return "other", "正在走向其他玩家"
-                if (math.hypot(monster_xz[0] - px, monster_xz[1] - pz)
-                        < math.hypot(monster_xz[0] - float(hero_xz[0]),
-                                     monster_xz[1] - float(hero_xz[2])) - 1.0):
-                    return "other", "正在走向其他玩家"
-        return "unknown", ""
-
     def _tick_auto_farm(self, *, patrol: bool = False, allow_move: bool = True,
                         dungeon: Any = None, snapshot: Any = None,
                         local_only: bool = False,
@@ -8255,15 +8341,10 @@ class FeatureSession:
             ):
                 continue
             monsters.append((row, fields, distance))
-        if dungeon is None and monsters:
-            # 血量变化判定“别人正在打这只怪”，选怪时跳过，避免跟着抢。
-            try:
-                self._mark_other_attacks(
-                    pm, monsters, now, int(self._auto_farm_last_target or 0),
-                    snapshot=snapshot)
-            except Exception:  # noqa: BLE001 — 归属判定失败不影响打怪
-                pass
-        if dungeon is None and not patrol and self._farm_last_hit_enabled and monsters:
+        last_hit_enabled = dungeon is None and not patrol and self._farm_last_hit_enabled
+        check_first_hurt = dungeon is None and not last_hit_enabled
+        role = _read_utf16(pm, _read_ptr(pm, hero + 112)) if check_first_hurt and hero and monsters else ""
+        if last_hit_enabled and monsters:
             # 抢尾刀要先有“别人打得多快”的实时数据：采样范围内怪物的血量曲线。
             try:
                 self._last_hit_observe(pm, monsters, range_value, now)
@@ -8319,7 +8400,6 @@ class FeatureSession:
             valid_filter = (self._auto_farm_elite_mode == 'fight' if hint_elite
                             else name_tier(hint_name, tiers) is not None)
             blocked = (self._range_farm_retry_blocked.get(target_id, 0.0) > now
-                       or self._farm_other_attack.get(target_id, 0.0) > now
                        or self._auto_farm_skip.get(target_id, 0.0) > now)
             if (snapshot.scene_address == hint_scene and 0.0 <= age <= FARM_TARGET_SNAPSHOT_GRACE
                     and self._range_farm_pursuit is not None
@@ -8432,23 +8512,28 @@ class FeatureSession:
 
         # 被排除的怪连同原因记下来：日志里要能看出“身边明明有弟子却没打”。
         blocked: list[tuple[float, str, str]] = []
+        release_foreign_target = 0
         for row, fields, distance in monsters:
             is_guaji = guaji_items.is_guaji_unit_config(fields.get("config_id"))
             unit_id = int(fields.get("unit_id") or 0)
             monster_name = str(row.get("name") or "")
             elite = dungeon is None and unit_id in elite_unit_ids
+            current_target = bool(unit_id and unit_id == self._auto_farm_last_target)
+            if (check_first_hurt and not elite and current_target
+                    and (owner := self._farm_first_hurt_skip(pm, role, row, fields, now))):
+                blocked.append((distance, monster_name, f"首伤归属 {owner}"))
+                release_foreign_target = unit_id
+                continue
             elite_limit = range_value + (8.0 if elite and patrol and self._farm_elite_rejoining(unit_id, now) else 0.0)
             if elite and (self._auto_farm_elite_mode != "fight" or distance > elite_limit):
                 blocked.append((distance, monster_name, "精英未开启攻击或超出攻击距离"))
                 continue
             if dungeon is None and patrol and self._range_farm_retry_blocked.get(unit_id, 0) > now:
-                blocked.append((distance, monster_name, "刚追不到，暂时跳过"))
-                continue
-            if dungeon is None and self._farm_other_attack.get(unit_id, 0) > now:
-                # 抢尾刀本来就是要打“别人正在打”的怪，攻击范围内不跳过。
-                if not (self._farm_last_hit_enabled and not patrol
-                        and distance <= range_value):
-                    blocked.append((distance, monster_name, "其他玩家在打"))
+                if distance > range_value or fields.get('_lost_observation'):
+                    blocked.append((distance, monster_name, "刚追不到，暂时跳过"))
+                    continue
+                if unit_id in skipped:
+                    blocked.append((distance, monster_name, "已出手未命中，暂时跳过"))
                     continue
             tier = 0 if elite else name_tier(row["name"], tiers)
             if tier is None:
@@ -8496,6 +8581,11 @@ class FeatureSession:
                                  + (position[2] - player[2]) * (anchor[1] - player[2])) < 0:
                     blocked.append((distance, monster_name, '赶路中不回头追怪'))
                     continue
+            # 普通打怪才限制首伤；抢尾刀允许打别人的怪，精英和 Boss 允许共斗。
+            if (check_first_hurt and not elite and not current_target
+                    and (owner := self._farm_first_hurt_skip(pm, role, row, fields, now))):
+                blocked.append((distance, monster_name, f"首伤归属 {owner}"))
+                continue
             if claim_active and is_guaji:
                 # 刚放出来的那一只最高优先，其他挂机怪次之，普通怪最后。
                 group = (0, -1) if unit_id in claim_ids else (0, tier)
@@ -8504,6 +8594,8 @@ class FeatureSession:
             candidates.append(
                 (group, 0 if distance <= range_value else 1, distance, row, fields)
             )
+        if release_foreign_target:
+            self._farm_release_foreign_target(bridge, snapshot.scene_address, release_foreign_target)
         if dungeon is None:
             if watch_guard != "near":
                 try:
@@ -8518,6 +8610,19 @@ class FeatureSession:
                     if now - self._auto_farm_move_error_at >= 10.0:
                         self._auto_farm_move_error_at = now
                         self._log("挂机", f"自动反击异常：{exc}")
+        # 站桩时旧目标出了射程（或被过滤）就不能继续打，允许先回血。
+        recovery_target = previous_target if patrol or any(
+            int(item[4].get('unit_id') or 0) == previous_target for item in candidates) else 0
+        if (dungeon is None and allow_move and not self._navigation_lock_owner(self.pid)
+                and self._farm_recover_between_targets(pm, bridge, snapshot, hero, recovery_target, now)):
+            self._range_farm_idle_return = False
+            return
+        if (dungeon is None and self._farm_heal_enabled and self._auto_farm_last_unit
+                and any(0 <= item[2] <= range_value and int(item[4].get('unit_id') or 0) == self._auto_farm_last_target
+                        and not item[4].get('_lost_observation') for item in candidates)
+                and self._tick_farm_heal(pm, bridge, snapshot.scene_address, hero, now,
+                                         self._auto_farm_last_unit, self._auto_farm_last_name)):
+            return
         if (dungeon is None and allow_move and watch_guard != "near"
                 and not (patrol and self._range_farm)):
             # 自动拾取地面掉落盒：走近就自动进包，优先级排在反击之后、打怪之前。
@@ -8531,10 +8636,6 @@ class FeatureSession:
                 if now - self._auto_farm_move_error_at >= 10.0:
                     self._auto_farm_move_error_at = now
                     self._log("拾取", f"自动拾取异常：{exc}")
-        if (dungeon is None and allow_move and not self._navigation_lock_owner(self.pid)
-                and self._farm_recover_between_targets(pm, bridge, snapshot, hero, previous_target, now)):
-            self._range_farm_idle_return = False
-            return
         if not candidates:
             self._range_farm_retry = None
             self._range_farm_retry_target = 0
@@ -8601,7 +8702,7 @@ class FeatureSession:
         # 否则远处的优先名怪会压住面前能打的怪，出现“站脸上不打”。
         candidates.sort(key=lambda item: (item[1], item[0], item[2]))
         last_hit_pick = None
-        if dungeon is None and not patrol and self._farm_last_hit_enabled:
+        if last_hit_enabled:
             try:
                 last_hit_pick = self._last_hit_pick(candidates, range_value, now)
             except Exception:  # noqa: BLE001 — 选尾刀目标失败就按普通选怪
@@ -8652,54 +8753,40 @@ class FeatureSession:
         if dungeon is None and patrol and anchor and position and len(position) >= 3:
             boundary_min_distance = max(0.0, math.hypot(float(position[0]) - anchor[0],
                                                          float(position[2]) - anchor[1]) - leash)
-        approach_range = range_value
-        mounted_approach = False
-        dismount_checked = False
-        if dungeon is None and patrol and allow_move and self._range_farm_wander:
-            mount = self._farm_mount_controller()
-            if mount is not None and mount.dismount_pending:
-                # 已开始下马就先确认，目标轻微移动也不能重新追近、打断下马。
-                dismount_checked = True
-                if mount.ensure_dismounted(snapshot.scene_address, hero, now):
-                    return
-            elif (mount is not None and not mount.pending and not mount.disabled
-                  and not mount.dismount_unsupported and now >= mount.dismount_retry_at
-                  and unit_id != self._auto_farm_last_target):
-                try:
-                    mounted_approach = mount.is_mounted(snapshot.scene_address, hero)
-                except Exception:  # 状态读不到时沿用原来的接战/下马确认。
-                    pass
-                if mounted_approach:
-                    # 骑乘接战走到攻击距离 -2m 再下马（留出骑乘位移和下马读条
-                    # 的余量）；真正攻击仍用原距离。活动边界留出的空间不足时
-                    # 按可到达的位置下马。
-                    approach_range = min(
-                        range_value,
-                        max(1.5, range_value - FARM_MOUNT_WANDER_DISMOUNT_MARGIN,
-                            boundary_min_distance + 0.25))
+        wander_engagement = dungeon is None and patrol and self._range_farm_wander
+        attack_without_approach = (dungeon is None and patrol and distance <= range_value
+                                   and self._range_farm_retry_blocked.get(unit_id, 0.0) > now)
+        if retry and retry['target_id'] == unit_id and (
+                attack_without_approach
+                or (wander_engagement and distance <= range_value and retry.get('initial_approach')
+                    and unit_id not in skipped)):
+            # 巡图首次接战已进射程，直接攻击，让游戏自动下马。未命中后的纠正仍可追近。
+            self._range_farm_retry = retry = None
+            self._range_farm_retry_target = 0
         if retry and boundary_min_distance:
             retry["stop_distance"] = max(retry["stop_distance"],
                                          min(range_value, boundary_min_distance + 0.25))
-        if retry and retry["target_id"] == unit_id and distance <= min(approach_range, retry["stop_distance"] + 0.5):
+        if retry and retry["target_id"] == unit_id and distance <= min(range_value, retry["stop_distance"] + 0.5):
             self._auto_farm_skip.pop(unit_id, None)
             skipped.discard(unit_id)
             self._range_farm_retry = None
             self._range_farm_retry_target = 0
             retry = None
-        if lost_observation and distance <= approach_range:
+        if lost_observation and distance <= range_value:
             # 旧坐标只用来维持追击；目标还没重新出现在真实快照里时等待它
             # 回显，不能对着地址已失效的旧单位反复下发攻击。
             self._range_farm_idle_return = False
             return
         if (dungeon is None and patrol and allow_move and retry is None
-                and unit_id not in skipped and distance > approach_range):
-            stop_distance = approach_range if mounted_approach else max(1.5, range_value - 2.0)
+                and unit_id not in skipped and distance > range_value):
+            stop_distance = max(1.5, range_value - 2.0)
             if self._range_farm_learned_range is not None:
                 stop_distance = min(stop_distance, self._range_farm_learned_range)
             if boundary_min_distance:
                 stop_distance = max(stop_distance, min(range_value, boundary_min_distance + 0.25))
             retry = {"target_id": unit_id, "stop_distance": stop_distance,
-                     "last_position": player, "progress_at": now, "waypoint": None, "attempts": 0}
+                     "last_position": player, "progress_at": now, "waypoint": None, "attempts": 0,
+                     "initial_approach": True}
             self._range_farm_retry = retry
             self._range_farm_retry_target = unit_id
         # 远程目标已经在身边时直接攻击；只在仍有明显距离时才启动
@@ -8719,9 +8806,10 @@ class FeatureSession:
         retry_closer = (dungeon is None and patrol and allow_move and distance > retry_floor
                         and (retry is not None or unit_id in skipped)
                         and distance > float((retry or {}).get("stop_distance", 3.0)) + 0.4)
-        if retry_closer and self._range_farm_retry_blocked.get(unit_id, 0) > now:
-            return
-        self._range_farm_retry_blocked.pop(unit_id, None)
+        if attack_without_approach:
+            retry_closer = False
+        else:
+            self._range_farm_retry_blocked.pop(unit_id, None)
         if retry_closer and retry is None:
             self._range_farm_learned_range = min(self._range_farm_learned_range or 6.0, 6.0)
             retry = {"target_id": unit_id, "stop_distance": max(2.5, min(6.0, distance - 2.0)),
@@ -8734,14 +8822,14 @@ class FeatureSession:
             self._log("范围挂机", f"{row['name']} 持续未掉血，连续接近后再攻击（{distance:.1f}m）")
         if (self._range_farm_move
                 and self._range_farm_move.get("target_id") == unit_id
-                and distance <= approach_range and not retry_closer):
+                and distance <= range_value and not retry_closer):
             # 已到本次接战距离，结束追近状态，避免旧路点把角色再次拉走。
             self._range_farm_move = None
-        if (dungeon is None and self._farm_dodge is not None and (distance > approach_range or retry_closer)
+        if (dungeon is None and self._farm_dodge is not None and (distance > range_value or retry_closer)
                 and self._farm_dodge.pursuit_crosses_warning(player, fields.get("position"))):
             # 安全位置可继续远程攻击；需追进仍存在的技能范围时先等预警结束。
             return
-        if patrol and allow_move and (distance > approach_range or retry_closer):
+        if patrol and allow_move and (distance > range_value or retry_closer):
             # 超出本次接战距离时，用公用 A* 走过去。
             # 已经在本次追近的停止距离内时直接攻击，不能因为此前没有掉血
             # 又把角色从怪旁边重新拉走。
@@ -8766,6 +8854,8 @@ class FeatureSession:
                                 if target_xz and old_target else 0.0)
                 waypoint = move_state.get("waypoint")
                 arrival = self._farm_route_arrival_distance(move_state, player=player)
+                if dungeon is None and target_shift <= 0.5:
+                    arrival = self._farm_route_handoff_distance(move_state, player, arrival)
                 reached = waypoint is None or math.hypot(
                     float(player[0]) - float(waypoint[0]),
                     float(player[2]) - float(waypoint[1]),
@@ -8837,7 +8927,6 @@ class FeatureSession:
                     self._range_farm_retry = None
                     self._range_farm_retry_target = 0
                     self._range_farm_move = None
-                    self._auto_farm_skip[unit_id] = now + FARM_SKIP_SECONDS
                     self._range_farm_retry_blocked[unit_id] = now + FARM_SKIP_SECONDS
                     self._log("范围挂机", f"PID {self.pid} 接近 {row['name']} 遇到阻碍，暂时停止追击；"
                               f"角色=({player[0]:.1f},{player[2]:.1f})，路点={waypoint}，"
@@ -8848,7 +8937,6 @@ class FeatureSession:
                     self._range_farm_move = None
                     self._range_farm_unstick.pop(unit_id, None)
                     self._range_farm_retry_blocked[unit_id] = now + FARM_SKIP_SECONDS
-                    self._auto_farm_skip[unit_id] = now + FARM_SKIP_SECONDS
                     self._log("范围挂机", f"PID {self.pid} {row['name']} 两次脱困没有实际位移，暂时跳过该目标")
                     return
                 position = fields.get("position")
@@ -8862,10 +8950,7 @@ class FeatureSession:
                             retry["attempts"] += 1
                             retry["progress_at"] = now
                         move_target = (float(position[0]), float(position[2]))
-                        # 骑乘接战的路点仍稍微向前放，实际到接战距离就下马；
-                        # 防止客户端提前停在终点旁，反复下发不足 1m 的短移动。
-                        move_stop = (max(1.5, approach_range - 1.0) if mounted_approach
-                                     else retry["stop_distance"] if retry_closer
+                        move_stop = (retry["stop_distance"] if retry_closer
                                      else max(1.5, range_value - 2.0))
                         if dungeon is None and anchor:
                             anchor_distance = math.dist(move_target, anchor)
@@ -8940,13 +9025,14 @@ class FeatureSession:
                             self._range_farm_retry_target = 0
                             self._range_farm_move = None
                             self._range_farm_retry_blocked[unit_id] = now + FARM_SKIP_SECONDS
-                            self._auto_farm_skip[unit_id] = now + FARM_SKIP_SECONDS
                             reason = "路径超出挂机范围" if move_result["reason"] == "outside-bounds" else "没有有效路径"
                             self._log("范围挂机", f"PID {self.pid} {row['name']} {reason}，暂时放弃追击；"
                                       f"角色=({player[0]:.1f},{player[2]:.1f})，目标={position}，"
                                       f"挂机点={anchor}，半径={leash:g}")
                             self._combat_event("farm_pursuit_abandoned", target_id=unit_id,
-                                               reason=move_result["reason"], anchor=anchor, leash=leash)
+                                               reason=move_result["reason"], anchor=anchor, leash=leash,
+                                               distance=distance, attack_range=range_value,
+                                               can_attack_in_place=distance <= range_value and not lost_observation)
                             return
                         if move_result.get("moved"):
                             self._range_farm_return = None
@@ -9009,7 +9095,7 @@ class FeatureSession:
                 self._range_farm_return = None
             self._range_farm_idle_return = False
             self._range_farm_pursuit = None
-        if (dungeon is None and not patrol and self._farm_last_hit_enabled
+        if (last_hit_enabled
                 and self._farm_try_last_hit(
                     pm, bridge, snapshot, hero, fields, unit_id, unit_address, now
                 )):
@@ -9023,7 +9109,7 @@ class FeatureSession:
                 self._auto_farm_hp = None
             self._farm_clear_target(pm, snapshot.scene_address, now)
             return None
-        if dungeon is None and not dismount_checked:
+        if dungeon is None and not wander_engagement:
             mount = self._farm_mount_controller()
             if mount is not None and mount.ensure_dismounted(
                     snapshot.scene_address, hero, now):
@@ -9036,6 +9122,11 @@ class FeatureSession:
             and now - self._auto_farm_attack_at < FARM_ATTACK_INTERVAL
         ):
             # 同一目标按攻击间隔出手，避免每次 tick 重新选中把攻击动作打断。
+            return
+        if (check_first_hurt and unit_id not in elite_unit_ids
+                and self._farm_first_hurt_skip(pm, role, row, fields, time.monotonic())):
+            # 从选怪到出手之间，服务器可能刚同步了别人的首伤归属。
+            self._farm_release_foreign_target(bridge, snapshot.scene_address, unit_id)
             return
         try:
             result = select_and_attack(
@@ -9664,9 +9755,6 @@ class FeatureSession:
                     "挂机",
                     f"攻击生效：{self._auto_farm_last_name} 剩余 {health[0]}/{health[1]}",
                 )
-            if self._auto_farm_last_target:
-                # 切换目标后这只怪还会继续掉自己的伤害，8 秒内不当成别人在打。
-                self._farm_own_attacks[int(self._auto_farm_last_target)] = now + 8.0
             return
         if health[0] > self._auto_farm_hp:
             self._auto_farm_hp = health[0]
@@ -9790,14 +9878,22 @@ class FeatureSession:
     def _farm_dodge_training(self, event: dict, player: Any) -> None:
         self._combat_event("farm_dodge_training", detail=event, player=player)
 
+    def _farm_dodge_allowed(self) -> bool:
+        return bool((self._auto_farm or self._range_farm) and self._auto_farm_elite_mode == "fight"
+                    and not self._stop.is_set() and not self._farm_death_active
+                    and not (self._dungeon is not None and self._dungeon.active))
+
     def _update_farm_dodge(self, pm: Any, bridge: Any, snapshot: Any, hero: int,
                            player: tuple, targets: list) -> None:
         """将挂机的 Boss/精英和场景快照交给高频技能识别。"""
+        if not self._farm_dodge_allowed():
+            return
         try:
             if self._farm_dodge is None:
                 from app.core.farm_dodge import FarmDodge
                 self._farm_dodge = FarmDodge(_farm_skill_catalog(), self._farm_dodge_log,
-                                             self._farm_dodge_capture, self._farm_dodge_training)
+                                             self._farm_dodge_capture, self._farm_dodge_training,
+                                             allowed=self._farm_dodge_allowed)
             dodge = self._farm_dodge
             dodge.boss_config_ids = {int(fields.get("config_id") or 0) for _, _, fields in targets}
             dodge.boss_metadata = {
@@ -9810,8 +9906,11 @@ class FeatureSession:
                                  layout=self._task_layout,
                                  unit_component=snapshot.unit_component_address,
                                  task_component=snapshot.task_component_address)
-            dodge.set_enabled(True)
-            dodge.start(self._stop)
+            with self._state_lock:
+                if not self._farm_dodge_allowed():
+                    return
+                dodge.set_enabled(True)
+                dodge.start(self._stop)
         except Exception as exc:  # noqa: BLE001 — 识别失败不影响普通打怪。
             now = time.monotonic()
             if now - self._auto_farm_move_error_at >= 10.0:
@@ -10200,6 +10299,7 @@ class FeatureSession:
         self._range_farm_empty_since = None
         self._range_farm_idle_return = False
         self._farm_recovery = None
+        self._farm_heal_pending = None
         self._farm_meditation_context = None
         self._farm_meditation_retry_at = 0.0
         self._auto_farm_last_target = 0
@@ -10233,7 +10333,7 @@ class FeatureSession:
                 if pending:
                     self._farm_line_switch_pending = False
             if was_dead and pending:
-                self._switch_farm_line("本线连续死亡 2 次")
+                self._switch_farm_line("本线连续死亡 2 次", after_death=True)
             if self._revive_uncertain:
                 self._clear_revive_uncertainty("读到角色存活状态")
             return

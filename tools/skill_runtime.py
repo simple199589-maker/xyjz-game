@@ -137,6 +137,37 @@ class SkillStartReader:
         }
 
 
+# This is the config ID checked by UIGameFunctionMain_PC.RefreshStiSkill.
+MEDITATION_BUFF_CONFIG_ID = 2172011
+
+
+def read_meditation_state(pm: Any, unit_address: int) -> bool | None:
+    """Read the same active buff that drives the game's sit button."""
+    component = _find_child(pm, unit_address, UBUFF_DATA_COMPONENT)
+    dictionary = _read_ptr(pm, component + BUFF_DICT_OFFSET) if component else 0
+    if dictionary < 0x10000:
+        return None
+    count = _read_i32(pm, dictionary + 0x20)
+    if count == 0:
+        return False
+    if count is None or not 0 < count <= 4096:
+        return None
+    try:
+        entries = _dictionary_entries(pm, dictionary)
+    except Exception:  # noqa: BLE001
+        return None
+    if not entries:
+        # A table with only removed entries is empty; a failed read is unknown.
+        return False if _read_i32(pm, dictionary + 0x2C) == count else None
+    unreadable = False
+    for _, address in entries:
+        config_id = _read_i32(pm, address + 88)
+        if config_id == MEDITATION_BUFF_CONFIG_ID:
+            return True
+        unreadable |= config_id is None
+    return None if unreadable else False
+
+
 class BuffReader:
     """读取 ``UBuffDataComponent.m_buffDataDic``，只返回新增 Buff。"""
 

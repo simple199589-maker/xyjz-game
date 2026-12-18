@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from tools import aimed_skill_geometry as aimed
 from tools.dodge_routes import distance_to_leg, read_route
@@ -21,9 +21,10 @@ WALK_STOP_RESERVE = 0.65
 
 class FarmDodge(SkillDodge):
     def __init__(self, catalog: Any, log: Any = None, capture: Any = None,
-                 training: Any = None) -> None:
+                 training: Any = None, *, allowed: Callable[[], bool] | None = None) -> None:
         super().__init__(catalog, log)
         self._capture = capture
+        self._allowed = allowed
         self.boss_config_ids: set[int] = set()
         self._route_attempt_at = 0.0
         self._recent_effect_positions: dict[int, tuple[float, tuple]] = {}
@@ -49,9 +50,13 @@ class FarmDodge(SkillDodge):
             self._player = position
         return position
 
+    def _actions_allowed(self) -> bool:
+        # 离线回放不绑定 live session；正式后台每次执行动作前核对当前挂机开关。
+        return self._allowed is None or (self._enabled and self._allowed())
+
     def _watch_once(self) -> None:
         super()._watch_once()
-        if not self._training_samples:
+        if not self._actions_allowed() or not self._training_samples:
             return
         now = time.monotonic()
         with self._lock:
@@ -432,6 +437,8 @@ class FarmDodge(SkillDodge):
 
     def _dodge(self, pm: Any, bridge: Any, player: Any, now: float,
                scene_address: int = 0, hero: int = 0) -> dict:
+        if not self._actions_allowed():
+            return {'handled': False}
         if not self.read_only and self._roll.observe(pm, scene_address, hero, player, now):
             # 翻滚动作期间不续发牵引、不清攻击动作，也不因瞬间出圈抢回普攻。
             self._training_observe(player, now)
@@ -544,6 +551,8 @@ class FarmDodge(SkillDodge):
     def _halt_attack(self, pm: Any, bridge: Any, zone: dict, scene_address: int = 0) -> None:
         # H 对应客户端处理器，失败时不继续走位；下次扫描仍会重试停攻。
         with self.move_lock:
+            if not self._actions_allowed():
+                return
             bridge.pause_auto_attack(scene_address=scene_address, timeout=0.2)
             zone['halted'] = True
         self._log('已执行 H 暂停自动攻击，准备躲避')
@@ -611,6 +620,8 @@ class FarmDodge(SkillDodge):
 
         sample = self._training_samples.get((self._walk_owner or {}).get('farm_sample_id'))
         try:
+            if not self._actions_allowed():
+                raise RuntimeError('挂机躲避已停止')
             result = bridge.hero_start_move_by_point(manager_address=int(manager), target=target)
             if not move_command_accepted(result):
                 if sample:
@@ -622,9 +633,15 @@ class FarmDodge(SkillDodge):
                     raise RuntimeError('躲避拐点已在到点范围内，检查后续路段')
                 # 与副本牵引相同：先解除残留的攻击等待、恢复移动态，再立即
                 # 补发一次已验证路段。正常行走不碰状态，也不等攻击播完才重试。
+                if not self._actions_allowed():
+                    raise RuntimeError('挂机躲避已停止')
                 state = self._walk_owner if self._walk_owner is not None else {}
                 self._break_attack_animation(pm, state)
+                if not self._actions_allowed():
+                    raise RuntimeError('挂机躲避已停止')
                 self._force_move_state(pm, state)
+                if not self._actions_allowed():
+                    raise RuntimeError('挂机躲避已停止')
                 result = bridge.hero_start_move_by_point(manager_address=int(manager), target=target)
                 if not move_command_accepted(result):
                     raise RuntimeError('客户端未接受躲避移动，等待下一次检查重试')

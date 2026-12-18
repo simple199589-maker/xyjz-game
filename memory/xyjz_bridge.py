@@ -19,7 +19,7 @@ from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_re
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121705
+BUILD_ID = 2026121708
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
@@ -698,16 +698,32 @@ class XyjzBridge:
         return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout,
                               label="暂停自动攻击", arguments=(scene, 0, 0))
 
-    def meditate(self, *, scene_address: int, timeout: float = 5.0) -> str:
-        """调用游戏的 Z 键处理；旧版桥接忽略按键参数，不能使用。"""
-        if self.build_id < 2026113005:
-            raise RuntimeError("游戏内桥接版本过旧，打坐需要重启游戏后重新连接")
+    def meditate(self, *, scene_address: int, manager_address: int = 0, timeout: float = 5.0) -> str:
+        """直接调用游戏的 MartialSkillHelper.OpenSit；返回不代表已坐下。"""
+        if self.build_id < 2026121708:
+            raise RuntimeError("直接打坐需要新版桥接，请重启游戏后重新连接")
         self._require_capability(CAP_PAUSE_AUTO_ATTACK, "打坐")
         scene = int(scene_address)
         if not 0x10000 <= scene < 0x0000800000000000:
             raise ValueError("Scene 地址不合法")
-        return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout,
-                              label="打坐", arguments=(scene, 122, 0))
+        manager = int(manager_address)
+        if manager and not 0x10000 <= manager < 0x0000800000000000:
+            raise ValueError("移动控制地址不合法")
+        return self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout, label="打坐",
+                              arguments=(scene, 122, 0), note=str(manager).encode('ascii') if manager else b'')
+
+    def cast_farm_heal(self, *, scene_address: int, target_address: int,
+                       timeout: float = 0.5) -> dict:
+        """对已锁定的活目标派发一气吞元功。"""
+        if self.build_id < 2026121707:
+            raise RuntimeError("一气吞元功的定向施放需要新版桥接，请重启游戏后连接")
+        self._require_capability(CAP_PAUSE_AUTO_ATTACK, "一气吞元功")
+        scene, target = int(scene_address), int(target_address)
+        if not all(0x10000 <= value < 0x0000800000000000 for value in (scene, target)):
+            raise ValueError("一气吞元功场景或目标地址无效")
+        return json.loads(self._response(CMD_PAUSE_AUTO_ATTACK, timeout=timeout,
+                                         label="一气吞元功", arguments=(scene, 115101, 0),
+                                         note=str(target).encode('ascii')))
 
     def dodge_roll(self, *, scene_address: int, manager_address: int = 0,
                    direction: tuple[float, float] | None = None,

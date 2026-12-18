@@ -28,6 +28,7 @@ GATE_SEARCH_ARRIVED = 5.0        # 距搜索点这么近就换下一个搜索点
 GATE_SEARCH_MOVE_INTERVAL = 0.25  # 队列推进的轮询间隔（秒）；只在下发新路点时用
 GATE_SEARCH_CHUNK = 60.0         # 全图赶路一次 A* 前瞻距离（米），别只走一小段
 GATE_SEARCH_STALL_SECONDS = 5.0  # 搜索点这么久没有位移就换下一个
+GATE_ROUTE_RETRY_SECONDS = 8.0   # 远门路线失败后，先让其他候选或搜索路线接手
 GATE_SEARCH_MAX_ROUTE = 400      # 搜索点上限，避免大图生成过长路线
 GATE_SEARCH_RESCAN_SECONDS = 30.0  # 走完一轮仍没门，隔这么久重新铺路线再找
 GATE_POSITION_DEDUPE_DISTANCE = 8.0  # 同一刷新点多次观测时合并
@@ -524,6 +525,7 @@ class DungeonRun:
     door_path_escape: bool = False
     door_move_reject_at: float = 0.0
     last_failed_door: tuple[int, int] | None = None
+    gate_route_retry: dict[tuple[int, int, int], float] = field(default_factory=dict)
     # 全图找门/远距离进门的后续路点队列：同一次 A* 的结果在 tick 间连续
     # 下发，避免每秒重规划、每次只走 6 米导致骑马一顿一顿。
     gate_queue: list[tuple[float, float, float]] = field(default_factory=list)
@@ -761,6 +763,8 @@ class DungeonRun:
         return self.dodge
 
     def tick_dodge(self, host: Any, snapshot: Any, now: float) -> bool:
+        if not self.active or self.entry_only:
+            return False
         from tools.mail_object_reader import _read_ptr
         self.get_dodge(host)
         hero = _read_ptr(host._pm, self.scene + 104)
@@ -1994,7 +1998,7 @@ class DungeonRun:
                                                  if self.gate_queue_corners else False)
                 self.gate_queue_issued = waypoint
                 self.gate_queue_issued_at = now
-                self.gate_queue_arrival = self._gate_arrival(current, waypoint)
+                self.gate_queue_arrival = self._gate_arrival(current, waypoint, speed=getattr(host, "_speed", None))
                 self._note_gate_move(host, "cached", goal, waypoint)
                 return {"moved": True, "reason": "queue", "waypoint": waypoint}
         self.gate_search_move_at = now
@@ -2026,17 +2030,22 @@ class DungeonRun:
             self.gate_queue_issued_corner = bool(result.get("waypoint_is_corner"))
             self.gate_queue_issued_at = now
             if waypoint is not None:
-                self.gate_queue_arrival = self._gate_arrival(current, waypoint, escape=escape_to is not None)
+                self.gate_queue_arrival = self._gate_arrival(
+                    current, waypoint, speed=getattr(host, "_speed", None), escape=escape_to is not None)
             self._note_gate_move(host, "escape" if escape_to else "planned", goal, waypoint)
         return result
 
     def _gate_arrival(self, current: tuple[float, float], waypoint: Any,
-                      *, escape: bool = False) -> float:
+                      *, speed: float | None = None, escape: bool = False) -> float:
         # 短路点不能刚下发就落在“到达半径”内；尤其 1.5m 直线脱困
         # 和 2.5m 后退必须实际走完，不能移动半米就折返重规划。
-        radius = (0.45 if escape else 0.75 if self.gate_queue_issued_corner
-                  else 4.5 if self.gate_queue else 2.0)
-        length = math.dist(current, (float(waypoint[0]), float(waypoint[2])))
+        issued = (float(waypoint[0]), float(waypoint[2]))
+        radius = 0.45 if escape else 0.75 if self.gate_queue_issued_corner else 2.0
+        if not escape and not self.gate_queue_issued_corner and self.gate_queue:
+            from tools.live_pathing import straight_handoff_distance
+            radius = straight_handoff_distance(current, issued, self.gate_queue[0],
+                                               arrival=radius, speed=speed)
+        length = math.dist(current, issued)
         return min(radius, max(0.3, length * 0.5))
 
     def _note_gate_move(self, host: Any, source: str, goal: Any, waypoint: Any) -> None:
@@ -2195,6 +2204,8 @@ class DungeonRun:
             self.reset_door(now)
         if self.door is None:
             candidates = []
+            self.gate_route_retry = {key: until for key, until in self.gate_route_retry.items()
+                                     if key[0] == snapshot.scene_address and now < until}
             for row in snapshot.entities:
                 fields = json.loads(row["fields"])
                 if fields.get("config_type") != 7 or fields.get("is_dead") or fields.get("is_disposed"):
@@ -2213,7 +2224,9 @@ class DungeonRun:
                     continue
                 distance = math.hypot(pos[0] - host._position[0], pos[2] - host._position[2])
                 # 勾选地图找门后不再限制 60 米：整张地图已加载的门都算候选。
-                if distance <= GATE_NEARBY_DISTANCE or self.mapwide_gate:
+                retry_key = (snapshot.scene_address, *self.door_key(fields))
+                if ((distance <= GATE_NEARBY_DISTANCE or self.mapwide_gate)
+                        and retry_key not in self.gate_route_retry):
                     candidates.append((distance, fields))
             if not candidates:
                 if self.mapwide_gate:
@@ -2267,8 +2280,12 @@ class DungeonRun:
             if self.mapwide_gate and distance > GATE_NEARBY_DISTANCE:
                 # 全图找到的门可能很远：先按正常寻路分段走过去，进入 60 米内
                 # 再交给进门专用绕障逻辑，避免一次规划超长路径失败。
-                self.gate_journey_walk(host, (float(pos[0]), float(pos[2])), now,
-                                       stop_distance=GATE_NEARBY_DISTANCE * 0.5)
+                result = self.gate_journey_walk(host, (float(pos[0]), float(pos[2])), now,
+                                                stop_distance=GATE_NEARBY_DISTANCE * 0.5)
+                if result.get("reason") in ("no-path", "invalid-path", "stalled"):
+                    self.gate_route_retry[(snapshot.scene_address, *self.door_key(door))] = now + GATE_ROUTE_RETRY_SECONDS
+                    self.reset_door(now, skip=True)
+                    self.publish(host, "地图找门：当前入口路线受阻，下一轮优先尝试其他入口")
                 return
             # 找门赶路一律骑马：长路线按骑马速度才跑得连贯，步行会频繁
             # 重新规划。上马确认期内先不起步，否则走动会打断上马。

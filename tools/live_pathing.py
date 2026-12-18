@@ -559,6 +559,25 @@ def _drop_backtrack_prefix(points: list[Any], start: tuple[float, float],
     return points[index:] if index else points
 
 
+def straight_handoff_distance(
+    current: tuple[float, float], waypoint: tuple[float, float], following: Any,
+    *, arrival: float, speed: float | None, floor: float = 4.5,
+) -> float:
+    """提前接上已规划的直路；不能把前视距离用在下一个转角上。"""
+    if following is None:
+        return arrival
+    incoming = (waypoint[0] - current[0], waypoint[1] - current[1])
+    outgoing = (float(following[0]) - waypoint[0], float(following[2]) - waypoint[1])
+    span = math.hypot(*outgoing)
+    length = math.hypot(*incoming)
+    if length <= 1e-6 or span <= 1e-6 or (
+            sum(a * b for a, b in zip(incoming, outgoing)) < 0.97 * length * span):
+        return arrival
+    speed = float(speed or 0.0)
+    lead = max(floor, min(7.0, speed * 0.35)) if math.isfinite(speed) else floor
+    return max(arrival, min(lead, span))
+
+
 def move_command_accepted(response: Any) -> bool:
     """兼容旧桥无回执；明确 active=0 时不把派发记为移动成功。"""
     if isinstance(response, str):

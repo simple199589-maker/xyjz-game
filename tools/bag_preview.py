@@ -19,6 +19,10 @@ from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr, rea
 from tools.task_live_reader import _find_game_scene, find_scene_component, layout_from_reflection
 from tools.guaji_items import ITEM_BIND_OFFSET, _decode_records, resolve_item_config
 
+class BagSnapshotChanged(RuntimeError):
+    """The scene or inventory changed while building a snapshot."""
+
+
 DEFAULT_KEEP = ('攻击', '攻击百分比', '吸血', '疾风', '防御', '生命', '生命百分比')
 
 # 这两个名称存在前缀关系："会心" 不能把 "会心抵抗" 当成命中。
@@ -231,7 +235,7 @@ def inspect_bag(pm: Any, bridge: Any, scene: int, keep: tuple[str, ...] = DEFAUL
                        'error': error})
     if (not _valid_game_scene(pm, scene, layout) or _read_ptr(pm, bags[0] + 96) != listing
             or _list_pointers(pm, listing, 600) != items):
-        raise RuntimeError('读取期间场景或背包已变化')
+        raise BagSnapshotChanged('读取期间场景或背包已变化')
     return result
 
 
@@ -286,7 +290,7 @@ def read_bag_inventory(pm: Any, bridge: Any, scene: int, *, reader: "BagReader |
                        "locked": locked == b"\x01", "is_bind": bind_flag == b"\x01"})
     if (not _valid_game_scene(pm, scene, reader.layout) or _read_ptr(pm, bag + 96) != listing
             or _list_pointers(pm, listing, 600) != items):
-        raise RuntimeError("读取期间场景或背包已变化")
+        raise BagSnapshotChanged("读取期间场景或背包已变化")
     return result
 
 
