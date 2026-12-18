@@ -330,6 +330,7 @@ class FeatureSession:
         self._resell_progress_path = None
         self._delist_thread: threading.Thread | None = None
         self._delist_stop = threading.Event()
+        self._trading_takeout_running = False
 
         self._phase = SessionPhase.INJECTING
         self._role_name: str | None = None
@@ -3455,6 +3456,8 @@ class FeatureSession:
                 raise RuntimeError("低吸高抛已经在运行")
             if self._delist_thread is not None and self._delist_thread.is_alive():
                 raise RuntimeError("全部下架正在执行，请等待结束后再开启低吸高抛")
+            if self._trading_takeout_running:
+                raise RuntimeError("批量提取正在执行，请等待结束后再开启低吸高抛")
             self._resell_rules = normalized
             self._resell_refresh_markets.clear()
             self._resell_progress_path = progress_path
@@ -3480,6 +3483,31 @@ class FeatureSession:
         if thread is None or not thread.is_alive():
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
 
+    def trading_takeout_all(self) -> None:
+        """将交易行托管物品批量领回背包。"""
+        self._require_usable()
+
+        def run() -> dict[str, Any]:
+            try:
+                return self._do_trading_takeout_all()
+            finally:
+                with self._state_lock:
+                    self._trading_takeout_running = False
+
+        with self._state_lock:
+            if self._resell_thread is not None and self._resell_thread.is_alive():
+                raise RuntimeError("低吸高抛正在运行，请先关闭后再批量提取")
+            if self._delist_thread is not None and self._delist_thread.is_alive():
+                raise RuntimeError("全部下架正在执行，请等待结束后再批量提取")
+            if self._trading_takeout_running:
+                raise RuntimeError("批量提取已经在执行")
+            self._trading_takeout_running = True
+            try:
+                self._submit("trading", "交易行批量提取", run)
+            except Exception:
+                self._trading_takeout_running = False
+                raise
+
     def start_trading_delist_all(self) -> None:
         """常用操作：仅下架并回收本人全部在售挂单，不重新上架。"""
         self._require_usable()
@@ -3490,6 +3518,8 @@ class FeatureSession:
                 raise RuntimeError("低吸高抛正在运行，请先关闭后再执行全部下架")
             if self._delist_thread is not None and self._delist_thread.is_alive():
                 raise RuntimeError("全部下架已经在执行")
+            if self._trading_takeout_running:
+                raise RuntimeError("批量提取正在执行，请等待结束后再执行全部下架")
             self._delist_stop.clear()
             self._delist_thread = threading.Thread(
                 target=self._trading_delist_all_run, name=f"xyjz-delist-{self.pid}", daemon=True)
@@ -3729,10 +3759,7 @@ class FeatureSession:
             # 不提取的话背包里看不到，也就不会被重新上架。
             if not first_cycle:
                 self._resell_log("开始新一轮核对，先批量提取交易行物品并检查背包")
-            with client.write_guard():
-                takeout = json.loads(bridge.trading_takeout_all(scene_address=scene))
-            if takeout.get("dispatched") != 1:
-                raise RuntimeError("交易行批量提取未确认派发；请检查在售记录和邮箱")
+            self._dispatch_trading_takeout(client, bridge, scene)
             if first_cycle:
                 self._resell_log("批量提取请求已派发，等待邮件状态更新")
             changed = False
@@ -4262,8 +4289,9 @@ class FeatureSession:
         sync_faults = queue.SimpleQueue()
         sync_thread = None
         sweep_started = time.monotonic()
-        # 首轮开启前先同步一次动态采购价。
-        next_sync = (sweep_started if self._sweep_sync_requested.is_set()
+        # 动态采购规则需要首轮同步时，先同步价格再开始查询。
+        initial_sync_pending = self._sweep_sync_requested.is_set()
+        next_sync = (sweep_started if initial_sync_pending
                      else sweep_started + self._sweep_price_sync_interval)
         next_periodic_slow = sweep_started + TRADING_SWEEP_SLOW_INTERVAL
         periodic_slow_until = 0.0
@@ -11038,6 +11066,86 @@ class FeatureSession:
             return found
         return 0
 
+    @staticmethod
+    def _dispatch_trading_takeout(client: TradingBankClient, bridge: Any, scene: int) -> None:
+        with client.write_guard():
+            response = json.loads(bridge.trading_takeout_all(scene_address=scene))
+        if response.get("dispatched") != 1:
+            raise RuntimeError("交易行批量提取未确认派发，请检查交易行和邮箱")
+
+    def _do_trading_takeout_all(self) -> dict[str, Any]:
+        from collections import Counter
+
+        from tools.bag_preview import BagReader, read_bag_inventory
+        from tools.mail_daily import claim_all, read_mail_details, read_mail_states
+
+        pm, bridge = self._pm, self._bridge
+        scene = self._trading_scene()
+        if pm is None or bridge is None or not scene:
+            raise RuntimeError("游戏场景未就绪")
+        client = self._trading_client_or_create()
+        reader = BagReader(pm, bridge)
+
+        def check_scene() -> None:
+            if self._stop.is_set() or self._trading_scene() != scene:
+                raise RuntimeError("游戏场景已变化或会话已关闭，请核对背包和邮箱")
+
+        def bag_counts() -> Counter[int]:
+            check_scene()
+            counts: Counter[int] = Counter()
+            for row in read_bag_inventory(pm, bridge, scene, reader=reader):
+                counts[row["config_id"]] += row["count"]
+            return counts
+
+        before = bag_counts()
+        read_mail_states(pm, bridge, scene)
+        check_scene()
+        self._dispatch_trading_takeout(client, bridge, scene)
+        self._common_log("批量提取已派发，正在检查背包和交易行邮件")
+        self._stop.wait(3.0)
+        check_scene()
+        # 领取交易行的道具附件，也能回收上次提取后仍留在邮箱里的物品。
+        takeout_mail = [
+            row for row in read_mail_details(pm, bridge, scene)
+            if row["state"] in (1, 3) and row["items"]
+            and (row["title"].startswith(("交易行", "交易合并邮件")) or "交易行提醒您" in row["content"])
+        ]
+        mail_ids = {row["mail_id"] for row in takeout_mail}
+
+        def read_takeout_mail() -> dict[int, int]:
+            check_scene()
+            return {mail_id: state for mail_id, state in read_mail_states(pm, bridge, scene).items()
+                    if mail_id in mail_ids}
+
+        def claim_takeout_mail(mail_id: int) -> str:
+            with client.write_guard():
+                check_scene()
+                return bridge.claim_mail(scene_address=scene, mail_id=mail_id, concurrency=1)
+
+        claimed = 0
+        if takeout_mail:
+            before_claim = bag_counts()
+            expected: Counter[int] = Counter()
+            for row in takeout_mail:
+                for item in row["items"]:
+                    expected[item["config_id"]] += item["count"]
+            claimed = claim_all(read=read_takeout_mail, claim=claim_takeout_mail,
+                                wait=self._stop.wait, log=self._common_log)
+            for _ in range(6):
+                after = bag_counts()
+                if expected <= after - before_claim:
+                    break
+                self._stop.wait(0.2)
+            else:
+                raise RuntimeError("部分交易行邮件附件暂未确认入包，请核对背包和邮箱")
+        else:
+            after = bag_counts()
+
+        added = (after - before).total()
+        if not added:
+            raise RuntimeError("批量提取请求已派发，暂未确认有物品入包，请核对交易行和邮箱")
+        return {"added_count": added, "claimed_mail_count": claimed}
+
     def _do_trading_search(
         self, *, keyword: str, attribute: str, labels: tuple[str, str, str],
         grades: tuple[str, ...], is_equip: bool, quality: int, page: int, sort_type: int,
@@ -11258,6 +11366,11 @@ class FeatureSession:
             return f"已标注：{counts}" + (f"（另有 {omitted} 个超过显示上限）" if omitted else "")
         if name in ("清除地图标注", "清除旧地图标注"):
             return "已清除采集点标注" if result.get("cleared") else "没有需要清除的采集点标注"
+        if name == "交易行批量提取":
+            text = f"批量提取完成，背包新增 {result['added_count']} 件物品"
+            if result["claimed_mail_count"]:
+                text += f"，已领取 {result['claimed_mail_count']} 封交易行邮件"
+            return text
         if name == "交易行购买":
             return f"购买回执：{result.get('name', '')}，请求 {result.get('requested_count', 0)}，成功 {result.get('bought_count', 0)}"
         if name == "大地图瞬移" and result.get("height_source"):

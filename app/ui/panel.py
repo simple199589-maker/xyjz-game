@@ -3218,14 +3218,19 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
         common_card = ttk.LabelFrame(parent, text="常用操作", style="Card.TLabelframe", padding=8)
         common_card.grid(row=3, column=0, sticky="ew")
+        self._common_takeout_btn = ttk.Button(
+            common_card, text="批量提取", style="Uniform.TButton", state="disabled",
+            command=self._takeout_all_once)
+        self._common_takeout_btn.grid(row=0, column=0)
         self._common_delist_btn = ttk.Button(
             common_card, text="全部下架", style="Uniform.TButton", command=self._delist_all_once)
-        self._common_delist_btn.grid(row=0, column=0)
-        self._common_reprice_btn = ttk.Button(
-            common_card, text="批量改价（暂未开放）", style="Uniform.TButton", state="disabled")
-        self._common_reprice_btn.grid(row=0, column=1, padx=(10, 0))
+        self._common_delist_btn.grid(row=0, column=1, padx=(10, 0))
         ttk.Label(common_card, text="全部下架只回收挂单，不会自动重新上架",
-                  style="Muted.TLabel").grid(row=0, column=2, padx=(12, 0), sticky="w")
+                  style="Muted.TLabel").grid(row=1, column=0, columnspan=2, pady=(4, 0), sticky="w")
+        self._common_takeout_status_var = tk.StringVar(value="")
+        ttk.Label(common_card, textvariable=self._common_takeout_status_var,
+                  style="Muted.TLabel", wraplength=500).grid(
+            row=2, column=0, columnspan=2, pady=(4, 0), sticky="w")
 
         self._set_task_progress(self._sweep_progress, self._sweep_rules)
         self._set_task_progress(self._resell_progress, self._resell_rules)
@@ -5670,6 +5675,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         state = "disabled" if self._trading_busy else "normal"
         for widget in (self._trading_search_btn, self._trading_all_btn):
             widget.config(state=state)
+        self._update_takeout_button()
         if text:
             self._trading_status_var.set(text)
 
@@ -6154,6 +6160,21 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._set_resell_state(True, "准备中")
 
+    def _update_takeout_button(self) -> None:
+        if hasattr(self, "_common_takeout_btn"):
+            can_takeout = (self._phase == SessionPhase.READY and not self._trading_busy
+                           and not self._resell_enabled and not self._delist_running)
+            self._common_takeout_btn.config(state="normal" if can_takeout else "disabled")
+
+    def _takeout_all_once(self) -> None:
+        try:
+            self.session.trading_takeout_all()
+        except Exception as exc:
+            self._common_takeout_status_var.set(str(exc))
+            return
+        self._common_takeout_status_var.set("正在批量提取交易行物品…")
+        self._set_trading_busy(True)
+
     def _delist_all_once(self) -> None:
         if self._resell_enabled:
             messagebox.showinfo("全部下架", "低吸高抛正在运行，请先关闭后再执行全部下架。", parent=self)
@@ -6174,6 +6195,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         if not hasattr(self, "_common_delist_btn"):
             return
         self._delist_running = bool(enabled)
+        self._update_takeout_button()
         self._resell_toggle_btn.config(state="disabled" if enabled else "normal")
         self._common_delist_btn.config(
             text="下架中…" if enabled else "全部下架",
@@ -6181,6 +6203,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
     def _set_resell_state(self, enabled: bool, text: str = "") -> None:
         self._resell_enabled = enabled
+        self._update_takeout_button()
         self._resell_toggle_btn.config(text="关闭低吸高抛" if enabled else "开启低吸高抛",
                                        state="disabled" if self._delist_running else "normal")
         self._resell_config_btn.config(state="disabled" if enabled else "normal")
@@ -6867,6 +6890,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             state="normal" if usable and snapshot.map_id is not None else "disabled"
         )
         trade_state = "normal" if usable and not self._trading_busy else "disabled"
+        self._update_takeout_button()
         self._trading_search_btn.config(state=trade_state)
         self._trading_all_btn.config(state=trade_state)
         self._farm_toggle_btn.config(
@@ -7026,6 +7050,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                         messagebox.showerror("刷新价格", message, parent=editor)
         if action == "交易行购买":
             self._set_trading_busy(False, f"交易行：{message}")
+        if action == "交易行批量提取":
+            self._set_trading_busy(False)
+            self._common_takeout_status_var.set(message)
 
     # ── 数值格式化 ─────────────────────────────────────────────
 

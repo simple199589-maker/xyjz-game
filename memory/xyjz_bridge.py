@@ -1931,7 +1931,7 @@ class XyjzBridge:
                               arguments=(int(scene_address), 0, 0), dispatch_deadline=dispatch_deadline)
 
     def trading_takeout_all(self, *, scene_address: int, timeout: float = 10.0) -> str:
-        """批量提取本人交易行挂单，返回派发状态；后续必须核对邮件和背包。"""
+        """批量提取本人交易行托管物品，返回派发状态；后续必须核对邮件和背包。"""
         if self.build_id < 2026121506:
             raise RuntimeError("批量提取需要新版 bridge，请重新编译并重启游戏")
         self._require_capability(CAP_DUNGEON_DOOR, "交易行批量提取")
