@@ -241,6 +241,9 @@ class AccountWindow(tk.Toplevel):
         scroll.pack(side='right', fill='y')
         self.tree.pack(expand=True, fill='both', padx=(12, 0), pady=(10, 0))
         self._menu = tk.Menu(self, tearoff=False)
+        self._show_panel_var = tk.BooleanVar(master=self, value=False)
+        self._range_farm_var = tk.BooleanVar(master=self, value=False)
+        self._sweep_var = tk.BooleanVar(master=self, value=False)
         self.tree.bind('<Button-3>', self._context_menu)
         self.tree.bind('<Button-1>', self._on_tree_click)
         self.tree.bind('<space>', self._on_check_space)
@@ -432,9 +435,52 @@ class AccountWindow(tk.Toplevel):
             self._menu.add_command(
                 label=label,
                 command=lambda action=label, row_key=key: self._context_action(action, row_key))
+        if key and key in self.rows:
+            self._show_panel_var.set(bool(self.rows[key].get('show_panel')))
+            self._menu.add_checkbutton(
+                label='登录后弹出脚本界面',
+                variable=self._show_panel_var,
+                command=lambda row_key=key: self._toggle_show_panel(row_key))
+            self._range_farm_var.set(bool(self.rows[key].get('range_farm')))
+            self._menu.add_checkbutton(
+                label='登录后开启范围挂机',
+                variable=self._range_farm_var,
+                command=lambda row_key=key: self._toggle_range_farm_setting(row_key))
+            self._sweep_var.set(bool(self.rows[key].get('sweep')))
+            self._menu.add_checkbutton(
+                label='登录后开启扫货',
+                variable=self._sweep_var,
+                command=lambda row_key=key: self._toggle_sweep_setting(row_key))
         if actions:
             self._menu.tk_popup(event.x_root, event.y_root)
         return 'break'
+
+    def _toggle_show_panel(self, key):
+        if not key or key not in self.rows:
+            return
+        show = bool(self._show_panel_var.get())
+        self.rows[key]['show_panel'] = show
+        self._write_store()
+        user = self.rows[key].get('user', '')
+        self.note.configure(text=f"{user} 登录后{'弹出' if show else '不弹出'}脚本界面")
+
+    def _toggle_range_farm_setting(self, key):
+        if not key or key not in self.rows:
+            return
+        enabled = bool(self._range_farm_var.get())
+        self.rows[key]['range_farm'] = enabled
+        self._write_store()
+        user = self.rows[key].get('user', '')
+        self.note.configure(text=f"{user} 登录后{'开启' if enabled else '不开启'}范围挂机")
+
+    def _toggle_sweep_setting(self, key):
+        if not key or key not in self.rows:
+            return
+        enabled = bool(self._sweep_var.get())
+        self.rows[key]['sweep'] = enabled
+        self._write_store()
+        user = self.rows[key].get('user', '')
+        self.note.configure(text=f"{user} 登录后{'开启' if enabled else '不开启'}扫货")
 
     def _context_action(self, action, key):
         if action == '新增':
@@ -618,7 +664,12 @@ class AccountWindow(tk.Toplevel):
         starter = getattr(self, '_start_panel_callback', None)
         if callable(starter):
             try:
-                starter(int(binding[0]))
+                starter(
+                    int(binding[0]),
+                    show=bool(row.get('show_panel')),
+                    range_farm=bool(row.get('range_farm')),
+                    sweep=bool(row.get('sweep')),
+                )
             except Exception as exc:
                 from app.core.logging import disk_log_exception
 
