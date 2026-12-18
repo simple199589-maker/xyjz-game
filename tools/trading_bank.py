@@ -64,11 +64,11 @@ def trading_category_names(is_equip: bool) -> tuple[str, ...]:
 def trading_categories() -> dict[str, tuple[str, ...]]:
     """从游戏物品表读取原生分类标签，允许面板手动输入未列出的标签。"""
     from tools.collection_points import _decode_msg, _entries
-    from tools.guaji_items import _resolve_config_dir
+    from tools.guaji_items import resolve_item_config
 
     result: dict[str, set[str]] = {}
     try:
-        data = (_resolve_config_dir() / "ItemConfigData.bytes").read_bytes()
+        data = resolve_item_config().read_bytes()
         for entry in _entries(data):
             fields = {field: value.decode("utf-8", errors="replace")
                       for field, wire, value in _decode_msg(entry, 0, len(entry))
@@ -88,10 +88,10 @@ def trading_categories() -> dict[str, tuple[str, ...]]:
 def trading_config_categories() -> dict[int, tuple[str, str]]:
     """返回商品配置 ID 对应的交易行分类和职业/子类。"""
     from tools.collection_points import _decode_msg, _entries
-    from tools.guaji_items import _resolve_config_dir
+    from tools.guaji_items import resolve_item_config
     result: dict[int, tuple[str, str]] = {}
     try:
-        data = (_resolve_config_dir() / "ItemConfigData.bytes").read_bytes()
+        data = resolve_item_config().read_bytes()
         for entry in _entries(data):
             fields = list(_decode_msg(entry, 0, len(entry)))
             values = {field: value for field, wire, value in fields if wire == 0 and field == 1}

@@ -21,6 +21,7 @@ dev 面板与正式面板都从这里取实现，禁止各自维护一套扫描�
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from common.paths import local_root, resolve_report_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
+ITEM_CONFIG_FILE = "ItemConfigData.bytes"
 GUAJI_ITEM_PREFIX = "心镜"
 GUAJI_ITEM_USE_TYPE = 31
 GUAJI_UNIT_EDITOR_KEYWORD = "召唤挂机怪"
@@ -58,7 +60,7 @@ class GuajiItem:
 
 
 def _resolve_config_dir(
-    config_dir: Path | str | None = None, *, required: tuple[str, ...] = ("ItemConfigData.bytes",)
+    config_dir: Path | str | None = None, *, required: tuple[str, ...] = (ITEM_CONFIG_FILE,)
 ) -> Path:
     if config_dir is not None:
         path = Path(config_dir)
@@ -66,6 +68,23 @@ def _resolve_config_dir(
             raise FileNotFoundError(f"配置目录不存在：{path}")
         return path
     return resolve_report_config(DEFAULT_REPORT_DIR, required)
+
+
+def resolve_item_config(config_dir: Path | str | None = None) -> Path:
+    """Read the standalone item table, with a game-cache fallback in source runs."""
+    try:
+        return _resolve_config_dir(config_dir) / ITEM_CONFIG_FILE
+    except FileNotFoundError as exc:
+        if config_dir is not None or getattr(sys, "frozen", False):
+            raise
+        from tools.npc_dialog_config import cached_game_config
+
+        cached = cached_game_config(ITEM_CONFIG_FILE)
+        if cached is not None:
+            return cached
+        raise FileNotFoundError(
+            f"{exc}；游戏本地缓存也未找到道具表，请先启动游戏，让客户端完成资源更新。"
+        ) from exc
 
 
 def _decode_records(path: Path) -> Iterable[dict[str, Any]]:
@@ -113,10 +132,13 @@ def guaji_unit_config_ids(config_dir: Path | str | None = None) -> set[int]:
 def build_catalog(config_dir: Path | str | None = None) -> dict[str, Any]:
     """读取并缓存心镜目录：道具 → 召唤怪单位配置。"""
     try:
-        directory = _resolve_config_dir(config_dir, required=("ItemConfigData.bytes", "UnitConfigData.bytes"))
+        directory = _resolve_config_dir(config_dir, required=(ITEM_CONFIG_FILE, "UnitConfigData.bytes"))
     except FileNotFoundError:
-        directory = _resolve_config_dir(config_dir)
-    key = str(directory.resolve())
+        item_path = resolve_item_config(config_dir)
+        directory = item_path.parent
+    else:
+        item_path = directory / ITEM_CONFIG_FILE
+    key = str(item_path.resolve())
     cached = _CATALOG_CACHE.get(key)
     if cached is not None:
         return cached
@@ -137,7 +159,6 @@ def build_catalog(config_dir: Path | str | None = None) -> dict[str, Any]:
             units_by_name.setdefault(name, []).append(int(config_id))
 
     items: dict[int, GuajiItem] = {}
-    item_path = directory / "ItemConfigData.bytes"
     for record in _decode_records(item_path):
         config_id = record["ints"].get(1)
         name = record["strs"].get(5) or ""

@@ -38,15 +38,21 @@ def _text(raw: bytes) -> str:
         return ""
 
 
+def cached_game_config(name: str) -> Path | None:
+    """Find the latest nonempty copy in the game's own LocalLow cache."""
+    stem = name[:-len(".bytes")] if name.endswith(".bytes") else name
+    matches = [item for item in glob.glob(str(_LOCALLOW_CONFIG / f"{stem}-*.bytes"))
+               if Path(item).is_file() and Path(item).stat().st_size > 0]
+    return Path(max(matches, key=lambda item: os.path.getmtime(item))) if matches else None
+
+
 def _resolve_config(config_dir: Path | None, name: str) -> Path | None:
     if config_dir is not None:
         path = Path(config_dir) / name
         return path if path.is_file() else None
-    stem = name[:-len(".bytes")] if name.endswith(".bytes") else name
-    matches = [item for item in glob.glob(str(_LOCALLOW_CONFIG / f"{stem}-*.bytes"))
-               if Path(item).is_file() and Path(item).stat().st_size > 0]
-    if matches:
-        return Path(max(matches, key=lambda item: os.path.getmtime(item)))
+    cached = cached_game_config(name)
+    if cached is not None:
+        return cached
     try:
         return resolve_report_config(DEFAULT_REPORT_DIR, (name,)) / name
     except FileNotFoundError:

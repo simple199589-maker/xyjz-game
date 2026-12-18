@@ -269,9 +269,9 @@ def rule_profit_ratio(value: Any) -> float | None:
 @lru_cache(maxsize=1)
 def _item_price_floors() -> dict[int, int]:
     """ItemConfigData 第 35 字段是挂卖窗口使用的 PriceFloor（万分比）。"""
-    from tools.guaji_items import _decode_records, _resolve_config_dir
+    from tools.guaji_items import _decode_records, resolve_item_config
 
-    path = _resolve_config_dir() / 'ItemConfigData.bytes'
+    path = resolve_item_config()
     result = {}
     for record in _decode_records(path):
         fields = record['ints']

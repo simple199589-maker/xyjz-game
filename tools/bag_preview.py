@@ -17,7 +17,7 @@ from common.paths import local_root
 
 from tools.mail_object_reader import _read, _read_i32, _read_i64, _read_ptr, read_utf16_string
 from tools.task_live_reader import _find_game_scene, find_scene_component, layout_from_reflection
-from tools.guaji_items import ITEM_BIND_OFFSET, _decode_records, _resolve_config_dir
+from tools.guaji_items import ITEM_BIND_OFFSET, _decode_records, resolve_item_config
 
 DEFAULT_KEEP = ('攻击', '攻击百分比', '吸血', '疾风', '防御', '生命', '生命百分比')
 
@@ -34,7 +34,7 @@ def item_config_names() -> dict[int, str]:
     if _ITEM_CONFIG_NAMES is None:
         _ITEM_CONFIG_NAMES = {
             r['ints'].get(1): r['strs'].get(5, '')
-            for r in _decode_records(_resolve_config_dir() / 'ItemConfigData.bytes')}
+            for r in _decode_records(resolve_item_config())}
     return _ITEM_CONFIG_NAMES
 
 
