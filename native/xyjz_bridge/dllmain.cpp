@@ -3486,6 +3486,7 @@ static bool InvokePickupDrop() {
   const bool boxes_ok = RollList(RollPtr(component, 112), &boxes_array, &box_count);
   int32_t total_items = 0, dispatched = 0, already_picked = 0, failed = 0;
   int64_t first_box_id = 0, first_item_id = 0;
+  bool has_pickable = false;
   if (boxes_ok) {
     for (int32_t box_index = 0; box_index < box_count; ++box_index) {
       void* box = RollPtr(boxes_array, 32 + static_cast<size_t>(box_index) * 8);
@@ -3510,17 +3511,24 @@ static bool InvokePickupDrop() {
         int64_t item_id = RollInt(item, 16, true);
         if (item_id <= 0) { ++failed; continue; }
         if (first_item_id == 0) first_item_id = item_id;
-        void* exception = nullptr;
-        void* callback = nullptr;
-        void* arguments[] = {scene, &drop_unit_id, &item_id, &callback};
-        if (pick_item_method) {
-          api.runtime_invoke(pick_item_method, nullptr, arguments, &exception);
-        } else {
-          api.runtime_invoke(pick_box_method, nullptr, arguments, &exception);
-        }
-        if (exception) ++failed; else ++dispatched;
+        has_pickable = true;
       }
     }
+  }
+  if (has_pickable) {
+    // 和界面「全部拾取」一致：只发一次 PickItem(DropUnitId, 0)。
+    // 注意 IL2CPP runtime_invoke 的引用类型参数直接传对象指针；之前把
+    // nullptr 的地址 (&callback) 传成 Action<bool>，服务端回包后在
+    // 回调里当作非空委托调用，直接把游戏打崩。
+    int64_t pick_item_id = 0;
+    void* exception = nullptr;
+    void* arguments[] = {scene, &drop_unit_id, &pick_item_id, nullptr};
+    if (pick_item_method) {
+      api.runtime_invoke(pick_item_method, nullptr, arguments, &exception);
+    } else {
+      api.runtime_invoke(pick_box_method, nullptr, arguments, &exception);
+    }
+    if (exception) ++failed; else ++dispatched;
   }
   BridgeDetachThread(api, thread);
   const char* method_name =
@@ -4951,7 +4959,10 @@ static bool DoorEnterTitle(void* text, int action = 0) {
     // 不把任意“确定”按钮当入口；歧义或未知文案由调用方报告失败。
     for (const wchar_t* label : {L"进入", L"进入副本", L"确定进入", L"确定", L"确认", L"离开", L"退出"}) {
       bool is_enter = wcscmp(label, L"进入") == 0 || wcscmp(label, L"进入副本") == 0 || wcscmp(label, L"确定进入") == 0;
-      if ((action == 0) != is_enter) continue;
+      bool is_leave = wcscmp(label, L"离开") == 0 || wcscmp(label, L"退出") == 0;
+      // action 0/1 保持原有语义；action 2 用于正文已核对为进入确认的弹窗
+      //（如血色巢穴次数提示 UITipsPanelScene），接受“确定/确认”这类通用确认按钮。
+      if (action == 2 ? is_leave : ((action == 0) != is_enter)) continue;
       if (length == static_cast<int32_t>(wcslen(label)) &&
           wmemcmp(chars, label, length) == 0) return true;
     }
@@ -5060,6 +5071,46 @@ static bool ConfirmDungeonExit(Il2CppApi* api, void* domain) {
   DoorInvoke(api, FindMethod(api, button_class, "FireClick", 2), found, args, &ok);
   if (ok) g_dungeon_exit_ui = 0;
   return ok;
+}
+
+// 有每日次数限制的副本（如血色巢穴）点击传送门后不会弹出对话选项，而是打开
+// UITipsPanelScene 确认框，正文含“每日可挑战 N 次 本日剩余进入次数：X+Y 次”，
+// 确认按钮标题为“确定”。只在提示弹窗子树内匹配，避免全局误点无关的“确定”。
+static void ConfirmDoorEnterDialog(Il2CppApi* api, void* domain, bool* ok,
+                                   bool* saw_dialog, bool* clicked, int* matches_out) {
+  if (!api || !domain || !ok || !*ok || !saw_dialog || !clicked || !matches_out) return;
+  void* component_class = FindRuntimeClass(api, domain, "GComponent", "FairyGUI");
+  void* text_class = FindRuntimeClass(api, domain, "GTextField", "FairyGUI");
+  void* button_class = FindRuntimeClass(api, domain, "GButton", "FairyGUI");
+  if (!component_class || !text_class || !button_class) return;
+  for (const char* name : {"UITipsPanelScene", "UITipsNewScene"}) {
+    void* root = nullptr;
+    GetUISceneByName(api, domain, name, &root, ok);
+    if (!*ok) return;
+    if (!root) continue;
+    std::wstring text;
+    int budget = 2000;
+    CollectDungeonExitText(api, root, component_class, text_class, &text, &budget, 0, ok);
+    if (!*ok) return;
+    // 必须明确出现进入/挑战/次数提示，排除复活、退本等无关确认框。
+    if (text.find(L"进入") == std::wstring::npos &&
+        text.find(L"挑战") == std::wstring::npos &&
+        text.find(L"次数") == std::wstring::npos) continue;
+    *saw_dialog = true;
+    void* found = nullptr;
+    int matches = 0;
+    budget = 2000;
+    FindDoorEnterButton(api, root, button_class, component_class, &found, &matches,
+                        &budget, 0, ok, 2);
+    if (!*ok) return;
+    *matches_out = matches;
+    if (matches != 1 || !found) continue;
+    bool down_effect = false, click_call = true;
+    void* args[] = {&down_effect, &click_call};
+    *clicked = true;
+    DoorInvoke(api, FindMethod(api, button_class, "FireClick", 2), found, args, ok);
+    return;
+  }
 }
 
 static bool ReadDungeonPanelFields(void* root, void** panel, void** text) {
@@ -5207,6 +5258,9 @@ static bool InvokeDungeonExit() {
 }
 
 // 复活请求只在当前英雄仍死亡且场景/角色身份未变化时执行。
+// 游戏死亡后先打开 UIReviveScene 倒计时（地图 ReviveTime / 红名 RedReviveTime），
+// 倒计时结束前直接发 Revive 会被当成付费立即复活；这里只在倒计时结束
+//（或控制复活确认面板已就绪）后发起免费复活，并回报当前倒计时状态。
 static bool InvokeRevive() {
   ClearResponse();
   if (!g_shared) return false;
@@ -5224,26 +5278,107 @@ static bool InvokeRevive() {
   void* scene_class = FindRuntimeClass(&api, domain, "Scene", "Sining");
   void* unit_class = FindRuntimeClass(&api, domain, "Unit", "Sining");
   bool valid = false;
+  bool dead = false;
   __try {
     valid = scene_class && unit_class && ReadObjectClass(scene) == scene_class &&
       ReadObjectClass(hero) == unit_class &&
       *reinterpret_cast<void**>(static_cast<uint8_t*>(scene) + 104) == hero &&
       *reinterpret_cast<void**>(static_cast<uint8_t*>(hero) + 56) == scene &&
-      !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 32) &&
-      *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 127) == 1;
+      !*reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 32);
+    if (valid) dead = *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(hero) + 127) == 1;
   } __except (EXCEPTION_EXECUTE_HANDLER) { valid = false; }
-  void* klass = FindRuntimeClass(&api, domain, "ReviveMessage", "Sining");
-  void* method = klass ? FindMethod(&api, klass, "Revive", 1) : nullptr;
-  const void* type = method ? api.method_get_param(method, 0) : nullptr;
-  const char* type_name = type ? api.type_get_name(type) : nullptr;
-  bool ok = valid && type_name && strcmp(type_name, "Sining.Scene") == 0;
-  if (ok) {
-    void* args[] = {scene};
-    DoorInvoke(&api, method, nullptr, args, &ok);
+  if (!valid) {
+    BridgeDetachThread(api, thread);
+    AppendResponse("{\"alive\":false,\"dead\":false,\"window\":false,\"ready\":false,"
+                   "\"countdown_ms\":0,\"dispatched\":false,\"mode\":\"revive\"}");
+    SetNote("revive rejected: invalid scene or hero identity");
+    return false;
+  }
+  if (!dead) {
+    BridgeDetachThread(api, thread);
+    AppendResponse("{\"alive\":true,\"dead\":false,\"window\":false,\"ready\":false,"
+                   "\"countdown_ms\":0,\"dispatched\":false,\"mode\":\"revive\"}");
+    SetNote("revive skipped: hero already alive");
+    return true;
+  }
+  bool ok = true;
+  void* dialog_root = nullptr;
+  bool lookup_ok = true;
+  void* revive_scene = GetUISceneByName(&api, domain, "UIReviveScene", &dialog_root, &lookup_ok);
+  const bool window = lookup_ok && revive_scene && dialog_root;
+  bool ready = false;
+  int64_t countdown_ms = 0;
+  if (window) {
+    // 读取倒计时/面板状态属于探测信息，探测失败不能把整次调用判为拒绝，
+    // 否则上层会误判“复活请求结果未知”并暂停保障。
+    bool probe_ok = true;
+    int64_t expire = 0;
+    void* expire_getter = FindMethod(&api, ReadObjectClass(revive_scene), "get_ExpireTime", 0);
+    void* expire_box = expire_getter
+        ? DoorInvoke(&api, expire_getter, revive_scene, nullptr, &probe_ok) : nullptr;
+    __try {
+      if (expire_box) expire = *reinterpret_cast<int64_t*>(static_cast<uint8_t*>(expire_box) + 16);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { probe_ok = false; }
+    int64_t now = -1;
+    bool now_ok = true;
+    void* time_class = FindRuntimeClass(&api, domain, "TimeHelper", "Sining");
+    void* now_method = time_class ? FindMethod(&api, time_class, "get_Now", 0) : nullptr;
+    void* now_box = now_method ? DoorInvoke(&api, now_method, nullptr, nullptr, &now_ok) : nullptr;
+    __try {
+      if (now_box) now = *reinterpret_cast<int64_t*>(static_cast<uint8_t*>(now_box) + 16);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { now_ok = false; }
+    int32_t state_show = -1;
+    bool state_ok = true;
+    if (api.string_new) {
+      void* controller_name = api.string_new("state_show");
+      void* get_controller = FindMethod(&api, ReadObjectClass(dialog_root), "GetController", 1);
+      void* controller_args[] = {controller_name};
+      void* controller = get_controller && controller_name
+          ? DoorInvoke(&api, get_controller, dialog_root, controller_args, &state_ok) : nullptr;
+      if (state_ok && controller) {
+        void* selected_getter = FindMethod(&api, ReadObjectClass(controller), "get_selectedIndex", 0);
+        void* index_box = selected_getter
+            ? DoorInvoke(&api, selected_getter, controller, nullptr, &state_ok) : nullptr;
+        __try {
+          if (index_box) state_show = *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(index_box) + 16);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { state_ok = false; }
+      }
+    }
+    if (probe_ok && now_ok && expire > 0 && now > 1000000000000LL) {
+      countdown_ms = expire > now ? expire - now : 0;
+      if (countdown_ms <= 0) ready = true;
+    }
+    // 控制复活地图（如 PK 图）倒计时结束后会把 ExpireTime 清零并切到
+    // state_show=2 的“确认现在复活么？”面板。
+    if (state_ok && state_show == 2) {
+      ready = true;
+      countdown_ms = 0;
+    }
+  }
+  bool dispatched = false;
+  if (ok && ready) {
+    void* klass = FindRuntimeClass(&api, domain, "ReviveMessage", "Sining");
+    void* method = klass ? FindMethod(&api, klass, "Revive", 1) : nullptr;
+    const void* type = method ? api.method_get_param(method, 0) : nullptr;
+    const char* type_name = type ? api.type_get_name(type) : nullptr;
+    if (method && type_name && strcmp(type_name, "Sining.Scene") == 0) {
+      void* args[] = {scene};
+      DoorInvoke(&api, method, nullptr, args, &ok);
+      dispatched = ok;
+    } else {
+      ok = false;
+    }
   }
   BridgeDetachThread(api, thread);
-  AppendResponse("{\"dispatched\":%s,\"mode\":\"revive\"}", ok ? "true" : "false");
-  SetNote(ok ? "revive request dispatched" : "revive rejected: invalid scene, hero, death state or method");
+  AppendResponse("{\"alive\":false,\"dead\":true,\"window\":%s,\"ready\":%s,"
+                 "\"countdown_ms\":%lld,\"dispatched\":%s,\"mode\":\"revive\"}",
+                 window ? "true" : "false", ready ? "true" : "false",
+                 static_cast<long long>(countdown_ms > 0 ? countdown_ms : 0),
+                 dispatched ? "true" : "false");
+  SetNote(!ok ? "revive rejected: revive window or method unavailable"
+          : dispatched ? "free revive request dispatched after countdown"
+          : window ? "revive waiting for game revive countdown"
+          : "revive waiting for game revive window");
   return ok;
 }
 
@@ -7317,21 +7452,31 @@ static bool InvokeDungeonDoor() {
     void* root_class = FindRuntimeClass(&api, domain, "GRoot", "FairyGUI");
     void* button_class = FindRuntimeClass(&api, domain, "GButton", "FairyGUI");
     void* component_class = FindRuntimeClass(&api, domain, "GComponent", "FairyGUI");
-    void* root = DoorInvoke(&api, FindMethod(&api, root_class, "get_inst", 0), nullptr, nullptr, &ok);
     void* button = nullptr;
-    int budget = 3000;
-    if (ok && button_class && component_class)
-      FindDoorEnterButton(&api, root, button_class, component_class, &button, &matches, &budget, 0, &ok);
-    waiting_for_button = ok && button_class && component_class && matches == 0 && !button;
-    if (matches != 1 || !button) ok = false;
-    if (ok) {
-      bool down_effect = false, click_call = true;
-      void* args[] = {&down_effect, &click_call};
+    bool saw_dialog = false, dialog_clicked = false;
+    if (ok)
+      ConfirmDoorEnterDialog(&api, domain, &ok, &saw_dialog, &dialog_clicked, &matches);
+    if (dialog_clicked) {
       // 即使调用结果不明也不能重复点击。
       g_dungeon_dialog_unit = 0;
       click_attempted = true;
-      DoorInvoke(&api, FindMethod(&api, button_class, "FireClick", 2), button, args, &ok);
+    } else if (ok && !saw_dialog) {
+      // 普通传送/对话面板仍沿用全局严格匹配“进入”类按钮。
+      void* root = DoorInvoke(&api, FindMethod(&api, root_class, "get_inst", 0), nullptr, nullptr, &ok);
+      int budget = 3000;
+      matches = 0;
+      if (ok && button_class && component_class)
+        FindDoorEnterButton(&api, root, button_class, component_class, &button, &matches, &budget, 0, &ok, 0);
+      if (ok && matches == 1 && button) {
+        bool down_effect = false, click_call = true;
+        void* args[] = {&down_effect, &click_call};
+        g_dungeon_dialog_unit = 0;
+        click_attempted = true;
+        DoorInvoke(&api, FindMethod(&api, button_class, "FireClick", 2), button, args, &ok);
+      }
     }
+    waiting_for_button = ok && !click_attempted && matches == 0;
+    if (!click_attempted) ok = false;
   }
   BridgeDetachThread(api, thread);
   AppendResponse("{\"dispatched\":%s,\"mode\":\"%s\"}", ok ? "true" : "false",

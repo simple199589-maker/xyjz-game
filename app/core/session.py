@@ -35,6 +35,7 @@ from app.core.trading_history import TradingPurchaseHistory, TradingResellHistor
 from app.core.winutil import set_window_title_for_pid
 from tools.live_camera import CameraBinding, read_camera_binding, read_camera_view_at, set_camera_height_only, set_camera_view
 from tools.live_movement import HeroMoveBinding, drift_forward, teleport_to_coordinates
+from tools.scene_search import SEARCH_LOOKAHEAD
 from tools.mail_object_reader import (
     _class_instances,
     _read_i32,
@@ -106,6 +107,19 @@ FARM_MOUNT_JOURNEY_DISTANCE = 12.0
 # 范围挂机游走：超过 20m 的簇间赶路就上马；短距离步行，减少上下马读条。
 FARM_MOUNT_WANDER_DISTANCE = 20.0
 FARM_MOUNT_TICK_INTERVAL = 1.0
+# 骑乘巡图接战：走到“攻击距离 - 2m”才下马。骑乘每 tick 位移较大，加上
+# 下马读条 1~3 秒，只留 1m 会在攻击距离边缘就下马，结果站着够不着、还要
+# 再挪两步才能出招。
+FARM_MOUNT_WANDER_DISMOUNT_MARGIN = 2.0
+# 巡图赶路去下一簇时，只接“顺路”的指定怪：怪离玩家→簇心的连线超过
+# 这段距离就不追。以前只要在 30m 前视里就往旁边拐，追不到又要掉头回来，
+# 画面就是边走边犹豫。
+FARM_ROUTE_CORRIDOR_DETOUR = 12.0
+# 巡图途中按 SEARCH_LOOKAHEAD 半径接怪，临时战斗圈以玩家与怪的中点为圆心。
+# 圈半径若只取一半（15m），30m 边缘的怪和角色正好贴在圈边，谁稍微移动
+# 就会触发越界/没有路径；按一半再留 3m 余量，保证搜索半径内的目标都能
+# 稳定接战。
+FARM_ROUTE_ENCOUNTER_LEASH_MARGIN = 3.0
 # 定时切线：到点就切，只避开“正在打这只怪”，打完再切。默认两小时一次，
 # 面板「切线间隔(分钟)」可调。
 FARM_LINE_SWITCH_INTERVAL = 7200.0
@@ -532,7 +546,8 @@ class FeatureSession:
         # 游走：按本地静态刷怪点的簇轮巡（全图），而不是围着开启点打。
         self._range_farm_wander = False
         self._range_farm_wander_radius = 20.0
-        self._range_farm_wander_dwell = 2.0
+        self._range_farm_wander_dwell = 0.8
+        self._range_farm_wander_prev_anchor: tuple[float, float] | None = None
         self._range_farm_wander_pool: list[tuple[float, float]] = []
         self._range_farm_wander_index = -1
         self._range_farm_wander_map = 0
@@ -763,6 +778,7 @@ class FeatureSession:
             self._range_farm_wander_map = 0
             self._range_farm_wander_key = None
             self._range_farm_wander_idle_since = 0.0
+            self._range_farm_wander_prev_anchor = None
             self._range_farm_wander_pool_dirty = False
             self._range_farm_wander_seen = False
             self._range_farm_encounter = None
@@ -1988,6 +2004,7 @@ class FeatureSession:
             self._range_farm_wander_map = 0
             self._range_farm_wander_key = None
             self._range_farm_wander_idle_since = 0.0
+            self._range_farm_wander_prev_anchor = None
             self._range_farm_wander_pool_dirty = False
             self._range_farm_wander_seen = False
             self._range_farm_encounter = None
@@ -2130,6 +2147,7 @@ class FeatureSession:
             self._range_farm_wander_map = 0
             self._range_farm_wander_key = None
             self._range_farm_wander_idle_since = 0.0
+            self._range_farm_wander_prev_anchor = None
             self._range_farm_wander_pool_dirty = False
             self._range_farm_wander_seen = False
             self._range_farm_encounter = None
@@ -2317,11 +2335,53 @@ class FeatureSession:
                 if (self._dungeon is not None and self._dungeon.active) or not settings['revive'] or not allowed_revive():
                     return
                 action = '复活'
-                self._maintenance_log(action, '检测到角色死亡，开始复活')
+                self._maintenance_log(action, '检测到角色死亡，等待游戏复活界面免费复活')
                 try:
-                    result = json.loads(bridge.revive(scene_address=scene, hero_address=hero))
-                    if result.get('dispatched') is not True:
-                        raise OutcomeUnknown('复活未确认派发')
+                    # 死亡后游戏会先弹出复活倒计时（地图 ReviveTime，红名 RedReviveTime）。
+                    # 倒计时结束前发 Revive 会被当作付费立即复活，所以这里轮询桥接状态，
+                    # 等倒计时结束、免费复活就绪后才派发；若游戏自动复活则直接确认存活。
+                    deadline = None
+                    window_missing_since = time.monotonic()
+                    wait_logged = False
+                    while True:
+                        if not allowed_revive():
+                            return
+                        try:
+                            result = json.loads(bridge.revive(scene_address=scene, hero_address=hero))
+                        except Exception as exc:
+                            raise OutcomeUnknown('复活请求结果未知') from exc
+                        if not isinstance(result, dict):
+                            raise OutcomeUnknown('复活响应格式无效')
+                        if result.get('alive') is True:
+                            self._record_death_state(scene, hero, b'\x00')
+                            self._maintenance_log(action, '复活成功，已确认角色存活')
+                            return
+                        if result.get('dispatched') is True:
+                            break
+                        if 'ready' not in result and 'window' not in result:
+                            # 旧版桥接或异常响应：没有状态信息时按未确认派发处理。
+                            raise OutcomeUnknown('复活未确认派发')
+                        if result.get('ready') is True:
+                            raise OutcomeUnknown('复活未确认派发')
+                        now_mono = time.monotonic()
+                        if result.get('window'):
+                            countdown_ms = int(result.get('countdown_ms') or 0)
+                            if countdown_ms > 0:
+                                limit = now_mono + countdown_ms / 1000.0 + 20.0
+                                if deadline is None or limit > deadline:
+                                    deadline = limit
+                                if not wait_logged:
+                                    wait_logged = True
+                                    self._maintenance_log(
+                                        action,
+                                        f'等待游戏复活倒计时，约 {max(1, round(countdown_ms / 1000))} 秒后免费复活')
+                            elif deadline is None:
+                                deadline = now_mono + 40.0
+                        elif now_mono - window_missing_since >= 12.0:
+                            raise RuntimeError('未发现游戏复活界面，未发起复活')
+                        if deadline is not None and now_mono >= deadline:
+                            raise RuntimeError('等待游戏复活界面免费复活超时')
+                        time.sleep(.25)
                     for _ in range(30):
                         time.sleep(.2)
                         if read_role(reader, scene) != (hero, role_id, role_name):
@@ -2333,8 +2393,6 @@ class FeatureSession:
                     raise OutcomeUnknown('复活结果未确认')
                 except OutcomeUnknown:
                     raise
-                except Exception as exc:
-                    raise OutcomeUnknown('复活请求结果未知') from exc
             if settings['repair'] and allowed():
                 action = '修理'
                 try:
@@ -2730,13 +2788,22 @@ class FeatureSession:
             if snapshot is None or snapshot.scene_address != scene:
                 raise RuntimeError("场景正在变化，未开启野矿")
             from tools.live_combat import parsed_entities
+            checked, unreadable = 0, []
             for _, fields in parsed_entities(snapshot.entities):
                 if (fields.get("config_type") == 6 and not fields.get("is_disposed")
                         and not fields.get("is_dead")
                         and int(fields.get("config_id") or 0) in io.by_config):
+                    checked += 1
                     state, _ = io.reader.status(scene, hero, fields)
                     if state == "unknown":
-                        raise RuntimeError("当前矿物占用状态不可可靠读取，未开启野矿")
+                        name = io.by_config.get(int(fields.get("config_id") or 0), "矿物")
+                        unreadable.append(f"{name}@{fields.get('position')}："
+                                          f"{getattr(io.reader, 'last_error', '') or '原因未知'}")
+            if unreadable:
+                # 已回收/未初始化的残留矿物单位可能缺少可读 Buff 组件；运行中未知状态
+                # 不会点击也不会误判空闲，因此只记录原因，不阻止其他空闲矿点开启。
+                self._log("野矿", f"启动预检：{len(unreadable)}/{checked} 个矿物占用状态不可读，"
+                                  f"运行中将跳过（{unreadable[0]}）")
             check()
             with self._state_lock:
                 if generation != self._mining_generation or self._stop.is_set():
@@ -5430,8 +5497,13 @@ class FeatureSession:
                 continue
             if route_anchor is not None and distance > attack_distance:
                 dx, dz = route_anchor[0] - player[0], route_anchor[1] - player[2]
-                if (position[0] - player[0]) * dx + (position[2] - player[2]) * dz < 0:
+                rx, rz = position[0] - player[0], position[2] - player[2]
+                seg = math.hypot(dx, dz)
+                if rx * dx + rz * dz < 0:
                     # 赶路只接顺路的远怪；已经在攻击距离内的怪仍可处理。
+                    continue
+                if seg > 1e-6 and abs(rx * dz - rz * dx) / seg > FARM_ROUTE_CORRIDOR_DETOUR:
+                    # 偏离去簇路线太远：不为了路边怪横向拐过去再掉头回来。
                     continue
             if best is None or distance < best[2]:
                 best = (float(position[0]), float(position[2]), float(distance))
@@ -5590,6 +5662,7 @@ class FeatureSession:
             self._range_farm_anchor = pool[0]
             self._range_farm_wander_index = 0
             self._range_farm_wander_idle_since = 0.0
+            self._range_farm_wander_prev_anchor = None
             self._range_farm_wander_seen = False
             self._range_farm_encounter = None
             self._range_farm_empty_since = None
@@ -5657,15 +5730,48 @@ class FeatureSession:
                         self._range_farm_wander_pool = pool
                         self._range_farm_wander_pool_dirty = True
                 visited = {index} if index >= 0 else set()
+                # 新一圈开始时不要把“刚离开的上一簇”算作候选：它通常还是空的，
+                # 走过去会在前视确认无怪后立刻再次换簇，形成 180° 来回掉头。
+                prev_anchor = self._range_farm_wander_prev_anchor
+                if prev_anchor is not None:
+                    for k, center in enumerate(pool):
+                        if math.hypot(float(center[0]) - float(prev_anchor[0]),
+                                      float(center[1]) - float(prev_anchor[1])) <= 1.0:
+                            visited.add(k)
+                            break
                 candidates = [k for k in range(len(pool))
-                              if k != index and tuple(pool[k]) not in bad]
+                              if k != index and k not in visited and tuple(pool[k]) not in bad]
             if not candidates:
                 candidates = [k for k in range(len(pool)) if k != index] or [0]
+            old_anchor = self._range_farm_anchor
+            prev_anchor = self._range_farm_wander_prev_anchor
+            heading = None
+            if position is not None and old_anchor is not None:
+                px, pz = float(position[0]), float(position[2])
+                hx, hz = float(old_anchor[0]) - px, float(old_anchor[1]) - pz
+                if math.hypot(hx, hz) > 2.0:
+                    heading = (hx, hz)
+                elif prev_anchor is not None:
+                    hx = float(old_anchor[0]) - float(prev_anchor[0])
+                    hz = float(old_anchor[1]) - float(prev_anchor[1])
+                    if math.hypot(hx, hz) > 1.0:
+                        heading = (hx, hz)
             if position is not None and len(pool) > 1:
-                index = min(
-                    candidates,
-                    key=lambda k: math.hypot(pool[k][0] - float(position[0]),
-                                             pool[k][1] - float(position[2])))
+                px, pz = float(position[0]), float(position[2])
+                heading_len = math.hypot(*heading) if heading else 0.0
+
+                def _wander_score(k: int) -> float:
+                    dx, dz = pool[k][0] - px, pool[k][1] - pz
+                    distance_k = math.hypot(dx, dz)
+                    if heading_len > 1e-6 and distance_k > 1e-6:
+                        cos = ((dx * heading[0] + dz * heading[1])
+                               / (distance_k * heading_len))
+                        if cos < -0.2:
+                            # 反向的簇加惩罚：同一片区域来回掉头比多走几米更拖时间。
+                            distance_k *= 1.0 - 0.6 * cos
+                    return distance_k
+
+                index = min(candidates, key=_wander_score)
             else:
                 index = candidates[0] if candidates else 0
             self._range_farm_wander_visited = visited
@@ -5676,6 +5782,8 @@ class FeatureSession:
             self._range_farm_empty_since = None
             self._range_farm_wander_idle_since = 0.0
             self._range_farm_wander_arrived = False
+            self._range_farm_wander_prev_anchor = (
+                (float(old_anchor[0]), float(old_anchor[1])) if old_anchor is not None else None)
             self._range_farm_anchor = pool[index]
             self._range_farm_return = None
             self._range_farm_retry = None
@@ -6057,6 +6165,12 @@ class FeatureSession:
                                        route_anchor=anchor_xz)
                 else:
                     encounter['anchor'] = anchor_now
+                # 就在当前簇附近打怪：这一簇确实有怪。打完别因为“没在本簇
+                # 选过怪”又走回簇中心干站 2 秒，确认无怪后直接换下一簇。
+                if (math.hypot(float(player[0]) - anchor_xz[0],
+                               float(player[2]) - anchor_xz[1])
+                        <= max(self._wander_arrival_distance(), min(20.0, range_value))):
+                    self._range_farm_wander_seen = True
         if encounter is not None:
             self._range_farm_idle_return = False
             self._tick_auto_farm(patrol=True, snapshot=snapshot,
@@ -6066,7 +6180,8 @@ class FeatureSession:
             if self._range_farm_idle_return:
                 self._range_farm_encounter = None
                 self._range_farm_return = None
-                self._range_farm_empty_since = None
+                # 保留 empty_since：打怪期间已经连续确认过 0.4 秒无目标，
+                # 下一 tick 可直接换簇，不用再重新等一遍确认。
                 self._range_farm_next_move = 0.0
                 # 路边战斗结束必须连旧追击/路点一起清掉，否则下一 tick 会拿新
                 # 锚点误判“超出范围”，下发停止指令把返程 A* 移动抵消。
@@ -7877,7 +7992,8 @@ class FeatureSession:
             leash = self._range_farm_range
         if combat_anchor is not None and patrol and dungeon is None:
             anchor = combat_anchor
-            leash = min(leash, 15.0)
+            leash = min(leash, max(15.0, SEARCH_LOOKAHEAD / 2.0
+                                   + FARM_ROUTE_ENCOUNTER_LEASH_MARGIN))
         if dungeon is not None:
             name_filter = ""
             range_limit = 0
@@ -8020,9 +8136,12 @@ class FeatureSession:
                        or self._farm_other_attack.get(target_id, 0.0) > now
                        or self._auto_farm_skip.get(target_id, 0.0) > now)
             if (snapshot.scene_address == hint_scene and 0.0 <= age <= FARM_TARGET_SNAPSHOT_GRACE
+                    and self._range_farm_pursuit is not None
                     and target_id and hint_position and len(hint_position) >= 3
                     and not present_live and not confirmed_dead and valid_filter
                     and not blocked):
+                # 只在“正在追、可能被视野裁掉”时沿用旧坐标；已经在攻击距离内
+                # 打完（pursuit 已清）的目标消失就是死了，不能为它再干站 4 秒。
                 if not hint.get('grace_logged'):
                     hint['grace_logged'] = True
                     self._combat_event(
@@ -8365,10 +8484,13 @@ class FeatureSession:
                 except Exception:  # 状态读不到时沿用原来的接战/下马确认。
                     pass
                 if mounted_approach:
-                    # 仅巡图骑乘接战多走近 1m；真正攻击仍用原距离。
-                    # 活动边界留出的空间不足时按可到达的位置下马。
-                    approach_range = min(range_value, max(1.5, range_value - 1.0,
-                                                           boundary_min_distance + 0.25))
+                    # 骑乘接战走到攻击距离 -2m 再下马（留出骑乘位移和下马读条
+                    # 的余量）；真正攻击仍用原距离。活动边界留出的空间不足时
+                    # 按可到达的位置下马。
+                    approach_range = min(
+                        range_value,
+                        max(1.5, range_value - FARM_MOUNT_WANDER_DISMOUNT_MARGIN,
+                            boundary_min_distance + 0.25))
         if retry and boundary_min_distance:
             retry["stop_distance"] = max(retry["stop_distance"],
                                          min(range_value, boundary_min_distance + 0.25))
@@ -8457,7 +8579,7 @@ class FeatureSession:
                                            float(target_xz[2]) - old_target[1])
                                 if target_xz and old_target else 0.0)
                 waypoint = move_state.get("waypoint")
-                arrival = self._farm_route_arrival_distance(move_state)
+                arrival = self._farm_route_arrival_distance(move_state, player=player)
                 reached = waypoint is None or math.hypot(
                     float(player[0]) - float(waypoint[0]),
                     float(player[2]) - float(waypoint[1]),

@@ -19,7 +19,7 @@ from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_re
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121702
+BUILD_ID = 2026121705
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121401
@@ -735,8 +735,8 @@ class XyjzBridge:
         """直接调用游戏拾取函数拿走掉落盒物品，不模拟 F 快捷键。
 
         原生侧在目标掉落盒上找到 ``Sining.UDropGroupDataComponent``，
-        对未拾取的 ``DropItem`` 逐个调用
-        ``DropGroupComponentSystem.PickUpBox(component, boxId, itemId)``。
+        像界面「全部拾取」一样调用
+        ``DropMessage.PickItem(scene, dropUnitId, 0, null)``。
         """
         if self.build_id < 2026121616:
             raise RuntimeError("游戏内桥接版本过旧，直接拾取需要重启游戏后重新连接")
@@ -1664,7 +1664,7 @@ class XyjzBridge:
                                          0 if mode == "dialog" else 1))
 
     def revive(self, *, scene_address: int, hero_address: int, timeout: float = 10.0) -> str:
-        """仅在游戏线程复核当前英雄死亡后发起一次复活请求。"""
+        """读取游戏复活界面倒计时；仅在免费复活就绪后派发一次复活请求。"""
         self._require_capability(CAP_DUNGEON_DOOR, "复活")
         scene, hero = int(scene_address), int(hero_address)
         if any(not 0x10000 <= value < 0x0000800000000000 for value in (scene, hero)):
