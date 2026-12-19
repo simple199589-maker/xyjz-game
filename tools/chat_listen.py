@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import queue
 import re
@@ -24,6 +25,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 from app.core.build_profile import verbose_diagnostics
 from app.core.log_retention import MIB, DiagnosticTextSink
+from app.core.logging import disk_log
 from tools.bag_acquisition import (
     CHAT_AREA, CHAT_CHANNEL_NAMES, CHAT_NEAR, CHAT_PRIVATE, CHAT_RECORD,
     CHAT_SYSTEM, CHAT_TEAM, read_chat_messages,
@@ -159,7 +161,7 @@ def claim_listener_lock() -> Path | None:
         except Exception:  # noqa: BLE001
             cmdline = ''
         if 'chat_listen' in cmdline:
-            print(f'[监听] 已有共享监听进程 {other} 在运行，本次退出', file=sys.stderr)
+            print(f'[监听] 已有共享监听进程 {other} 在运行，本次退出')
             return None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,31 +269,66 @@ def repeat_only(reasons: list[str]) -> bool:
     return all(_REPEAT_REASON_MARK in reason for reason in reasons)
 
 
-def classify_category(model_category: str, model_reason: str, reasons: list[str],
-                      kind: str, watch_hit: bool = False) -> str:
-    """综合规则、模型分类和关注名单，得到最终推送类别。
+# 非关注发送者必须有原文里的明确审核/处罚证据；普通“巡查/封号”讨论、
+# 模型推测和刷屏本身都不能触发置顶/声音。保留具体的审核话术作为兜底。
+_EXPLICIT_AUDIT_WORDS = (
+    '封号处理', '多次回答错误', '拒不回答', '脚本巡检',
+)
+_OFFICIAL_AUDIT_RE = re.compile(
+    r'^(?:[【\[])?(?:审核部门|异常巡察|异常数据(?:监查|监测)?)'
+    r'(?:[】\]])?\s*(?:[:：]|通知|公告|提醒|\d+\s*[+\-*/×÷])'
+    r'|(?:我是|我们是|这里是)(?:游戏)?(?:审核部门|异常巡察)'
+)
+_DIRECT_AUDIT_RE = re.compile(
+    r'(?:你(?:们)?(?:的(?:游戏)?账号)?|该账号|当前账号|本账号)'
+    r'[^。！？!?；;\n]{0,18}(?:涉嫌使用(?:脚本|外挂|辅助工具)|已被(?:举报|封禁|列入监测名单)|'
+    r'将被(?:封号|封禁|处罚)|(?:进行|接受)(?:账号)?审核)'
+    r'|(?:将|要|马上|现在)(?:对|把|给)?你(?:们)?(?:的账号)?'
+    r'[^。！？!?；;\n]{0,12}(?:封号|封禁|处罚|进行审核)'
+    r'|(?:请|要求|限你)[^。！？!?；;\n]{0,12}(?:配合(?:审核|巡查|巡察)|接受审核|证明(?:不是|未使用)(?:脚本|外挂))'
+    r'|(?:你(?:们)?[^。！？!?；;\n]{0,8})?不(?:回答|配合)[^。！？!?；;\n]{0,12}(?:就|将|会)(?:被|给你)?(?:封号|封禁|处罚)'
+)
 
-    ``watch`` 表示名单/内置监测的人发话，但内容本身不像异常或答题。
-    """
-    category = model_category or ''
-    if reasons:
-        category = 'anomaly'
-    elif category not in ('anomaly', 'quiz', 'chat'):
-        category = 'quiz' if kind in ('question', 'answer') else 'chat'
-    elif category == 'chat' and kind in ('question', 'answer'):
-        category = 'quiz'
-    if category == 'anomaly' and not watch_hit:
-        if advertisement_only(reasons, model_reason):
-            # 广告/引流只留在日志里，不告警、不推微信。
-            category = 'chat'
-        elif (repeat_only(reasons)
-              and not any(word in (model_reason or '').lower() for word in AUDIT_WORDS)):
-            # 同一句话刷屏只记日志，不推微信；模型读到审核/封号类仍照常告警。
-            category = 'chat'
-    if category == 'chat' and watch_hit:
-        # 关注名单里的人只要说话就推送，即使内容不像异常/答题。
-        category = 'watch'
-    return category
+
+
+def explicit_audit_reasons(text: str) -> list[str]:
+    """从聊天原文提取明确审核/处罚证据，不使用模型生成的理由。"""
+    plain = notice_text(text, limit=max(500, len(text or '')))
+    matches = [word for word in _EXPLICIT_AUDIT_WORDS if word in plain]
+    for pattern in (_OFFICIAL_AUDIT_RE, _DIRECT_AUDIT_RE):
+        match = pattern.search(plain)
+        if match and match.group() not in matches:
+            matches.append(match.group())
+    return ['原文命中：' + '、'.join(matches)] if matches else []
+
+
+def classify_category(model_category: str, model_reason: str, reasons: list[str],
+                      kind: str, watch_hit: bool = False, *, text: str = '') -> str:
+    """先信任本地关注名单；普通玩家只有明确原文证据才能触发异常告警。"""
+    evidence = explicit_audit_reasons(text)
+    if watch_hit:
+        # 关注对象无论说什么都值得提醒，不让模型把它降级为普通聊天。
+        return 'anomaly' if evidence else 'watch'
+    if evidence:
+        return 'anomaly'
+    if advertisement_only(reasons, model_reason):
+        return 'chat'
+    if repeat_only(reasons):
+        return 'chat'
+    # 答题仍走原来的独立识别、推送逻辑，但 AI 的 anomaly 不能单独触发告警。
+    if kind in ('question', 'answer') or model_category == 'quiz':
+        return 'quiz'
+    return 'chat'
+
+
+def alert_reasons(name: str, text: str, watch_names: tuple[str, ...],
+                  watch_hit: bool) -> list[str]:
+    """告警解释只引用可信的名单、名称和聊天原文。"""
+    reasons = []
+    if watch_hit:
+        reasons.append('发送者命中异常判定名单' if str(name or '').strip() in watch_names
+                       else '发送者名称命中监测词')
+    return reasons + explicit_audit_reasons(text)
 
 
 def watch_alert_path(pid: int) -> Path:
@@ -624,8 +661,6 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                                if channel == CHAT_PRIVATE else 0),
                                     'sender': name or '',
                                 }
-                            if reasons and history:
-                                history_anomalies += 1
                             # 重复刷屏检测先做，结果一并交给模型/规则判定。
                             key = (channel, session_unit or name or '')
                             bucket = recent_text[key]
@@ -635,9 +670,9 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                             if repeat >= _REPEAT_LIMIT:
                                 reasons.append(f'{_REPEAT_WINDOW_SECONDS:g}秒内重复{repeat}次')
                             bucket.append((now, text))
-                            # 模型先判断消息类型；模型不可用时回退关键词规则。
+                            # 关注发送者已有确定的提醒依据，不等待模型；其他消息由模型辅助分辨答题。
                             model_verdict: dict = {}
-                            if (not history and not is_self and llm_module is not None
+                            if (not history and not is_self and not watch_hit and llm_module is not None
                                     and llm_state['ready']
                                     and channel not in (CHAT_SYSTEM, CHAT_PRIVATE)):
                                 try:
@@ -654,7 +689,10 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                             model_reason = str(model_verdict.get('reason') or '').strip()
                             category = classify_category(
                                 str(model_verdict.get('category') or ''), model_reason,
-                                reasons, kind, watch_hit)
+                                reasons, kind, watch_hit, text=text)
+                            trigger_reasons = alert_reasons(name, text, watch_names, watch_hit)
+                            if history and category in ('anomaly', 'watch'):
+                                history_anomalies += 1
                             quiz_push = (category == 'quiz' and not args.no_quiz_push)
                             notify_needed = category in ('anomaly', 'watch') or quiz_push
                             if (not history and llm_module is not None and llm_state['ready']
@@ -711,9 +749,7 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                         alert_at[0] = now
                                         topmost = alert_game_window(pid)
                                         play_alert_sound()
-                                        shown = (reasons
-                                                 or ([model_reason] if model_reason else [])
-                                                 or ['关注名单发言'])
+                                        shown = trigger_reasons or ['关注名单发言']
                                         alert_label = ('异常巡察' if category == 'anomaly'
                                                        else '关注名单')
                                         print(f'[{tag}] [告警] {alert_label}：'
@@ -721,6 +757,12 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                               f'已播放警示音（{name or "未知"}：'
                                               f'{"；".join(shown)}）',
                                               file=sys.stderr, flush=True)
+                                        disk_log('聊天告警',
+                                                 f'PID {pid} {role_name}｜{channel_label(channel)}｜'
+                                                 f'{name or "未知"}：{notice_text(text)!r}｜'
+                                                 f'{alert_label}｜原因：{"；".join(shown)}｜'
+                                                 f'窗口置顶={topmost}，已播放警示音',
+                                                 level=logging.WARNING)
                             if (notify_needed and not args.no_push
                                     and not history and not duplicate and not is_self):
                                 push_key = (channel, session_unit or name or '', text)
@@ -736,7 +778,7 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                             lines = [clean]
                                             if category == 'anomaly':
                                                 label = '异常'
-                                                shown = reasons or [model_reason or '模型判定异常']
+                                                shown = trigger_reasons
                                                 lines.append(f'原因：{"；".join(shown)}')
                                             elif category == 'watch':
                                                 label = '私聊' if channel == CHAT_PRIVATE else '名单'
@@ -782,7 +824,7 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                                 skip = ''
                                             if skip:
                                                 print(f'[{tag}] [推送] 未发送（{skip}）',
-                                                      file=sys.stderr)
+                                                      file=sys.stderr if binding.get('notify_enabled', True) else sys.stdout)
                                                 push_skip_at[0] = now
                                     except Exception as push_exc:  # noqa: BLE001
                                         if now - push_error_at[0] >= 30:
@@ -808,7 +850,7 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                             f'unit {session_unit}' if session_unit else '未知')
                                         if skip:
                                             print(f'[{tag}] [私聊] 未推送（{skip}）：{talker}',
-                                                  file=sys.stderr)
+                                                  file=sys.stderr if binding.get('private_notify_enabled', True) else sys.stdout)
                                         else:
                                             clean = notice_text(text)
                                             unit_note = (f'（unit={session_unit}）'
@@ -844,8 +886,14 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                         'text': text,
                                         'quiz': kind,
                                         'answer': answer,
-                                        'anomaly': bool(reasons),
-                                        'anomaly_reasons': reasons,
+                                        'anomaly': category == 'anomaly',
+                                        'anomaly_reasons': trigger_reasons if category == 'anomaly' else [],
+                                        'category': category,
+                                        'watch_hit': watch_hit,
+                                        'alert_reasons': trigger_reasons,
+                                        'rule_reasons': reasons,
+                                        'model_category': model_verdict.get('category', ''),
+                                        'model_reason': model_reason,
                                         'history': history,
                                     }, ensure_ascii=False) + '\n')
                                     save_handle.flush()
@@ -853,17 +901,17 @@ def _watch_instance(pid: int, *, channels, args, interval: float, idle_threshold
                                 show = True
                                 if args.quiz or args.anomaly:
                                     show = ((args.quiz and kind) or
-                                            (args.anomaly and reasons))
+                                            (args.anomaly and category in ('anomaly', 'watch')))
                                 if show:
                                     prefix = f'[{tag}] [{channel_label(channel)}] '
                                     mark = {'question': '[疑似题目] ',
                                             'answer': '[疑似答案] '}.get(kind, '')
-                                    anomaly_mark = '[异常] ' if reasons else ''
+                                    anomaly_mark = {'anomaly': '[异常] ', 'watch': '[名单] '}.get(category, '')
                                     talker = f'{name}：' if name else ''
                                     extra = (f', unit={session_unit}'
                                              if channel == CHAT_PRIVATE and session_unit else '')
                                     solved = f'  [算术答案: {answer}]' if answer else ''
-                                    why = f'  [异常: {"；".join(reasons)}]' if reasons else ''
+                                    why = f'  [告警依据: {"；".join(trigger_reasons)}]' if category in ('anomaly', 'watch') else ''
                                     print(f'{prefix}{anomaly_mark}{mark}{talker}{text}'
                                           f'  (id={ident}{extra}){solved}{why}')
                             seen[channel].add(ident)
@@ -1030,8 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
             llm_module = llm_decision
             if llm_decision.enabled():
                 def warm_llm() -> None:
-                    print('[决策模型] 首次使用会按需下载本地决策模型到 runtime/models',
-                          file=sys.stderr)
+                    print('[决策模型] 首次使用会按需下载本地决策模型到 runtime/models')
                     result = llm_decision.warm_up()
                     llm_state['ready'] = bool(result.get('ready'))
                     if not llm_state['ready']:
@@ -1086,7 +1133,7 @@ def main(argv: list[str] | None = None) -> int:
                 threading.Thread(target=decision_worker, daemon=True,
                                  name='chat-decision').start()
             else:
-                print('[决策模型] 已在设置中关闭', file=sys.stderr)
+                print('[决策模型] 已在设置中关闭')
 
         def start(pid: int) -> None:
             event = threading.Event()

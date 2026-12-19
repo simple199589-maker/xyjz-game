@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 import ctypes
 import os
 from queue import Empty, SimpleQueue
@@ -227,7 +228,7 @@ class AppShell(tk.Tk):
             return
         thread = self._tray_thread
         if thread is None or not thread.is_alive():
-            disk_log("托盘", "托盘线程未运行，尝试重建托盘图标")
+            disk_log("托盘", "托盘线程未运行，尝试重建托盘图标", level=logging.WARNING)
             self._tray = None
             self._tray_thread = None
             try:
@@ -243,7 +244,7 @@ class AppShell(tk.Tk):
                 try:
                     if not tray.visible:
                         tray.visible = True
-                        disk_log("托盘", "托盘图标不可见，已尝试恢复显示")
+                        disk_log("托盘", "托盘图标不可见，已尝试恢复显示", level=logging.WARNING)
                 except Exception as exc:
                     disk_log_exception("托盘", exc)
         try:

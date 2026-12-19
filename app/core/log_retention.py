@@ -41,6 +41,7 @@ POLICIES = (
     Policy("runtime/reports/clawbot_shots", r"\d+_\d{8}_\d{6}_(?:watch|status|test|presence)\.(?:png|jpg)", 7, 24),
     Policy("runtime/chat", r"chat_\d{8}\.jsonl(?:\.[12])?", 7, 64),
     Policy("runtime/reports", r"chat_listen\.log(?:\.[12])?", 7, 24),
+    Policy("runtime/reports", r"loot_diagnostics_\d+\.jsonl(?:\.1)?", 7, 32),
     Policy("logs", r"(?:XYJZ_helper_(?:error|operation)_\d{8}\.log|"
            r"XYJZ_helper_sweep_diagnostic_(?:dev|prod)\.jsonl|"
            r"trading_(?:(?:rpc|bridge)_failures_\d+|rpc_trace)\.jsonl)(?:\.[12])?", 14, 128),
@@ -56,7 +57,10 @@ PRODUCTION_POLICIES = tuple(
            r"trading_(?:(?:rpc|bridge)_failures_\d+|rpc_trace))\.jsonl(?:\.[12])?", 0, 0),
     Policy("runtime/reports", r"chat_listen\.log\.2", 0, 0),
     Policy("runtime/reports", r"chat_listen\.log(?:\.1)?", 2, 1),
-    Policy("logs", r"(?:XYJZ_helper_(?:error|operation)_\d{8}\.log|trading_faults\.jsonl)(?:\.[12])?", 3, 8),
+    Policy("logs", r"XYJZ_helper_operation_\d{8}\.log(?:\.[12])?|"
+           r"trading_sweep_opportunities_\d+\.jsonl(?:\.1)?", 0, 0),
+    Policy("runtime/reports", r"loot_diagnostics_\d+\.jsonl(?:\.1)?", 0, 0),
+    Policy("logs", r"(?:XYJZ_helper_error_\d{8}\.log|trading_faults\.jsonl)(?:\.[12])?", 3, 8),
     Policy("updates", r"installer-[a-z0-9_]{8}\.exe", 1, 128),
 )
 

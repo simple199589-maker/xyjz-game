@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-"""磁盘日志：只记录启动、注入、状态机异常和退出重置失败。
-
-正常瞬移和滑块操作不刷盘；面板内保留最近 5 条结果。
-"""
+"""磁盘日志：正式版只落盘警告和错误，开发版可保留完整诊断。"""
 from __future__ import annotations
 
+import json
 import traceback
 from datetime import datetime
+from logging import ERROR, INFO, WARNING, getLevelName
 from pathlib import Path
 
 from app.core.build_profile import verbose_diagnostics
@@ -18,41 +17,39 @@ ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = local_root(ROOT) / "logs"
 
 
-def _daily_log(kind: str, tag: str, message: str) -> None:
+def _daily_log(kind: str, tag: str, message: str, *, level: int) -> None:
+    verbose = verbose_diagnostics()
+    if not verbose and level < WARNING:
+        return
     now = datetime.now()
     path = LOG_DIR / f"XYJZ_helper_{kind}_{now:%Y%m%d}.log"
-    line = f"[{now.isoformat(timespec='seconds')}] [{tag}] {message}\n"
-    verbose = verbose_diagnostics()
+    severity = f" [{getLevelName(level)}]" if level >= WARNING else ""
+    line = f"[{now.isoformat(timespec='seconds')}]{severity} [{tag}] {message}\n"
     if not verbose:
         line = line[:4000].rstrip('\n') + '\n'
     append_bounded(path, line.encode("utf-8", errors="replace"), max_bytes=(8 if verbose else 1) * MIB)
 
 
-def disk_log(tag: str, message: str) -> None:
-    """Append one line to today's disk log (UTF-8, replace errors)."""
-    _daily_log("error", tag, message)
+def disk_log(tag: str, message: str, *, level: int = INFO) -> None:
+    """普通诊断默认是 INFO；异常调用方显式指定 WARNING 或 ERROR。"""
+    _daily_log("error", tag, message, level=level)
 
 
 def disk_log_exception(tag: str, exc: BaseException) -> None:
     """Append the exception type/message and its traceback to the disk log."""
     detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
-    disk_log(tag, detail)
+    disk_log(tag, detail, level=ERROR)
 
 
 def disk_operation_log(tag: str, message: str) -> None:
-    """把面板每次操作结果持续写入 operation 日志，便于事后排查报错。
-
-    与 error 日志分开：error 只记启动/注入/异常，operation 记录全部面板操作。
-    """
-    _daily_log("operation", tag, message)
+    """开发版的面板操作流水；正式版不写 operation 文件。"""
+    _daily_log("operation", tag, message, level=INFO)
 
 
 def disk_sweep_diagnostic(record: dict, *, max_bytes: int = 2 * 1024 * 1024) -> None:
     """Write bounded JSON lines separately from the panel and error logs."""
     if not verbose_diagnostics():
         return
-    import json
-
     path = LOG_DIR / "XYJZ_helper_sweep_diagnostic_dev.jsonl"
     line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8", errors="replace"

@@ -60,14 +60,14 @@ def acquisition(message: str) -> tuple[str, int] | None:
 
 
 def read_chat_messages(reader: Any, scene: int, channels=(CHAT_SYSTEM,), *,
-                       required=(), stable: bool = True) -> dict[int, list[tuple[int, int, str, str]]]:
+                       required=(), stable: bool = True, tail: int | None = None) -> dict[int, list[tuple[int, int, str, str]]]:
     """读取指定频道的聊天快照，返回 {频道: [(消息ID, 会话UnitID, 发送者, 内容)]}。
 
     同一频道可能有多个列表（例如多个私聊会话），按消息 ID 合并去重。
     会话 UnitID 对私聊是对方角色 ID，用于回复。
     请求但尚未创建的频道返回空列表；``required`` 中的频道缺失则报错。
     ``stable=False`` 供持续监听使用：只读一次，避免活跃频道因双次快照
-    不一致而反复重试。
+    不一致而反复重试。`tail` 只解析每个列表最后指定条数，适用于高频轮询。
     """
     pm, bridge = reader.pm, reader.bridge
     layout_key = (int(pm.process_id), int(bridge.build_id))
@@ -113,7 +113,8 @@ def read_chat_messages(reader: Any, scene: int, channels=(CHAT_SYSTEM,), *,
                 raise RuntimeError('聊天会话不可读取')
             listing = _read_ptr(pm, channel_obj + 104)
             items = _list_pointers(pm, listing, 1000)
-            for obj in items:
+            recent = items if tail is None else items[-max(1, tail):]
+            for obj in recent:
                 ident = _read_i64(pm, obj + 16)
                 name = read_utf16_string(pm, _read_ptr(pm, obj + 96))
                 text = read_utf16_string(pm, _read_ptr(pm, obj + 128))

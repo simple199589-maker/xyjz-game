@@ -6,6 +6,7 @@ Shift+W / Shift+T 仍作为游戏前台快捷操作保留。
 """
 from __future__ import annotations
 
+import logging
 import ctypes
 import ctypes.wintypes as wintypes
 import threading
@@ -225,7 +226,7 @@ class GameHotkeyHook:
                 from app.core.logging import disk_log
 
                 code = int(ctypes.get_last_error() or 0)
-                disk_log("快捷键钩子", f"SetWindowsHookExW 失败 error={code}")
+                disk_log("快捷键钩子", f"SetWindowsHookExW 失败 error={code}", level=logging.ERROR)
             except Exception:
                 pass
             return

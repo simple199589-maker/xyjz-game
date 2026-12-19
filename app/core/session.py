@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import queue
@@ -17,7 +18,7 @@ import random
 import re
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -57,7 +58,7 @@ from tools.trading_bank import (TradingBankClient, TradingListing, TradingPage,
 from tools.trading_resell import ResellMarketQuote, analyze_resell_market
 from tools.trading_sweep import (DEFAULT_SWEEP_LANE_GAP as TRADING_SWEEP_LANE_GAP,
                                  DEFAULT_SWEEP_PRICE_SYNC_MINUTES, DEFAULT_SWEEP_PROFIT_RATIO)
-from tools.trading_timeout import BidDispatchExpired, TradingTimeoutBackoff
+from tools.trading_timeout import BidDispatchExpired, BidLockThrottle, TradingTimeoutBackoff
 from tools import trading_diagnostics as trading_trace
 
 MAX_HISTORY = 5
@@ -126,6 +127,7 @@ FARM_LINE_SWITCH_INTERVAL = 7200.0
 # 不为反击满地图追人——主要工作还是打怪。
 COUNTER_ATTACK_RESET_DISTANCE = 30.0
 COUNTER_ATTACK_ENGAGE_TIMEOUT = 20.0
+COUNTER_RECORD_INTERVAL = 0.25
 # 自动拾取地面掉落盒（死亡背包/队伍共享盒）：走近客户端会自动进包，不需要点击。
 FARM_LOOT_DROP_DISTANCE = 60.0
 # 进入这个距离后直接调用游戏拾取函数，不依赖 F 快捷键状态。
@@ -624,7 +626,7 @@ class FeatureSession:
         self._farm_revive_recovery_pending = False
         # 连续切不过去时（例如已经是最后一线，+1 不存在），下次改切 1 线。
         self._farm_line_wrap_next = False
-        # 自动反击：只打先连续攻击我的玩家；阈值可配（1~5 次）。
+        # 自动反击：只认记录频道中打到自己的玩家；阈值可配（1~5 次）。
         self._counter_attack = False
         self._counter_hits = 2
         self._counter_target = 0
@@ -633,6 +635,9 @@ class FeatureSession:
         # 攻击者 unit_id → (最近一次出手的 rpc_id, 累计次数, 最近出手时间)
         self._counter_seen: dict[int, tuple[int, int, float]] = {}
         self._counter_scene = 0
+        self._counter_hero_id = 0
+        self._counter_hit_records: Any = None
+        self._counter_record_error_at = 0.0
         self._counter_attack_at = 0.0
         self._counter_result_status: tuple[bool, bool] | None = None
         self._counter_travel_motion: dict[str, Any] | None = None
@@ -907,7 +912,7 @@ class FeatureSession:
             except Exception as exc:
                 failures.append(f"PID {self.pid} 视距重置失败：{exc}")
         for failure in failures:
-            disk_log("退出重置", failure)
+            disk_log("退出重置", failure, level=logging.WARNING)
         return failures
 
     def _close_handles(self) -> None:
@@ -1736,6 +1741,8 @@ class FeatureSession:
                 # 已经停手了不再降级成站街，只刷新来人与距离。
                 kind = "question"
             self._watch_guard_mode = kind
+            if previous != kind:
+                self._reset_counter_observation("监测避让")
             self._watch_guard_name = str(name or "").strip()
             self._watch_guard_distance = None if distance is None else float(distance)
             if kind == "question":
@@ -1900,6 +1907,8 @@ class FeatureSession:
         else:
             self.clear_watch_guard(reason="挂机已关闭")
         with self._state_lock:
+            if self._auto_farm != bool(enabled):
+                self._reset_counter_observation()
             self._auto_farm = bool(enabled)
             self._counter_travel_motion = None
             self._maintenance_generation += 1
@@ -1986,6 +1995,8 @@ class FeatureSession:
         else:
             self.clear_watch_guard(reason="挂机已关闭")
         with self._state_lock:
+            if self._range_farm != bool(enabled):
+                self._reset_counter_observation()
             self._range_farm = bool(enabled)
             self._counter_travel_motion = None
             self._farm_meditation_context = None
@@ -2058,7 +2069,7 @@ class FeatureSession:
         self._log("挂机", f"精英处理：{mode}（攻击时自动躲技能并采集训练记录）")
 
     def set_counter_attack(self, enabled: bool, hits: int = 2) -> None:
-        """自动反击开关：识别玩家向自己出手 ``hits`` 次后反击（1~5 次）。"""
+        """自动反击开关：记录频道确认被同一玩家打中 ``hits`` 次后反击。"""
         value = int(hits)
         if not 1 <= value <= 5:
             raise ValueError("反击次数必须在 1 到 5 之间")
@@ -2068,9 +2079,7 @@ class FeatureSession:
             self._counter_hits = value
             if not self._counter_attack:
                 self._counter_travel_motion = None
-                self._counter_target = 0
-                self._counter_until = 0.0
-                self._counter_seen.clear()
+                self._reset_counter_observation("自动反击关闭")
         if self._counter_attack != was:
             self._log("挂机", "自动反击：已开启" if self._counter_attack
                       else "自动反击：已关闭")
@@ -2290,7 +2299,11 @@ class FeatureSession:
         # Maintenance records are shared by all open game processes.  Include
         # the owning PID in the disk log so multi-instance failures can be
         # attributed to the correct character without changing the UI payload.
-        self._log('挂机保障', f'PID {self.pid} {action}：{message}')
+        detail = f'PID {self.pid} {action}：{message}'
+        if ok:
+            self._log('挂机保障', detail)
+        else:
+            self._log('挂机保障', detail, level=logging.WARNING)
         self._emit('result', {'action': f'挂机保障·{action}', 'message': message, 'ok': ok})
 
     def _clear_revive_uncertainty(self, reason: str) -> None:
@@ -2853,7 +2866,7 @@ class FeatureSession:
                 # 已回收/未初始化的残留矿物单位可能缺少可读 Buff 组件；运行中未知状态
                 # 不会点击也不会误判空闲，因此只记录原因，不阻止其他空闲矿点开启。
                 self._log("野矿", f"启动预检：{len(unreadable)}/{checked} 个矿物占用状态不可读，"
-                                  f"运行中将跳过（{unreadable[0]}）")
+                                  f"运行中将跳过（{unreadable[0]}）", level=logging.WARNING)
             check()
             with self._state_lock:
                 if generation != self._mining_generation or self._stop.is_set():
@@ -2872,8 +2885,7 @@ class FeatureSession:
                 self._reset_farm_life_actions()
                 self._farm_line_switch_pending = False
                 self._farm_line_switch_retry_at = 0.0
-                self._counter_seen.clear()
-                self._counter_target = 0
+                self._reset_counter_observation("切换到野矿")
                 self._counter_scene = 0
                 self._auto_farm_last_target = self._auto_farm_last_unit = 0
                 if self._farm_dodge is not None:
@@ -3751,6 +3763,7 @@ class FeatureSession:
                         break
                     self._resell_wake.wait(min(0.5, remaining))
         except Exception as exc:
+            disk_log_exception(f"低吸高抛 PID {self.pid}", exc)
             self._resell_log(f"已停止：{type(exc).__name__}: {exc}")
         finally:
             self._emit("resell_state", {"enabled": False, "text": "已停止"})
@@ -4078,12 +4091,15 @@ class FeatureSession:
             return True
         except Exception as exc:
             if isinstance(exc, PendingListingConflict) or any(rule.get("pending_listing") for rule in self._resell_rules):
-                self._resell_log(f"已停止：{type(exc).__name__}: {exc}；待确认记录已保留，请核对游戏挂单，禁止自动重发")
+                message = f"已停止：{type(exc).__name__}: {exc}；待确认记录已保留，请核对游戏挂单，禁止自动重发"
+                disk_log(f"低吸高抛 PID {self.pid}", message, level=logging.ERROR)
+                self._resell_log(message)
                 return False
             if isinstance(exc, BagSnapshotChanged):
                 self._resell_retry_soon = True
                 self._resell_log(f"{exc}，本轮跳过，{RESELL_RETRY_SECONDS:g} 秒后重试")
             else:
+                disk_log(f"低吸高抛 PID {self.pid}", f"本轮异常：{type(exc).__name__}: {exc}", level=logging.ERROR)
                 self._resell_log(f"本轮异常：{type(exc).__name__}: {exc}")
             return True
         finally:
@@ -4233,6 +4249,34 @@ class FeatureSession:
         parallel_bids = bid_lanes >= 2
         bid_gap = 0.3 / max(1, bid_lanes)
         bid_acceleration_disabled = False
+        bid_lock_throttle = BidLockThrottle(bid_lanes)
+        purchase_outcomes = {mode: Counter() for mode in ('扫货', '出价', '装备', KEYWORD_ITEM_MODE)}
+        outcome_log_at = time.monotonic()
+
+        def outcome_counter(rule):
+            return purchase_outcomes['装备' if rule['kind'] == '装备' else rule.get('mode', '扫货')]
+
+        def log_purchase_outcomes(label):
+            if diagnostic_only or not self.pid or not verbose_diagnostics():
+                return
+            fields = (('queued', '入队'), ('expired', '未派发过期'), ('rejected', '拒单'),
+                      ('zero', '零件回执'), ('timeout', '状态超时'), ('unknown', '状态未知'),
+                      ('filled', '确认订单'), ('units', '确认件数'),
+                      ('ladder_paused', '阶梯暂停'), ('ladder_blocked', '阶梯拦截可下单'))
+            details = [f"{mode} " + ' '.join(f'{name}={counts[key]}' for key, name in fields
+                                               if key in ('queued', 'filled') or counts[key])
+                       for mode, counts in purchase_outcomes.items()]
+            self._log('扫货统计', f"PID {self.pid} {label} 累计：{'；'.join(details)}")
+
+        def note_bid_reply(rule, submitted_at, *, wait_all):
+            if (wait_all or stop_requested() or rule.get('mode') != '出价'
+                    or query_circuit_open or bid_acceleration_disabled or pressure_level
+                    or timeout_backoff.multiplier > 1):
+                return
+            if bid_lock_throttle.valid_reply(time.monotonic(), submitted_at):
+                message = f'出价：桥命令锁恢复稳定，试升至 {bid_lock_throttle.lanes} 路'
+                self._sweep_log(message)
+                self._log('扫货出价', f'PID {self.pid} {message}')
 
         def submit_purchase(index, rule, listing, count, price, key):
             if (stop_requested() or query_circuit_open or purchase_fault_at is not None
@@ -4250,10 +4294,11 @@ class FeatureSession:
             pending_buys[future] = (index, rule, listing, count, price, key, round_number, submitted_at)
             pending_rules.add(index)
             pending_keys.add(key)
+            outcome_counter(rule)['queued'] += 1
             return True
 
         def collect_purchases(*, wait_all=False, only_state_faults=False):
-            nonlocal purchase_fault_at
+            nonlocal purchase_fault_at, next_bid_send
             from tools.trading_sweep import remaining_after_item_purchase
             for future, (index, rule, listing, count, price, key, submitted_round, submitted_at) in list(pending_buys.items()):
                 if not wait_all and not future.done():
@@ -4265,6 +4310,7 @@ class FeatureSession:
                         or not _trading_managed_state_fault(future.exception(), 'buy')):
                     continue
                 trade_record = self._sweep_trade_record(listing)
+                outcomes = outcome_counter(rule)
                 try:
                     try:
                         if future.cancelled():
@@ -4274,6 +4320,7 @@ class FeatureSession:
                         if not _trading_managed_state_fault(exc, 'buy'):
                             raise
                         unconfirmed_purchase_keys.add(key)
+                        outcomes['unknown'] += 1
                         self._emit('sweep_progress', {'index': index, 'remaining_to_submit': remaining[index],
                                                       'unknown': True})
                         self._sweep_log(f"购买调用异常：{listing.name} ×{count}，{trade_record}，{exc}；"
@@ -4293,6 +4340,9 @@ class FeatureSession:
                             or not 0 <= receipt.bought_count <= count):
                         raise ValueError('购买回执与请求不一致')
                     record_timeout_recovery('buy', submitted_at)
+                    note_bid_reply(rule, submitted_at, wait_all=wait_all)
+                    outcomes['filled' if receipt.bought_count else 'zero'] += 1
+                    outcomes['units'] += receipt.bought_count
                     remaining[index] = remaining_after_item_purchase(remaining[index], count, receipt.bought_count)
                     record_purchase(rule['kind'], listing, receipt.bought_count)
                     self._record_trading_purchase(listing, receipt, is_sweep=True, is_equip=rule['kind'] == '装备',
@@ -4305,7 +4355,9 @@ class FeatureSession:
                                                      'count': receipt.bought_count, 'price_limit': price})
                     self._sweep_finished(remaining)
                 except TradingPurchaseRejected as exc:
+                    outcomes['rejected'] += 1
                     record_timeout_recovery('buy', submitted_at)
+                    note_bid_reply(rule, submitted_at, wait_all=wait_all)
                     if rule['kind'] == '装备':
                         attempted_at.pop((index, int(listing.record_id)), None)
                     delay = 0 if exc.error_code == 100094142 else 15
@@ -4316,7 +4368,19 @@ class FeatureSession:
                             f"第 {submitted_round} 轮：{listing.name} {exc}，{trade_record}；本次未购买，不扣减目标，{retry}重试，其他规则继续")
                 except Exception as exc:
                     if is_trading_timeout(exc):
+                        outcomes['expired' if isinstance(exc, BidDispatchExpired) else 'timeout'] += 1
                         record_timeout('buy')
+                        if rule.get('mode') == '出价' and not wait_all and not stop_requested():
+                            now = time.monotonic()
+                            lock_contention = isinstance(exc, BidDispatchExpired) and exc.stage == 'command_lock'
+                            if lock_contention:
+                                next_bid_send = max(next_bid_send, now + 0.3)
+                            if bid_lock_throttle.timeout(now, lock_contention=lock_contention):
+                                wait_text = (f'（等锁 {exc.lock_wait_s:.2f}s）'
+                                             if exc.lock_wait_s is not None else '')
+                                message = f'出价：桥命令锁拥堵{wait_text}，立即降至单路，稳定后逐级恢复'
+                                self._sweep_log(message)
+                                self._log('扫货出价', f'PID {self.pid} {message}', level=logging.WARNING)
                         if rule['kind'] == '装备':
                             attempted_at.pop((index, int(listing.record_id)), None)
                         if isinstance(exc, BidDispatchExpired):
@@ -4325,12 +4389,19 @@ class FeatureSession:
                         else:
                             status_log.log(('buy_timeout', index), 'timeout',
                                 f"购买回执超时：{listing.name} ×{count}，{trade_record}；本次不扣减目标，后续将重试，可能重复购买")
+                        failure = {'name': listing.name, 'record_id': listing.record_id,
+                                   'requested_count': count, 'price_limit': price, 'timeout': True}
+                        if isinstance(exc, BidDispatchExpired):
+                            failure['dispatch_stage'] = exc.stage
+                            if exc.lock_wait_s is not None:
+                                failure['bridge_lock_wait_ms'] = round(exc.lock_wait_s * 1000, 1)
                         emit_diagnostic('purchase_error', error=exc, request_round=submitted_round,
-                            submitted_at=submitted_at,
-                            purchase={'name': listing.name, 'record_id': listing.record_id,
-                                      'requested_count': count, 'price_limit': price, 'timeout': True})
+                                        submitted_at=submitted_at, purchase=failure)
                         continue
-                    self._sweep_log(f"购买请求失败或状态未知：{listing.name}，{trade_record}，{exc}；扫货已暂停，请先在游戏内核对")
+                    outcomes['unknown'] += 1
+                    message = f"购买请求失败或状态未知：{listing.name}，{trade_record}，{exc}；扫货已暂停，请先在游戏内核对"
+                    self._log('扫货', f'PID {self.pid} {message}', level=logging.ERROR)
+                    self._sweep_log(message)
                     self._emit('sweep_progress', {'index': index, 'remaining_to_submit': remaining[index], 'unknown': True})
                     self._sweep_stop.set()
                 finally:
@@ -4414,7 +4485,7 @@ class FeatureSession:
                     for record in window.record(captured_at, snapshot):
                         disk_sweep_diagnostic(record)
                 except Exception as exc:
-                    disk_log('扫货诊断', f'诊断采集失败：{type(exc).__name__}: {exc}')
+                    disk_log('扫货诊断', f'诊断采集失败：{type(exc).__name__}: {exc}', level=logging.ERROR)
 
         diag_thread = None
         if collect_diagnostics:
@@ -4443,6 +4514,8 @@ class FeatureSession:
                 'timed_out': diag_timed_out, 'pending_queries': len(pending_queries),
                 'timeout_backoff': timeout_backoff.snapshot(now),
                 'pending_buys': len(pending_buys), 'diagnostic_dropped': diag_dropped,
+                'bid_lock_lane_cap': bid_lock_throttle.lanes,
+                'purchase_outcomes': {mode: dict(counts) for mode, counts in purchase_outcomes.items()},
                 'rules': len(self._sweep_rules), 'bridge': getattr(self._bridge_info, 'build_id', None),
                 'query_elapsed_ms': {label: {'count': count, 'avg': round(total / count, 1),
                     'max': round(maximum, 1)} for label, (count, total, maximum) in diag_timings.items()}}
@@ -4554,10 +4627,10 @@ class FeatureSession:
                 if listing is None:
                     unseen.append((member_index, member))
                     continue
-                if listing.price < member['price_limit'] and submit_purchase(
+                if listing.price <= member['price_limit'] and submit_purchase(
                         member_index, member, listing, 1, listing.price, product_key):
                     self._sweep_log(f"第 {submitted_round} 轮：{member['keyword']} 汇总最低价 "
-                                    f"{listing.price} 低于预设 {member['price_limit']}，下单 1 件")
+                                    f"{listing.price} 不高于预设 {member['price_limit']}，下单 1 件")
             if unseen and page_number < min(page.total_page, 100) and not stop_requested():
                 round_jobs.append((key, index, rule, query_keyword_items,
                                    (rule['search_keyword'], tuple(unseen), page_number + 1)))
@@ -4572,9 +4645,8 @@ class FeatureSession:
 
         def process_result(index, rule, result, submitted_round):
             if (stop_requested() or query_circuit_open or purchase_fault_at is not None
-                    or remaining[index] == 0 or index in pending_rules or index in ladder_paused):
-                return
-            if time.monotonic() < rejected_until.get(index, 0):
+                    or remaining[index] == 0 or index in pending_rules or index in ladder_paused
+                    or time.monotonic() < rejected_until.get(index, 0)):
                 return
             if rule['kind'] == '道具':
                 listing, preview = result
@@ -4595,11 +4667,29 @@ class FeatureSession:
                         preview, price_limit=rule['price_limit'])
                     if warning is not None:
                         ladder_paused.add(index)
+                        ladder_outcomes = outcome_counter(rule)
+                        ladder_outcomes['ladder_paused'] += 1
                         prices_text = '、'.join(str(price) for price in warning['prices'])
-                        self._sweep_log(
+                        eligible = sum(int(row.count) for row in preview
+                                       if int(row.price) <= rule['price_limit'])
+                        min_count = rule.get('min_available', 1)
+                        product_key = ('item', rule['config_id'], rule['money_type'])
+                        if plan is None:
+                            outcome = '本轮本就未达起扫门槛'
+                        elif listing is None:
+                            outcome = '本轮价格数量达标，但缺少购买记录'
+                        elif product_key in pending_keys or product_key in unconfirmed_purchase_keys:
+                            outcome = '本轮价格数量达标，但同商品有在途或未确认请求'
+                        else:
+                            ladder_outcomes['ladder_blocked'] += 1
+                            outcome = f'阶梯保护阻止提交 {plan[0]} 件'
+                        message = (
                             f"第 {submitted_round} 轮：{rule['keyword']} 价格阶梯过密，"
                             f"第一页价格 {prices_text}，中位价 {warning['median']} "
-                            f"接近采购上限 {warning['price_limit']}，本条已暂停，等待人工检查")
+                            f"接近采购上限 {warning['price_limit']}，符合上限的数量 {eligible}，"
+                            f"起扫 {min_count}；{outcome}；本条已暂停，等待人工检查")
+                        self._sweep_log(message)
+                        self._log('扫货阶梯保护', f'PID {self.pid} {message}', level=logging.WARNING)
                         self._notify_sweep_ladder_alert(rule, warning)
                         return
                 if not plan:
@@ -4613,8 +4703,8 @@ class FeatureSession:
                         f"第 {submitted_round} 轮：{rule['keyword']} 已发现合格明细，但未找到对应购买记录；下次重试")
                     return
                 count, price = plan
-                if not stop_requested() and submit_purchase(index, rule, listing, count, price,
-                        ('item', int(listing.config_id), rule['money_type'])):
+                product_key = ('item', int(listing.config_id), rule['money_type'])
+                if not stop_requested() and submit_purchase(index, rule, listing, count, price, product_key):
                     self._sweep_log(f"第 {submitted_round} 轮：{rule['keyword']} 明细首页符合价格的数量 {count}，单价上限 {price}")
                 return
             if result is None:
@@ -4725,8 +4815,10 @@ class FeatureSession:
             round_jobs.clear()
             round_started_at = None
             reason = '交易行购买调用异常' if purchase_fault else f'交易行查询状态异常（{error}）'
-            self._sweep_log(f'{reason}，已熔断刷新和下单 {query_circuit_cooldown:g} 秒；'
-                            '暂停自动采购价同步，在途回执继续处理，到期后单请求只读探测')
+            message = (f'{reason}，已熔断刷新和下单 {query_circuit_cooldown:g} 秒；'
+                       '暂停自动采购价同步，在途回执继续处理，到期后单请求只读探测')
+            self._log('扫货', f'PID {self.pid} {message}', level=logging.WARNING)
+            self._sweep_log(message)
 
         try:
             client = self._trading_client_or_create()
@@ -4891,7 +4983,9 @@ class FeatureSession:
                 expired_channel = timeout_backoff.expired(now)
                 if expired_channel is not None:
                     channel_name = {'buy': '购买回执', 'search': '汇总/装备查询', 'detail': '道具明细查询'}[expired_channel]
-                    self._sweep_log(f'扫货暂停：{channel_name}持续超时 5 分钟未恢复，已降频重试仍无有效响应')
+                    message = f'扫货暂停：{channel_name}持续超时 5 分钟未恢复，已降频重试仍无有效响应'
+                    self._log('扫货', f'PID {self.pid} {message}', level=logging.WARNING)
+                    self._sweep_log(message)
                     emit_diagnostic('sweep_error', error=TimeoutError(f'{channel_name}持续超时'))
                     self._sweep_stop.set()
                     break
@@ -4915,7 +5009,7 @@ class FeatureSession:
                         else:
                             next_bid_round = now + max(0.5, configured_delay(0.5)) * timeout_backoff.multiplier
                     # 只改变出价的派发节奏，RPC 发送锁和主线程创建请求的路径不变。
-                    bid_limit = bid_lanes if accelerated else 1
+                    bid_limit = bid_lock_throttle.lanes if accelerated else 1
                     if bid_jobs and now >= next_bid_send and (not parallel_bids or bid_pending < bid_limit):
                         for index in tuple(bid_jobs):
                             with self._state_lock:
@@ -4939,7 +5033,7 @@ class FeatureSession:
                                 continue
                             count = rule['bid_count'] if remaining[index] == -1 else min(rule['bid_count'], remaining[index])
                             if submit_purchase(index, rule, listing, count, rule['price_limit'], key):
-                                gap = bid_gap if accelerated else 0.3
+                                gap = 0.3 / bid_limit
                                 next_bid_send = time.monotonic() + gap * timeout_backoff.multiplier
                                 status_log.log(('bid', index), (count, rule['price_limit']),
                                     f"出价第 {bid_round_number} 轮：{rule['keyword']} 出价 {rule['price_limit']}，数量 {count}")
@@ -4959,7 +5053,11 @@ class FeatureSession:
                         f'两组查询改为单路，每笔及每轮结束后按配置的 {TRADING_SWEEP_SLOW_MULTIPLIER:g} 倍等待'
                         f'（{delay_text} 秒）；购买照常，自动采购价同步延后')
                     emit_diagnostic('periodic_slow_start')
+                if now - outcome_log_at >= 900.0:
+                    log_purchase_outcomes('运行中')
+                    outcome_log_at = now
                 if now - diag_last >= 60.0:
+                    self._log_slow_bridge_commands()
                     emit_diagnostic('heartbeat')
                     diag_last = diag_sample_at = now
                 elif now - diag_sample_at >= 5.0:
@@ -5120,6 +5218,7 @@ class FeatureSession:
                 self._sweep_log(f"扫货暂停：{type(exc).__name__}: {exc}")
         except Exception as exc:
             emit_diagnostic('sweep_error', error=exc)
+            disk_log_exception(f'扫货 PID {self.pid}', exc)
             self._sweep_log(f"扫货暂停：{type(exc).__name__}: {exc}")
         finally:
             sync_cancel.set()
@@ -5129,11 +5228,13 @@ class FeatureSession:
             purchase_pool.shutdown(wait=True)
             collect_purchases(wait_all=True)
             if 'client' in locals():
+                log_purchase_outcomes('停止')
                 if prepare_capture:
                     try:
                         client.release_sweep_capture()
                     except Exception as exc:
                         self._sweep_log(f"关闭抓包缓冲区失败：{exc}")
+                self._log_slow_bridge_commands()
                 emit_diagnostic('stop')
             if diag_thread is not None:
                 diag_done.set()
@@ -5187,7 +5288,9 @@ class FeatureSession:
                 clawbot.send_text(text, binding)
                 self._sweep_log(f"价格阶梯预警：{name}，微信通知已发送")
             except Exception as exc:  # noqa: BLE001
-                self._sweep_log(f"价格阶梯预警：{name}，微信通知失败（{type(exc).__name__}: {exc}）")
+                message = f"价格阶梯预警：{name}，微信通知失败（{type(exc).__name__}: {exc}）"
+                self._log('扫货阶梯保护', f'PID {self.pid} {message}', level=logging.WARNING)
+                self._sweep_log(message)
 
         threading.Thread(target=send, name=f"sweep-ladder-alert-{self.pid}", daemon=True).start()
 
@@ -5204,7 +5307,7 @@ class FeatureSession:
         try:
             self._inject_and_initialize()
         except Exception as exc:
-            disk_log_exception("会话", exc)
+            disk_log_exception(f"会话 PID {self.pid}", exc)
             self._log("注入", f"PID {self.pid} 注入/初始化失败：{exc}")
             with self._state_lock:
                 self._phase = SessionPhase.STALE
@@ -5313,7 +5416,7 @@ class FeatureSession:
             self._camera_layout_info = _camera_layout(self._flight_reflection)
         except RuntimeError as exc:
             self._camera_layout_info = None
-            self._log("视高", f"CameraSmoothFollow 反射缺失，视高功能禁用：{exc}")
+            self._log("视高", f"CameraSmoothFollow 反射缺失，视高功能禁用：{exc}", level=logging.WARNING)
 
         try:
             from tools.live_movement import _move_control_class
@@ -5322,7 +5425,7 @@ class FeatureSession:
                 bridge.move_control_reflect(), "HeroMoveControlManager"
             )
         except Exception as exc:
-            self._log("移动", f"HeroMoveControlManager 反射失败：{exc}")
+            self._log("移动", f"HeroMoveControlManager 反射失败：{exc}", level=logging.WARNING)
 
         self._log("初始化", f"运行时反射完成 {time.monotonic() - reflection_started:.1f}s")
 
@@ -6256,16 +6359,17 @@ class FeatureSession:
         from memory.xyjz_bridge import take_slow_commands
 
         try:
-            entries = take_slow_commands()
+            entries = take_slow_commands(pid=self.pid)
         except Exception:  # noqa: BLE001 — 诊断失败不影响挂机
             return
         for entry in entries:
             if int(entry.get("pid") or 0) != int(self.pid):
                 continue
             note = str(entry.get("note") or "")[:40]
+            phase = '持锁' if entry.get('lock_scope') == 'command_guard' else '执行'
             self._log("性能",
-                      f"桥接命令「{entry.get('name')}」等待 {entry.get('wait')}s、"
-                      f"执行 {entry.get('cost')}s"
+                      f"PID {self.pid} 桥接命令「{entry.get('name')}」等锁 {entry.get('wait')}s、"
+                      f"{phase} {entry.get('cost')}s"
                       + (f"（{note}）" if note else ""))
 
     def _tick_farm(self) -> None:
@@ -6314,7 +6418,7 @@ class FeatureSession:
         try:
             self._check_farm_line_switch(now_tick)
         except Exception as exc:  # noqa: BLE001 — 确认失败不影响打怪
-            self._log("范围挂机", f"切线确认异常：{exc}")
+            self._log("范围挂机", f"切线确认异常：{exc}", level=logging.WARNING)
         with self._state_lock:
             retry_at = float(self._farm_line_switch_retry_at or 0.0)
         if retry_at and now_tick >= retry_at and self._may_dispatch_death_line_switch():
@@ -6323,13 +6427,13 @@ class FeatureSession:
             try:
                 self._switch_farm_line("本线连续死亡 2 次", after_death=True)
             except Exception as exc:  # noqa: BLE001
-                self._log("范围挂机", f"切线重试异常：{exc}")
+                self._log("范围挂机", f"切线重试异常：{exc}", level=logging.WARNING)
         # 定时切线：默认两小时一次，到点就切（正在打的怪先打完）。
         if self._range_farm_line_auto:
             try:
                 self._auto_switch_line(now_tick)
             except Exception as exc:  # noqa: BLE001 — 切线失败不影响打怪
-                self._log("范围挂机", f"定时切线异常：{exc}")
+                self._log("范围挂机", f"定时切线异常：{exc}", level=logging.WARNING)
         runner = self._task_runner
         if runner is not None and runner.is_running():
             if self._farm_dodge is not None:
@@ -6423,7 +6527,7 @@ class FeatureSession:
             except Exception as exc:  # noqa: BLE001 — 拾取失败不影响正常挂机
                 if time.monotonic() - self._auto_farm_move_error_at >= 10.0:
                     self._auto_farm_move_error_at = time.monotonic()
-                    self._log("拾取", f"范围挂机拾取异常：{exc}")
+                    self._log("拾取", f"范围挂机拾取异常：{exc}", level=logging.WARNING)
         anchor_xz = anchor
         if self._range_farm_wander:
             with self._state_lock:
@@ -6609,7 +6713,7 @@ class FeatureSession:
             except Exception as exc:  # noqa: BLE001 — 反击读取失败不阻断寻路。
                 if now - self._auto_farm_move_error_at >= 10.0:
                     self._auto_farm_move_error_at = now
-                    self._log("挂机", f"赶路反击检查异常：{exc}")
+                    self._log("挂机", f"赶路反击检查异常：{exc}", level=logging.WARNING)
         # 返程/没怪赶路按正常寻路处理：不套用攻击距离，只要不是马上就到就骑马。
         # 放在缓存路点提前 return 之前，整段缓存路线也会持续确认/重试上马。
         if distance > FARM_MOUNT_JOURNEY_DISTANCE:
@@ -6695,7 +6799,7 @@ class FeatureSession:
                         raise
                     except Exception as exc:
                         returning['remaining_waypoints'] = []
-                        self._log('范围挂机', f'预规划路点发送失败，将重新寻路：{exc}')
+                        self._log('范围挂机', f'预规划路点发送失败，将重新寻路：{exc}', level=logging.WARNING)
             if math.dist(current, returning['waypoint']) <= arrival:
                 self._range_farm_next_move = min(self._range_farm_next_move, now)
             if now - returning['progress_at'] >= 2.0:
@@ -6845,11 +6949,11 @@ class FeatureSession:
                         self._range_farm_log_at = now
                         self._log("范围挂机", f"PID {self.pid} 返回挂机点没有有效路径：{result.get('reason')}，"
                                   f"角色=({player[0]:.1f},{player[2]:.1f})，挂机点={anchor_xz}，"
-                                  f"受阻次数={return_stalls}，稍后重试")
+                                  f"受阻次数={return_stalls}，稍后重试", level=logging.WARNING)
             except Exception as exc:  # noqa: BLE001
                 if now - self._range_farm_log_at >= 5.0:
                     self._range_farm_log_at = now
-                    self._log("范围挂机", f"走回挂机点失败：{exc}")
+                    self._log("范围挂机", f"走回挂机点失败：{exc}", level=logging.WARNING)
             with self._state_lock:
                 # 回程无路时逐步退避，避免反复向游戏发起高开销寻路。
                 failed = not (result and result.get('moved'))
@@ -6963,7 +7067,7 @@ class FeatureSession:
             raise
         except Exception as exc:  # noqa: BLE001 — 技能失败不能阻断挂机。
             self._farm_heal_next_at = time.monotonic() + 30.0
-            self._log('挂机', f'PID {self.pid} 一气吞元功暂不可用：{exc}')
+            self._log('挂机', f'PID {self.pid} 一气吞元功暂不可用：{exc}', level=logging.WARNING)
         return False
 
     def _begin_farm_meditation(self, pm: Any, bridge: Any, scene: int, hero: int,
@@ -7055,7 +7159,7 @@ class FeatureSession:
             raise
         except Exception as exc:  # noqa: BLE001
             self._farm_meditation_retry_at = now + 8.0
-            self._log("挂机", f"打坐请求失败：{exc}")
+            self._log("挂机", f"打坐请求失败：{exc}", level=logging.WARNING)
         else:
             self._farm_meditation_context = context
             self._farm_meditation_hp = int(health[0])
@@ -7132,7 +7236,7 @@ class FeatureSession:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._farm_meditation_retry_at = now + 8.0
-                self._log("挂机", f"低血量打坐请求失败：{exc}")
+                self._log("挂机", f"低血量打坐请求失败：{exc}", level=logging.WARNING)
                 return False
             self._farm_meditation_context = context
         target_percent = max(80.0, threshold)
@@ -7482,111 +7586,102 @@ class FeatureSession:
         return (progressed_at is not None
                 and now - progressed_at < COUNTER_TRAVEL_PROGRESS_SECONDS)
 
+    def _reset_counter_observation(self, reason: str = "挂机状态切换") -> None:
+        self._counter_seen.clear()
+        self._counter_hit_records = None
+        self._counter_check_at = 0.0
+        self._end_counter(reason)
+
     def _counter_attack_tick(self, pm: Any, bridge: Any, snapshot: Any, now: float,
                              range_value: float, range_label: str, hero: int,
                              player: Any, *, travelling: bool = False) -> bool:
-        """自动反击：只打“先连续攻击我”的玩家，返回 True 表示本 tick 被接管。
-
-        攻击者从玩家单位的 ``USkillComponent.CacheSkillStartMessage`` 反查：
-        消息里 ``TargetId`` 是我、``AttackerId`` 就是这个人，按消息里的
-        ``RpcId`` 递增算一次出手（同一份缓存消息不会重复计数）。只有这个人
-        出现在当前场景、并且已经进入我的攻击范围时才出手；他走远/我走远
-        （>30m）、他离开场景或死亡、切图都清空他的计数，不为反击追人。
-        已经开始反击后，对方 20 秒没再攻击我就收手回挂机。
-        赶路只在确认骑马且持续移动时忽略攻击；准备离开或上不了马不算离开。
-        """
+        """Only new in-game damage records can nominate a current scene player."""
         with self._state_lock:
             if (not self._counter_attack or snapshot is None or self._farm_death_active
                     or self._watch_guard_mode in ("near", "question")):
                 self._counter_travel_motion = None
                 return False
             threshold = max(1, int(self._counter_hits or 2))
-        from tools.live_combat import (is_player_unit, parsed_entities,
-                                       read_monster_threat, select_and_attack,
-                                       unit_distance)
+        from tools.counter_hit_records import CounterHitRecords, read_counter_hit_rows
+        from tools.live_combat import is_player_unit, parsed_entities, select_and_attack, unit_distance
         from tools.mail_object_reader import _read_i64
 
         scene = int(getattr(snapshot, "scene_address", 0) or 0)
+        hero_unit_id = int(_read_i64(pm, hero + 16) or 0) if hero else 0
+        if not scene or not hero_unit_id:
+            self._end_counter("本机身份读取失败")
+            return False
+        if (self._counter_scene, self._counter_hero_id) != (scene, hero_unit_id):
+            self._counter_scene, self._counter_hero_id = scene, hero_unit_id
+            self._reset_counter_observation("场景或角色已切换")
+
+        hits = []
+        if now >= self._counter_check_at:
+            self._counter_check_at = now + COUNTER_RECORD_INTERVAL
+            if self._counter_hit_records is None:
+                self._counter_hit_records = CounterHitRecords()
+            cursor = self._counter_hit_records
+            try:
+                rows = read_counter_hit_rows(pm, bridge, self._task_layout, scene)
+                if self._counter_hit_records is not cursor:
+                    return False  # 读记录期间挂机或场景已重置。
+                hits = cursor.consume(rows)
+            except Exception as exc:  # 读取失败时保留游标，下一轮再读。
+                if now >= self._counter_record_error_at:
+                    self._counter_record_error_at = now + 30.0
+                    self._log("挂机", f"反击：记录频道暂不可读：{exc}", level=logging.WARNING)
+
         if travelling and self._counter_riding_away(scene, hero, player, now):
             self._end_counter("已骑马持续离开，继续赶路")
             self._counter_seen.clear()
             return False
         if not travelling:
             self._counter_travel_motion = None
-        if int(self._counter_scene or 0) != scene:
-            # 切图：上一张图的攻击者全部作废，重新累计。
-            self._counter_scene = scene
-            self._counter_seen.clear()
-            self._counter_check_at = 0.0
-            self._end_counter("切图")
-        # 身份按 Scene.Hero 的 Entity.Id 确认；贴身的其他玩家也可能在 2m 内。
-        hero_unit_id = int(_read_i64(pm, hero + 16) or 0) if hero else 0
-        if not scene or not hero_unit_id:
-            self._end_counter("本机身份读取失败")
+        if not hits and not self._counter_seen and not self._counter_target:
             return False
+
         players: dict[int, dict[str, Any]] = {}
+        names: dict[str, set[int]] = {}
         for _row, fields in parsed_entities(snapshot.entities):
-            # 只认真实玩家：乌衣弟子/六道弟子/歌妓小仙这类人形小怪配置是怪物表 ID，
-            # 即使外形、名称像玩家也不能当成 PK 对象。
-            if not is_player_unit(fields):
-                continue
             unit_id = int(fields.get("unit_id") or 0)
-            if not unit_id or unit_id == hero_unit_id:
+            if not unit_id or fields.get("is_dead") or fields.get("is_disposed"):
                 continue
-            players[unit_id] = fields
-        # 走远/离开当前场景/死亡的攻击者把旧账清掉。
+            if hits and (name := str(fields.get("unit_name") or "").strip()):
+                # 同名玩家或同名怪都不能作为光凭名字反击的目标。
+                names.setdefault(name, set()).add(unit_id)
+            if unit_id != hero_unit_id and fields.get("config_type") == 1 and is_player_unit(fields):
+                players[unit_id] = fields
         self._counter_prune(players, player)
-        if not players:
-            self._end_counter("对方已离开当前场景")
-            return False
-        # 攻击者扫描按 0.5 秒节流：每次要遍历玩家身上的组件，不必每 tick 都做。
-        if now >= self._counter_check_at:
-            self._counter_check_at = now + 0.5
-            for fields in players.values():
-                unit_id = int(fields.get("unit_id") or 0)
-                address = int(str(fields.get("unit_address") or "0"), 0)
-                if not unit_id or not address or fields.get("is_dead") or fields.get("is_disposed"):
-                    continue
-                distance = unit_distance(player, fields.get("position"))
-                if distance is None or distance > COUNTER_ATTACK_RESET_DISTANCE:
-                    continue
-                try:
-                    threat = read_monster_threat(pm, address)
-                except Exception:  # noqa: BLE001 — 读不到就当没在攻击我
-                    continue
-                message = int(threat.get("skill_message") or 0)
-                if not message or int(threat.get("target_id") or 0) != hero_unit_id:
-                    continue
-                # 消息里的攻击者才是“谁在打我”：拿它去当前场景里找这个人和距离。
-                attacker_id = int(threat.get("attacker_id") or 0)
-                if attacker_id != unit_id:
-                    continue
-                rpc = int(threat.get("rpc_id") or message)
-                previous = self._counter_seen.get(attacker_id)
-                if previous and int(previous[0]) == rpc:
-                    continue      # 同一次出手，不重复计数
-                count = (int(previous[1]) + 1
-                         if previous and now - float(previous[2]) <= 30.0 else 1)
-                self._counter_seen[attacker_id] = (rpc, count, now)
-                distance = unit_distance(player, fields.get("position"))
-                self._combat_event("counter_evidence", attacker_id=attacker_id,
-                                   attacker_name=fields.get("unit_name"), hero_id=hero_unit_id,
-                                   rpc_id=rpc, count=count, threshold=threshold,
-                                   distance=distance, attack_range=range_value,
-                                   eligible=count >= threshold and distance is not None
-                                   and distance <= float(range_value))
-                if count <= threshold:
-                    self._log("挂机", f"反击识别：{fields.get('unit_name') or '玩家'} "
-                              f"向我出手 {count}/{threshold} 次")
-                with self._state_lock:
-                    if int(self._counter_target or 0) == attacker_id:
-                        # 对方还在出手：续 20 秒，反击继续。
-                        self._counter_until = now + COUNTER_ATTACK_ENGAGE_TIMEOUT
+        for message_id, name, damage in hits:
+            matches = names.get(name, set())
+            if len(matches) != 1:
+                continue
+            attacker_id = next(iter(matches))
+            fields = players.get(attacker_id)
+            if fields is None:
+                continue
+            distance = unit_distance(player, fields.get("position"))
+            if distance is None or distance > COUNTER_ATTACK_RESET_DISTANCE:
+                continue
+            previous = self._counter_seen.get(attacker_id)
+            count = previous[1] + 1 if previous and now - previous[2] <= 30.0 else 1
+            self._counter_seen[attacker_id] = (message_id, count, now)
+            self._combat_event("counter_evidence", attacker_id=attacker_id, attacker_name=name,
+                               hero_id=hero_unit_id, message_id=message_id, damage=damage,
+                               source="record_channel", count=count, threshold=threshold,
+                               distance=distance, attack_range=range_value,
+                               eligible=count >= threshold and distance <= float(range_value))
+            if count <= threshold:
+                range_note = f"，超出反击距离 {range_value:.1f}m" if distance > range_value else ""
+                self._log("挂机", f"反击识别：{name} 打到我 {count}/{threshold} 次"
+                          f"，本次伤害 {damage}，距离 {distance:.1f}m{range_note}")
+            if self._counter_target == attacker_id:
+                self._counter_until = now + COUNTER_ATTACK_ENGAGE_TIMEOUT
         # 只考虑“次数够了、而且人已经在我攻击范围内”的；不在范围内的只留计数，
         # 不追过去——主要工作还是打怪。
         attack_distance = max(0.0, float(range_value or 0.0))
         best: tuple[int, int, float] | None = None
-        for unit_id, (_rpc, count, _at) in self._counter_seen.items():
+        for unit_id, (_message_id, count, _at) in self._counter_seen.items():
             if count < threshold or now - _at >= COUNTER_ATTACK_ENGAGE_TIMEOUT:
                 continue
             fields = players.get(unit_id)
@@ -7675,7 +7770,7 @@ class FeatureSession:
         except _FarmDodgePriority:
             raise
         except Exception as exc:  # noqa: BLE001 — 单次反击失败下一 tick 再试
-            self._log("挂机", f"反击出手失败：{exc}")
+            self._log("挂机", f"反击出手失败：{exc}", level=logging.WARNING)
             return True
         with self._state_lock:
             if all(status):
@@ -7750,6 +7845,7 @@ class FeatureSession:
             self._loot_pick_at = 0.0
         hero_unit_id = 0
         drops: dict[int, dict[str, Any]] = {}
+        capture_diagnostics = verbose_diagnostics()
         raw_boxes: list[dict[str, Any]] = []
         nearby_objects: list[dict[str, Any]] = []
         type_counts: dict[str, int] = {}
@@ -7759,59 +7855,54 @@ class FeatureSession:
                 config_type = int(raw_type or 0)
             except (TypeError, ValueError):
                 config_type = -1
-            type_counts[str(raw_type)] = type_counts.get(str(raw_type), 0) + 1
             kind = str(fields.get("kind") or "")
             if kind == "角色":
                 hero_unit_id = int(fields.get("unit_id") or 0)
-            position = fields.get("position")
-            distance = unit_distance(player, position) if position else None
-            if config_type != 4 and config_type not in (1, 3):
-                if distance is not None and math.isfinite(distance) and distance <= 25.0:
-                    nearby_objects.append({
-                        "unit_id": fields.get("unit_id"), "unit_address": fields.get("unit_address"),
-                        "config_type": raw_type, "config_id": fields.get("config_id"),
-                        "kind": kind,
+            if capture_diagnostics:
+                type_counts[str(raw_type)] = type_counts.get(str(raw_type), 0) + 1
+                position = fields.get("position")
+                distance = unit_distance(player, position) if position else None
+                if config_type == 4 or (config_type not in (1, 3) and distance is not None
+                                        and math.isfinite(distance) and distance <= 25.0):
+                    entry = {
+                        "unit_id": int(fields.get("unit_id") or 0) if config_type == 4 else fields.get("unit_id"),
+                        "unit_address": fields.get("unit_address"),
+                        "config_type": raw_type, "config_id": fields.get("config_id"), "kind": kind,
                         "name": row.get("name") or fields.get("config_name") or fields.get("unit_name"),
-                        "position": position, "distance": round(distance, 2),
+                        "position": position, "distance": round(distance, 2) if distance is not None else None,
                         "is_dead": fields.get("is_dead"), "is_disposed": fields.get("is_disposed"),
-                    })
-            if config_type != 4:
-                continue
-            unit_id = int(fields.get("unit_id") or 0)
-            box = {
-                "unit_id": unit_id, "unit_address": fields.get("unit_address"),
-                "config_type": raw_type, "config_id": fields.get("config_id"), "kind": kind,
-                "name": row.get("name") or fields.get("config_name") or fields.get("unit_name"),
-                "position": position,
-                "distance": round(distance, 2) if distance is not None else None,
-                "is_dead": fields.get("is_dead"), "is_disposed": fields.get("is_disposed"),
-            }
-            raw_boxes.append(box)
-            if unit_id and not fields.get("is_dead") and not fields.get("is_disposed"):
-                drops[unit_id] = fields
-        nearby_objects.sort(key=lambda item: item.get("distance") or 1e9)
-        raw_boxes.sort(key=lambda item: item.get("distance") if item.get("distance") is not None else 1e9)
+                    }
+                    (raw_boxes if config_type == 4 else nearby_objects).append(entry)
+            if config_type == 4:
+                unit_id = int(fields.get("unit_id") or 0)
+                if unit_id and not fields.get("is_dead") and not fields.get("is_disposed"):
+                    drops[unit_id] = fields
+        if capture_diagnostics:
+            nearby_objects.sort(key=lambda item: item.get("distance") or 1e9)
+            raw_boxes.sort(key=lambda item: item.get("distance") if item.get("distance") is not None else 1e9)
         if self._loot_hold_unit and self._loot_hold_unit not in drops:
             self._log("拾取", f"PID {self.pid} 掉落盒已离开场景列表，结束拾取检查")
             self._loot_hold_unit = 0
         # 归属和诊断一起每秒扫描一次，避免为了日志重复读取组件。
-        diag_needed = bool(raw_boxes or nearby_objects or self._loot_diag_had_target)
+        diag_needed = capture_diagnostics and bool(raw_boxes or nearby_objects or self._loot_diag_had_target)
         if now >= self._loot_scan_at or scene != self._loot_scene:
             self._loot_scan_at = now + 1.0
             self._loot_scene = scene
             eligible: set[int] = set()
             details: dict[int, dict[str, Any]] = {}
             for unit_id, fields in drops.items():
-                trace: dict[str, Any] = {}
+                trace: dict[str, Any] | None = {} if diag_needed else None
                 try:
                     address = int(str(fields.get("unit_address") or "0"), 0)
                     info = read_drop_group(pm, address, trace=trace)
-                except Exception as exc:  # noqa: BLE001 — 诊断失败不影响后续 tick
+                except Exception as exc:  # noqa: BLE001 — 单个掉落盒读取失败不影响后续 tick
                     info = None
-                    trace.update(stage="error", reason="unexpected", error=repr(exc))
+                    if trace is not None:
+                        trace.update(stage="error", reason="unexpected", error=repr(exc))
                 own = bool(info and hero_unit_id and
                            (info["is_team"] or hero_unit_id in info["owners"]))
-                details[unit_id] = {"info": info, "trace": trace, "eligible": own}
+                if diag_needed:
+                    details[unit_id] = {"info": info, "trace": trace, "eligible": own}
                 if own:
                     eligible.add(unit_id)
             self._loot_eligible = eligible
@@ -7876,7 +7967,7 @@ class FeatureSession:
         elif now > self._loot_hold_until:
             self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
             self._loot_hold_unit = 0
-            self._log("拾取", f"PID {self.pid} 靠近或自动拾取超时，暂时跳过掉落盒")
+            self._log("拾取", f"PID {self.pid} 靠近或自动拾取超时，暂时跳过掉落盒", level=logging.WARNING)
             return False
         if distance <= FARM_LOOT_STOP_DISTANCE:
             if new_target:
@@ -7895,7 +7986,7 @@ class FeatureSession:
             except Exception as exc:  # noqa: BLE001 — 旧桥接或函数调用失败时跳过，避免卡住挂机
                 self._loot_skip[unit_id] = now + FARM_LOOT_SKIP_SECONDS
                 self._loot_hold_unit = 0
-                self._log("拾取", f"PID {self.pid} 直接拾取失败：{exc}（需重启游戏更新桥接）")
+                self._log("拾取", f"PID {self.pid} 直接拾取失败：{exc}（需重启游戏更新桥接）", level=logging.WARNING)
                 return False
             return True
         if now < self._loot_move_at:
@@ -7922,7 +8013,7 @@ class FeatureSession:
             self._loot_hold_unit = 0
             if now - self._loot_log_at >= 5.0:
                 self._loot_log_at = now
-                self._log("拾取", f"PID {self.pid} 走向掉落盒失败（{distance:.1f}m）：{exc}")
+                self._log("拾取", f"PID {self.pid} 走向掉落盒失败（{distance:.1f}m）：{exc}", level=logging.WARNING)
             return False
         if now - self._loot_log_at >= 10.0:
             self._loot_log_at = now
@@ -7930,7 +8021,9 @@ class FeatureSession:
         return True
 
     def _write_loot_diagnostic(self, record: dict[str, Any]) -> None:
-        """把拾取识别现场写到独立 JSONL；日志失败不能影响挂机或拾取。"""
+        """仅开发版留存拾取识别现场；日志失败不能影响挂机或拾取。"""
+        if not verbose_diagnostics():
+            return
         try:
             from pathlib import Path
             from common.paths import local_root
@@ -7948,7 +8041,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001 — 诊断写入失败不能打断拾取
             if time.monotonic() - getattr(self, "_loot_diag_error_at", 0.0) >= 30.0:
                 self._loot_diag_error_at = time.monotonic()
-                self._log("拾取", f"写拾取诊断失败：{exc}")
+                self._log("拾取", f"写拾取诊断失败：{exc}", level=logging.WARNING)
 
     # ── 自动交易（收货模式）──────────────────────────────────────────────
     def _tick_auto_deal(self) -> None:
@@ -7971,10 +8064,10 @@ class FeatureSession:
         from tools import auto_deal_settings
         from tools.bag_preview import item_config_names
         from tools.guaji_items import bag_items_strict
-        from tools.live_deal import (CURRENCY_CONFIG_IDS, REQUEST_STATE_NONE,
+        from tools.live_deal import (CURRENCY_CONFIG_IDS, REQUEST_STATE_REQUEST,
                                      SESSION_STATE_CANCEL, SESSION_STATE_CONFIRM,
                                      SESSION_STATE_LOCK, SESSION_STATE_UNLOCK,
-                                     TRADE_STATE_COMPLETE, deal_in_session,
+                                     TRADE_STATE_COMPLETE, TRADE_STATE_REQUEST, deal_in_session,
                                      currency_total, read_deal, trade_signature)
 
         try:
@@ -7982,7 +8075,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001 — 读失败下一 tick 再试
             if now - self._auto_deal_last_error_at >= 10.0:
                 self._auto_deal_last_error_at = now
-                self._log("自动交易", f"读取交易状态失败：{exc}")
+                self._log("自动交易", f"读取交易状态失败：{exc}", level=logging.WARNING)
             return
         if not deal:
             self._finish_auto_deal()
@@ -8013,8 +8106,9 @@ class FeatureSession:
             return
 
         if not deal_in_session(deal):
-            # 交易请求阶段：对方发起后自动接受；已接受过的不重复发。
-            if (deal["request_state"] != REQUEST_STATE_NONE
+            # 只应答待处理的邀约；接受、取消、拒绝和超时状态都不能再应答。
+            if (deal["state"] == TRADE_STATE_REQUEST
+                    and deal["request_state"] == REQUEST_STATE_REQUEST
                     and now >= self._auto_deal_skip.get(unit_id, 0.0)):
                 self._accept_auto_deal(unit_id, str(deal.get("name") or ""), now)
             return
@@ -8045,7 +8139,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001 — 背包读不到先不动
             if now - self._auto_deal_last_error_at >= 10.0:
                 self._auto_deal_last_error_at = now
-                self._log("自动交易", f"读取背包通宝失败：{exc}")
+                self._log("自动交易", f"读取背包通宝失败：{exc}", level=logging.WARNING)
             return
         if due > paid + available:
             self._cancel_auto_deal(unit_id, now,
@@ -8073,24 +8167,23 @@ class FeatureSession:
                 self._auto_deal_action_at = now + 1.2
                 return
             if paid != self._auto_deal_locked_paid or sig != self._auto_deal_locked_sig:
-                self._send_auto_deal_session(SESSION_STATE_UNLOCK, now,
-                                             "对方改了物品，先解锁重算")
-                self._auto_deal_unlocking = True
+                self._auto_deal_unlocking = self._send_auto_deal_session(
+                    SESSION_STATE_UNLOCK, unit_id, now, "对方改了物品，已请求解锁")
                 self._auto_deal_action_at = now + 1.2
                 return
-            if deal["he_lock"] and not self._auto_deal_confirm_sent:
-                self._send_auto_deal_session(SESSION_STATE_CONFIRM, now,
-                                             f"双方已锁定，确认成交（{paid} 通宝 / {len(sig)} 项）")
-                self._auto_deal_confirm_sent = True
+            if deal["he_lock"] and not deal["my_confirm"] and not self._auto_deal_confirm_sent:
+                self._auto_deal_confirm_sent = self._send_auto_deal_session(
+                    SESSION_STATE_CONFIRM, unit_id, now,
+                    f"双方已锁定，已请求确认（{paid} 通宝 / {len(sig)} 项）")
                 self._auto_deal_action_at = now + 1.0
             return
         self._auto_deal_unlocking = False
         if now - self._auto_deal_stable_at < 1.5:
             return
-        self._send_auto_deal_session(SESSION_STATE_LOCK, now,
-                                     f"对账完成，锁定 {paid} 通宝")
-        self._auto_deal_locked_sig = sig
-        self._auto_deal_locked_paid = paid
+        if self._send_auto_deal_session(SESSION_STATE_LOCK, unit_id, now,
+                                        f"对账完成，已请求锁定 {paid} 通宝"):
+            self._auto_deal_locked_sig = sig
+            self._auto_deal_locked_paid = paid
         self._auto_deal_action_at = now + 1.0
 
     def _auto_deal_price(self, name: str) -> float:
@@ -8118,13 +8211,13 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001 — 下一 tick 重试
             if now - self._auto_deal_last_error_at >= 10.0:
                 self._auto_deal_last_error_at = now
-                self._log("自动交易", f"接受交易失败：{exc}")
+                self._log("自动交易", f"接受交易失败：{exc}", level=logging.WARNING)
             return
         self._auto_deal_accept_tries += 1
         self._auto_deal_accept_at = now + 2.0
         self._auto_deal_action_at = now + 0.8
         if self._auto_deal_accept_tries == 1:
-            self._log("自动交易", f"接受 {name or unit_id} 的交易请求")
+            self._log("自动交易", f"已应答 {name or unit_id} 的交易请求，等待进入交易")
 
     def _put_auto_deal_currency(self, pm: Any, scene: int, gap: int,
                                 now: float) -> None:
@@ -8137,7 +8230,7 @@ class FeatureSession:
                       if int(row["config_id"]) in CURRENCY_CONFIG_IDS
                       and int(row["count"]) > 0]
         except Exception as exc:  # noqa: BLE001
-            self._log("自动交易", f"读取通宝失败：{exc}")
+            self._log("自动交易", f"读取通宝失败：{exc}", level=logging.WARNING)
             return
         if not stacks:
             self._cancel_auto_deal(int(self._auto_deal_last_deal.get("unit_id") or 0)
@@ -8151,7 +8244,7 @@ class FeatureSession:
             self._bridge.deal_put_item(scene_address=scene,
                                        item_id=int(stack["item_id"]), count=count)
         except Exception as exc:  # noqa: BLE001
-            self._log("自动交易", f"放入通宝失败：{exc}")
+            self._log("自动交易", f"放入通宝失败：{exc}", level=logging.WARNING)
             return
         self._auto_deal_action_at = now + 0.6
         self._log("自动交易", f"放入 {count} 通宝（还需 {max(0, gap - count)}）")
@@ -8167,19 +8260,23 @@ class FeatureSession:
                 self._bridge.deal_remove_item(scene_address=self._scene_address,
                                               item_id=int(item["item_id"]))
             except Exception as exc:  # noqa: BLE001
-                self._log("自动交易", f"取回通宝失败：{exc}")
+                self._log("自动交易", f"取回通宝失败：{exc}", level=logging.WARNING)
                 return
             self._auto_deal_action_at = now + 0.6
             self._log("自动交易", f"对方减少物品，取回 {int(item['count'])} 通宝重新对账")
             return
 
-    def _send_auto_deal_session(self, state: int, now: float, note: str) -> None:
+    def _send_auto_deal_session(self, state: int, unit_id: int, now: float, note: str) -> bool:
         try:
-            self._bridge.deal_session(scene_address=self._scene_address, state=state)
+            self._bridge.deal_session(scene_address=self._scene_address, state=state,
+                                      partner_id=unit_id)
         except Exception as exc:  # noqa: BLE001
-            self._log("自动交易", f"交易操作失败：{exc}")
-            return
+            if now - self._auto_deal_last_error_at >= 10.0:
+                self._auto_deal_last_error_at = now
+                self._log("自动交易", f"交易操作失败：{exc}", level=logging.WARNING)
+            return False
         self._log("自动交易", note)
+        return True
 
     def _cancel_auto_deal(self, unit_id: int, now: float, reason: str) -> None:
         from tools.live_deal import SESSION_STATE_CANCEL
@@ -8188,7 +8285,7 @@ class FeatureSession:
             self._bridge.deal_session(scene_address=self._scene_address,
                                       state=SESSION_STATE_CANCEL)
         except Exception as exc:  # noqa: BLE001
-            self._log("自动交易", f"取消交易失败：{exc}")
+            self._log("自动交易", f"取消交易失败：{exc}", level=logging.WARNING)
         if unit_id:
             self._auto_deal_skip[unit_id] = now + 30.0
         self._auto_deal_cancelled_for = int(unit_id)
@@ -8318,7 +8415,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001
             if now - self._auto_farm_move_error_at >= 10.0:
                 self._auto_farm_move_error_at = now
-                self._log("挂机", f"自动放心镜异常：{exc}")
+                self._log("挂机", f"自动放心镜异常：{exc}", level=logging.WARNING)
         previous_target = self._auto_farm_last_target
         self._check_farm_damage(pm, now)
         tiers = parse_name_tiers(name_filter)
@@ -8382,7 +8479,7 @@ class FeatureSession:
                 handled = False
                 if now - self._auto_farm_move_error_at >= 10.0:
                     self._auto_farm_move_error_at = now
-                    self._log("挂机", f"精英避让异常：{exc}")
+                    self._log("挂机", f"精英避让异常：{exc}", level=logging.WARNING)
             if handled:
                 self._range_farm_idle_return = False
                 return
@@ -8499,7 +8596,7 @@ class FeatureSession:
                     except _FarmDodgePriority:
                         raise
                     except Exception as exc:  # noqa: BLE001
-                        self._log("范围挂机", f"停止追击失败：{exc}")
+                        self._log("范围挂机", f"停止追击失败：{exc}", level=logging.WARNING)
                         return
                     else:
                         self._clear_range_farm_pursuit()
@@ -8623,7 +8720,7 @@ class FeatureSession:
                 except Exception as exc:  # noqa: BLE001 — 反击失败不影响正常挂机
                     if now - self._auto_farm_move_error_at >= 10.0:
                         self._auto_farm_move_error_at = now
-                        self._log("挂机", f"自动反击异常：{exc}")
+                        self._log("挂机", f"自动反击异常：{exc}", level=logging.WARNING)
         # 站桩时旧目标出了射程（或被过滤）就不能继续打，允许先回血。
         recovery_target = previous_target if patrol or any(
             int(item[4].get('unit_id') or 0) == previous_target for item in candidates) else 0
@@ -8649,7 +8746,7 @@ class FeatureSession:
             except Exception as exc:  # noqa: BLE001 — 拾取失败不影响正常挂机
                 if now - self._auto_farm_move_error_at >= 10.0:
                     self._auto_farm_move_error_at = now
-                    self._log("拾取", f"自动拾取异常：{exc}")
+                    self._log("拾取", f"自动拾取异常：{exc}", level=logging.WARNING)
         if not candidates:
             self._range_farm_retry = None
             self._range_farm_retry_target = 0
@@ -8914,7 +9011,7 @@ class FeatureSession:
                         except _FarmDodgePriority:
                             raise
                         except Exception as exc:
-                            self._log('范围挂机', f'预规划路点发送失败，将重新寻路：{exc}')
+                            self._log('范围挂机', f'预规划路点发送失败，将重新寻路：{exc}', level=logging.WARNING)
                 if reached or target_shift > 2.0:
                     self._range_farm_move = None
                     self._range_farm_unstick.pop(unit_id, None)
@@ -9095,7 +9192,7 @@ class FeatureSession:
                             return
                         if now - self._auto_farm_move_error_at >= 5.0:
                             self._auto_farm_move_error_at = now
-                            self._log("范围挂机", f"接近目标寻路失败：{exc}")
+                            self._log("范围挂机", f"接近目标寻路失败：{exc}", level=logging.WARNING)
             return
         if not allow_move and distance > range_value and not (dungeon is not None and dungeon.boss_fight):
             # 寻路被外部占用：不强制攻击范围外目标，避免游戏自动追击和导航抢位置。
@@ -9177,6 +9274,7 @@ class FeatureSession:
                 self._log(
                     "挂机",
                     f"选中/攻击失败（{type(exc).__name__}）：{exc}",
+                    level=logging.WARNING,
                 )
             return None
         self._farm_attack_idle_observation = None
@@ -9348,7 +9446,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001
             with self._state_lock:
                 self._guaji_place_retry_at = now + 30.0
-            self._log("挂机", f"使用 {item.name} 失败：{exc}")
+            self._log("挂机", f"使用 {item.name} 失败：{exc}", level=logging.WARNING)
             return
         with self._state_lock:
             self._guaji_place_missing_at = 0.0
@@ -9572,7 +9670,7 @@ class FeatureSession:
             from app.core.last_hit import save_profile
             save_profile(profile)
         except Exception as exc:  # noqa: BLE001 — 存盘失败不影响挂机
-            self._log("抢尾刀", f"参数存盘失败：{exc}")
+            self._log("抢尾刀", f"参数存盘失败：{exc}", level=logging.ERROR)
 
     def _last_hit_mark_attack(self, unit_id: int, now: float) -> None:
         """记下这一刀的下发时间，下一 tick 的掉血就能算出实测前摇。
@@ -9939,7 +10037,7 @@ class FeatureSession:
             now = time.monotonic()
             if now - self._auto_farm_move_error_at >= 10.0:
                 self._auto_farm_move_error_at = now
-                self._log("挂机", f"技能识别初始化失败：{exc}")
+                self._log("挂机", f"技能识别初始化失败：{exc}", level=logging.WARNING)
 
     def _farm_handle_avoid(
         self,
@@ -10177,7 +10275,7 @@ class FeatureSession:
                 state["moved_at"] = now
                 if not state.get("logged"):
                     state["logged"] = True
-                    self._log("挂机", f"红圈预警：{label}")
+                    self._log("挂机", f"红圈预警：{label}", level=logging.WARNING)
             return True
         return False
 
@@ -10262,7 +10360,7 @@ class FeatureSession:
         except Exception as exc:  # noqa: BLE001
             if now - self._auto_farm_move_error_at >= 10.0:
                 self._auto_farm_move_error_at = now
-                self._log("挂机", f"精英处理移动失败：{exc}")
+                self._log("挂机", f"精英处理移动失败：{exc}", level=logging.WARNING)
             return False
         self._auto_farm_move_at = now
         return True
@@ -10334,9 +10432,7 @@ class FeatureSession:
         self._auto_farm_avoiding = False
         self._auto_farm_anchor = None
         self._farm_last_hit_holding = False
-        self._counter_target = 0
-        self._counter_until = 0.0
-        self._counter_seen.clear()
+        self._reset_counter_observation("角色死亡")
         self._counter_travel_motion = None
 
     def _record_death_state(self, scene: int, hero: int, state: bytes | None) -> None:
@@ -10486,7 +10582,7 @@ class FeatureSession:
             try:
                 self._tick_slow()
             except Exception as exc:  # noqa: BLE001
-                self._log("性能", f"慢刷新异常：{type(exc).__name__}: {exc}")
+                self._log("性能", f"慢刷新异常：{type(exc).__name__}: {exc}", level=logging.WARNING)
                 disk_log_exception("慢刷新", exc)
 
     def _tick_slow(self) -> None:
@@ -10555,7 +10651,7 @@ class FeatureSession:
                             self._speed = float(result["after"])
                         self._emit("notice", f"加速保持：游戏覆盖 {current:.4f}，已恢复 {target:.4f}")
                     except Exception as exc:
-                        self._log("速度", f"加速保持失败：{exc}")
+                        self._log("速度", f"加速保持失败：{exc}", level=logging.WARNING)
 
     def _tick_camera(self) -> None:
         pm = self._pm
@@ -10600,7 +10696,7 @@ class FeatureSession:
                     f"视距/视高保持：已恢复 距{desired_distance:g} 高{desired_height:g}",
                 )
             except Exception as exc:
-                self._log("视距", f"视距/视高保持失败：{exc}")
+                self._log("视距", f"视距/视高保持失败：{exc}", level=logging.WARNING)
 
     def _read_camera_cached(self, pm: Any) -> Any:
         binding = self._camera_binding
@@ -10648,7 +10744,7 @@ class FeatureSession:
         try:
             context = self._read_map_context(pm)
         except Exception as exc:
-            self._log("地图", f"当前地图读取失败：{exc}")
+            self._log("地图", f"当前地图读取失败：{exc}", level=logging.WARNING)
             self._map_read_failed()
             return
         if not context:
@@ -10723,7 +10819,7 @@ class FeatureSession:
                                 if ctx:
                                     component = int(str(ctx.get("component_address") or "0"), 0)
             except Exception as exc:
-                self._log("地图", f"后台定位失败：{exc}")
+                self._log("地图", f"后台定位失败：{exc}", level=logging.WARNING)
             with self._state_lock:
                 if self._map_scan_token is not token:
                     return
@@ -10845,7 +10941,7 @@ class FeatureSession:
                 if set_window_title_for_pid(self.pid, title):
                     self._window_title = title
             except Exception as exc:
-                self._log("窗口", f"PID {self.pid} 设置标题失败：{exc}")
+                self._log("窗口", f"PID {self.pid} 设置标题失败：{exc}", level=logging.WARNING)
 
     def _read_role_candidate(self, pm: Any, hero: int) -> str:
         """只读、严格校验的角色名候选（best-effort，未验证时保持“角色读取中”）。
@@ -11650,8 +11746,8 @@ class FeatureSession:
                 self._state_emit_error = message
                 disk_log_exception("状态快照", exc)
 
-    def _log(self, tag: str, message: str) -> None:
-        disk_log(tag, message)
+    def _log(self, tag: str, message: str, *, level: int = logging.INFO) -> None:
+        disk_log(tag, message, level=level)
         if tag in ("每日任务", "远程操作", "双击寻路"):
             self._emit("task_log", {"tag": tag, "message": str(message)})
 

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from typing import Any, Callable
@@ -479,7 +480,7 @@ class HotkeySessionHost:
         try:
             session.teleport_forward(distance)
         except Exception as exc:
-            disk_log("快捷键", f"PID {pid} Shift+W 向前传送失败：{exc}")
+            disk_log("快捷键", f"PID {pid} Shift+W 向前传送失败：{exc}", level=logging.WARNING)
 
     def _do_speed_toggle_shortcut(self, pid: int) -> None:
         session = self._registry.get(pid)
@@ -489,7 +490,7 @@ class HotkeySessionHost:
         try:
             snapshot = session.snapshot()
         except Exception as exc:
-            disk_log("快捷键", f"PID {pid} 速度开关读取状态失败：{exc}")
+            disk_log("快捷键", f"PID {pid} 速度开关读取状态失败：{exc}", level=logging.WARNING)
             return
         try:
             if snapshot.speed_target is not None:
@@ -503,7 +504,7 @@ class HotkeySessionHost:
                         pass
                 session.set_speed(value)
         except Exception as exc:
-            disk_log("快捷键", f"PID {pid} Shift+T 速度开关失败：{exc}")
+            disk_log("快捷键", f"PID {pid} Shift+T 速度开关失败：{exc}", level=logging.WARNING)
 
     def _ensure_panel(self, pid: int, *, show: bool = True) -> None:
         """启动会话并创建面板；是否弹出由调用方决定。"""
@@ -611,7 +612,7 @@ class HotkeySessionHost:
         self._hook.refresh_game_pids(pids)
         self._mouse_hook.refresh_game_pids(pids)
         for failure in failures:
-            disk_log("退出重置", f"PID {pid}：{failure}")
+            disk_log("退出重置", f"PID {pid}：{failure}", level=logging.WARNING)
         if failures:
             from tkinter import messagebox
             messagebox.showwarning("退出助手", "当前会话部分设置未能还原：\n" + "\n".join(failures), parent=self._root)
@@ -629,7 +630,7 @@ class HotkeySessionHost:
                 disk_log_exception("退出重置", exc)
         self._registry.clear()
         for failure in failures:
-            disk_log("退出重置", failure)
+            disk_log("退出重置", failure, level=logging.WARNING)
         try:
             self.stop()
         except Exception as exc:

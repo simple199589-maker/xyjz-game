@@ -6,6 +6,7 @@ UI 相关操作应投递到 Tk 主线程（参照 keys.py 的 F12Hook 用法）�
 """
 from __future__ import annotations
 
+import logging
 import ctypes
 import ctypes.wintypes as wintypes
 import threading
@@ -160,7 +161,7 @@ class MouseDoubleClickHook:
                 from app.core.logging import disk_log
 
                 code = int(ctypes.get_last_error() or 0)
-                disk_log("双击钩子", f"SetWindowsHookExW(WH_MOUSE_LL) 失败 error={code}")
+                disk_log("双击钩子", f"SetWindowsHookExW(WH_MOUSE_LL) 失败 error={code}", level=logging.ERROR)
             except Exception:
                 pass
             return

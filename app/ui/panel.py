@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import json
 import math
 import os
@@ -1780,6 +1781,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
 
     def _op_log(self, tag: str, message: str) -> None:
         """操作日志统一带本号 PID/角色，多个实例共用同一个日志文件也不混。"""
+        if not verbose_diagnostics():
+            return
         try:
             disk_operation_log(tag, f"{self._owner_label()}｜{message}")
         except Exception:  # noqa: BLE001
@@ -2646,9 +2649,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                             "快捷键在设置中修改。+ 添加当前选中玩家，刷新仇人把关系列表里的仇人追加到名单后面。",
                   wraplength=600).grid(row=4, column=0, columnspan=4, sticky="w")
         ttk.Label(card, textvariable=self._pk_status_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
-        ttk.Label(card, text="自动反击：只打正在连续攻击我、且已经进入攻击范围的玩家，"
-                            "阈值可设 1~5 次；不追人，对方停手 20 秒、走远 30m 或切图"
-                            "都会清空计数并回挂机。", wraplength=600).grid(
+        ttk.Label(card, text="自动反击：按「记录」频道中玩家打中我的次数判断（可设 1~5 次）。"
+                            "达到次数且对方在攻击范围内才反击。对方停手 20 秒、走远或切图后回挂机。",
+                  wraplength=600).grid(
             row=6, column=0, columnspan=2, sticky="w")
 
     def _apply_counter_attack(self) -> None:
@@ -4401,7 +4404,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         status = self._clawbot_set_range_farm(True)
         self._op_log("范围挂机", f"登录后自动开启：{status}")
         if status != "范围挂机已开启":
-            disk_log("范围挂机", f"PID {self.session.pid} 登录后自动开启未成功：{status}")
+            disk_log("范围挂机", f"PID {self.session.pid} 登录后自动开启未成功：{status}", level=logging.WARNING)
 
     def auto_start_sweep(self) -> None:
         """账号登录后先同步扫货采购价并保存，再自动开启扫货；失败只记录，不弹窗。"""
@@ -4512,14 +4515,14 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             save_rules(TRADING_SWEEP_SETTINGS_PATH, self._sweep_rules)
         except (OSError, ValueError) as exc:
             self._op_log("扫货", f"登录后自动开启失败：保存扫货配置失败（{exc}）")
-            disk_log("扫货", f"PID {self.session.pid} 登录后自动同步采购价保存失败：{exc}")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动同步采购价保存失败：{exc}", level=logging.ERROR)
             return
         if results:
             self._op_log("扫货", f"登录后同步采购价：{len(results)} 条价格已更新并保存")
         status = self._clawbot_set_sweep(True)
         self._op_log("扫货", f"登录后自动开启：{status}")
         if status != "扫货已开启":
-            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启未成功：{status}")
+            disk_log("扫货", f"PID {self.session.pid} 登录后自动开启未成功：{status}", level=logging.WARNING)
 
     # ── 自动任务 ──────────────────────────────────────────────
 
@@ -4959,7 +4962,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             fixed_hint = ttk.Label(editor, text='固定价格只使用上方手填的单价上限；手动和自动价格同步都跳过本条规则。',
                                    style='Muted.TLabel', wraplength=390)
             fixed_hint.grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=10, pady=4)
-            keyword_hint = ttk.Label(editor, text='汇总页最低价低于预设值时下单 1 件。可从交易行查询结果一次设置整组价格。',
+            keyword_hint = ttk.Label(editor, text='汇总页最低价不高于预设值时下单 1 件。可从交易行查询结果一次设置整组价格。',
                                      style='Muted.TLabel', wraplength=390)
             keyword_hint.grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=10, pady=4)
             def category_changed(_event: Any = None) -> None:
@@ -5919,7 +5922,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         dialog.minsize(500, 220)
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(1, weight=1)
-        hint = "新商品默认填交易行均价，可以修改。最低价低于预设时下单 1 件，留空则跳过。"
+        hint = "新商品默认填交易行均价，可以修改。最低价不高于预设时下单 1 件，留空则跳过。"
         if self._trading_pages_read < self._trading_total_page:
             hint += "\n当前只读取了部分页面。需要加入其他页的商品时，可先点“全部页”查询。"
         ttk.Label(dialog, text=hint, wraplength=490).grid(row=0, column=0, sticky="w", padx=12, pady=8)
@@ -7085,7 +7088,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             if self._state_events == 0 and not self._state_event_warned:
                 if time.monotonic() - self._created_at > 5:
                     self._state_event_warned = True
-                    disk_log("面板", "5 秒内未收到 state 事件，已改用会话快照兜底")
+                    disk_log("面板", "5 秒内未收到 state 事件，已改用会话快照兜底", level=logging.WARNING)
             self._apply_header(self.session.snapshot())
         except Exception as exc:
             disk_log_exception("面板状态", exc)
@@ -7273,6 +7276,9 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         ok = bool(payload.get("ok", True))
         stamp = time.strftime("%H:%M:%S")
         self._op_log(action, message or "(无消息)")
+        # 挂机保障已由会话层记录失败，避免同一警告写两次。
+        if not ok and not verbose_diagnostics() and not action.startswith("挂机保障·"):
+            disk_log(action, f"{self._owner_label()}｜{message or '(无消息)'}", level=logging.WARNING)
         self._records.append((stamp, action, message))
         self._render_records()
         self._set_status_text(message)

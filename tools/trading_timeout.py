@@ -9,6 +9,42 @@ from dataclasses import dataclass
 class BidDispatchExpired(TimeoutError):
     """出价在真正提交前已过期，确定没有发出。"""
 
+    def __init__(self, message: str, *, stage: str | None = None, lock_wait_s: float | None = None):
+        super().__init__(message)
+        self.stage = stage
+        self.lock_wait_s = lock_wait_s
+
+
+class BidLockThrottle:
+    """Fall back immediately on bridge lock contention; probe one lane at a time."""
+
+    def __init__(self, lanes: int, *, stable_s: float = 10.0, min_replies: int = 5):
+        self.ceiling = self.lanes = max(1, lanes)
+        self.stable_s = stable_s
+        self.min_replies = min_replies
+        self._since = float('-inf')
+        self._replies = 0
+
+    def timeout(self, now: float, *, lock_contention: bool) -> bool:
+        previous = self.lanes
+        if lock_contention:
+            self.lanes = 1
+        if self.lanes < self.ceiling:
+            self._since = now
+            self._replies = 0
+        return self.lanes < previous
+
+    def valid_reply(self, now: float, submitted_at: float) -> bool:
+        if self.lanes >= self.ceiling or submitted_at < self._since:
+            return False
+        self._replies += 1
+        if self._replies < self.min_replies or now - self._since < self.stable_s:
+            return False
+        self.lanes += 1
+        self._since = now
+        self._replies = 0
+        return True
+
 
 def dispatch_remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()

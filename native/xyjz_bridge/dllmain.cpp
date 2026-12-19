@@ -7439,8 +7439,60 @@ static bool InvokeMining() {
 //   argument2 = 20 接受/拒绝交易请求 / 21 会话操作（锁定/解锁/确认/取消）
 //               22 放入物品 / 23 取回物品
 //   argument1 = 20/21 时的状态枚举、22/23 时的物品 Id
-//   note      = 22 时是放入数量（ASCII）
-// Action 回调与 MailMessage.GetMailItem 一样传 nullptr，服务端结果由交易组件回读。
+//   note      = 21 锁定/解锁/确认时是对方 UnitID，22 时是放入数量（ASCII）
+static bool InvokeDealPanelAction(Il2CppApi* api, void* domain, void* scene,
+                                  int32_t state, int64_t partner) {
+  bool ok = true;
+  void* panel = GetUISceneByName(api, domain, "UIDealMainScene", nullptr, &ok);
+  void* panel_class = FindRuntimeClass(api, domain, "UIDealMainScene", "Sining");
+  if (!ok || !panel || !panel_class || ReadObjectClass(panel) != panel_class) {
+    SetNote("交易面板未打开或已关闭");
+    return false;
+  }
+  void* panel_scene = DoorInvoke(api, FindMethod(api, panel_class, "get_Scene", 0),
+                                panel, nullptr, &ok);
+  void* deal = DoorInvoke(api, FindMethod(api, panel_class, "get_DealComponent", 0),
+                          panel, nullptr, &ok);
+  if (!ok || panel_scene != scene || !deal) {
+    SetNote("交易场景已变化");
+    return false;
+  }
+  void* klass = ReadObjectClass(deal);
+  auto get = [&](const char* name) {
+    return DoorInvoke(api, FindMethod(api, klass, name, 0), deal, nullptr, &ok);
+  };
+  void* unit = get("get_UnitID");
+  void* phase = get("get_State");
+  void* my_lock = get("get_MyLock");
+  void* he_lock = get("get_HeLock");
+  void* my_confirm = get("get_MyConfirm");
+  void* he_confirm = get("get_HeConfirm");
+  int64_t current_partner = 0;
+  int32_t current_phase = 0;
+  if (unit) memcpy(&current_partner, static_cast<uint8_t*>(unit) + 16, sizeof(current_partner));
+  if (phase) memcpy(&current_phase, static_cast<uint8_t*>(phase) + 16, sizeof(current_phase));
+  if (!ok || !my_lock || !he_lock || !my_confirm || !he_confirm ||
+      partner != current_partner || current_phase != 2 || DoorBool(my_confirm)) {
+    SetNote("交易对象或状态已变化");
+    return false;
+  }
+  const bool locked = DoorBool(my_lock), other_locked = DoorBool(he_lock);
+  if ((state == 1 && locked) || (state == 2 && (!locked || other_locked || DoorBool(he_confirm))) ||
+      (state == 3 && (!locked || !other_locked))) {
+    SetNote("交易锁定状态已变化，将重新对账");
+    return false;
+  }
+  // 使用与手动点击相同的回调；直接派发 AgreeOrRefuseSeesion 不刷新我方锁定状态。
+  DoorInvoke(api, FindMethod(api, panel_class, "LockDealEvent", 0), panel, nullptr, &ok);
+  if (!ok) {
+    SetNote("交易面板操作失败");
+    return false;
+  }
+  AppendResponse("{\"action\":21,\"dispatched\":true}");
+  SetNote("deal panel action dispatched; verify trade state");
+  return true;
+}
+
 static bool InvokeDealAction() {
   ClearResponse();
   if (!g_shared) return false;
@@ -7499,6 +7551,18 @@ static bool InvokeDealAction() {
     SetNote("deal action unavailable: il2cpp thread attach failed");
     return false;
   }
+  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
+  if (action == 21 && state >= 1 && state <= 3) {
+    char spec[32] = {};
+    CopySharedNote(spec, sizeof(spec));
+    char* end = nullptr;
+    const int64_t partner = _strtoi64(spec, &end, 10);
+    const bool valid = partner > 0 && end && !*end;
+    if (!valid) SetNote("交易对象无效");
+    const bool dispatched = valid && InvokeDealPanelAction(&api, domain, scene, state, partner);
+    BridgeDetachThread(api, thread);
+    return dispatched;
+  }
   void* message_class = FindRuntimeClass(&api, domain, "DealMessage", "Sining");
   void* method = message_class ? FindMethod(&api, message_class, method_name, param_count) : nullptr;
   if (!method) {
@@ -7506,7 +7570,6 @@ static bool InvokeDealAction() {
     SetNote("deal action unavailable: DealMessage method not found");
     return false;
   }
-  void* scene = reinterpret_cast<void*>(static_cast<uintptr_t>(scene_bits));
   bool ok = true;
   if (action == 20 || action == 21) {
     void* args[] = {scene, &state, nullptr};
@@ -7524,7 +7587,7 @@ static bool InvokeDealAction() {
   AppendResponse("{\"action\":%d,\"dispatched\":%s}", action, ok ? "true" : "false");
   SetNote(ok ? "deal action dispatched; verify trade state"
              : "deal action raised managed exception");
-  return true;
+  return ok;
 }
 
 static bool InvokeDungeonDoor() {

@@ -2,6 +2,7 @@
 """正式入口登录页：固定密钥校验 + 开发环境测试面板入口。"""
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import json
@@ -219,7 +220,7 @@ class LoginWindow(tk.Toplevel):
         try:
             _save_game_root(game_root)
         except OSError as exc:
-            disk_log("登录", f"保存游戏目录失败：{exc}")
+            disk_log("登录", f"保存游戏目录失败：{exc}", level=logging.ERROR)
         if changed:
             disk_log("多开", f"已{'开启' if desired else '关闭'}游戏多开：{config}")
 
@@ -240,7 +241,7 @@ class LoginWindow(tk.Toplevel):
                 self._key_entry.focus_set()
             except tk.TclError:
                 pass
-            disk_log("登录", "密钥校验失败")
+            disk_log("登录", "密钥校验失败", level=logging.WARNING)
             return
         try:
             self._apply_multi_open_choice()

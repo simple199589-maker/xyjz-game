@@ -19,13 +19,14 @@ from tools.trading_timeout import BidDispatchExpired, dispatch_lock, dispatch_re
 
 BRIDGE_MAGIC = 0x5A4A5958
 PROTOCOL_VERSION = 10
-BUILD_ID = 2026121901
+BUILD_ID = 2026121902
 UI_CONTROL_BUILD = 2026121608
 ROLL_BUILD = 2026121502
 MINING_BUILD = 2026121901
 CHAT_SEND_BUILD = 2026121002
 TRADING_MAIN_QUERY_BUILD = 2026120806
 DEAL_ACTION_BUILD = 2026121501
+DEAL_PANEL_BUILD = 2026121902
 BRIDGE_NAMESPACE = f"XYJZBridge_{BUILD_ID}"
 CMD_PING = 1
 CMD_MAIL_REFLECT = 2
@@ -132,16 +133,22 @@ def bridge_command_name(command: int) -> str:
     return _COMMAND_NAMES.get(int(command), f"命令{int(command)}")
 
 
-def take_slow_commands(limit: int = 8) -> list[dict[str, object]]:
-    """取走最近的慢命令记录（等待命令锁或执行超过阈值的）。"""
+def take_slow_commands(limit: int = 8, *, pid: int | None = None) -> list[dict[str, object]]:
+    """取走指定游戏的慢命令，不消耗其他会话的记录。"""
     with _slow_commands_lock:
-        rows = _slow_commands[:limit]
-        del _slow_commands[:limit]
+        if pid is None:
+            rows = _slow_commands[:limit]
+            del _slow_commands[:limit]
+            return rows
+        rows, kept = [], []
+        for entry in _slow_commands:
+            (rows if entry['pid'] == pid and len(rows) < limit else kept).append(entry)
+        _slow_commands[:] = kept
         return rows
 
 
 def _record_slow_command(pid: int, command: int, wait: float, cost: float,
-                         note: str = "") -> None:
+                         note: str = "", *, lock_scope: str = "command") -> None:
     with _slow_commands_lock:
         _slow_commands.append({
             "pid": int(pid),
@@ -150,6 +157,7 @@ def _record_slow_command(pid: int, command: int, wait: float, cost: float,
             "wait": round(float(wait), 2),
             "cost": round(float(cost), 2),
             "note": note,
+            "lock_scope": lock_scope,
         })
         if len(_slow_commands) > 64:
             del _slow_commands[:-64]
@@ -524,26 +532,46 @@ class XyjzBridge:
         return self
 
     @contextmanager
-    def _command_guard(self, dispatch_deadline: float | None = None):
+    def _command_guard(self, dispatch_deadline: float | None = None, command: int | None = None):
         """跨连接持锁直至请求参数写入、命令完成及响应读取全部结束。"""
-        with dispatch_lock(self._command_lock, dispatch_deadline):
-            if self._closing.is_set():
-                raise RuntimeError("bridge 已关闭")
-            mutex, kernel32 = self._command_mutex, self._kernel32
-            acquired = False
-            if mutex and kernel32 is not None:
-                wait_ms = 30000 if dispatch_deadline is None else int(dispatch_remaining(dispatch_deadline) * 1000)
-                result = kernel32.WaitForSingleObject(mutex, wait_ms)
-                if int(result) == 0x102 and dispatch_deadline is not None:
-                    raise BidDispatchExpired("出价等待命令锁超时，未派发")
-                if int(result) not in (0, 0x80):
-                    raise TimeoutError("等待 bridge 命令锁超时")
-                acquired = True
-            try:
-                yield
-            finally:
-                if acquired:
-                    kernel32.ReleaseMutex(mutex)
+        if dispatch_deadline is not None:
+            dispatch_remaining(dispatch_deadline)  # 已过期才到锁入口，不归咎于锁。
+        started = time.monotonic()
+        acquired_at = None
+        hold_s = 0.0
+        expired_wait = False
+        try:
+            with dispatch_lock(self._command_lock, dispatch_deadline):
+                if self._closing.is_set():
+                    raise RuntimeError("bridge 已关闭")
+                mutex, kernel32 = self._command_mutex, self._kernel32
+                acquired = False
+                if mutex and kernel32 is not None:
+                    wait_ms = 30000 if dispatch_deadline is None else int(dispatch_remaining(dispatch_deadline) * 1000)
+                    result = kernel32.WaitForSingleObject(mutex, wait_ms)
+                    if int(result) == 0x102 and dispatch_deadline is not None:
+                        raise BidDispatchExpired("出价等待命令锁超时，未派发")
+                    if int(result) not in (0, 0x80):
+                        raise TimeoutError("等待 bridge 命令锁超时")
+                    acquired = True
+                acquired_at = time.monotonic()
+                try:
+                    yield
+                finally:
+                    hold_s = time.monotonic() - acquired_at
+                    if acquired:
+                        kernel32.ReleaseMutex(mutex)
+        except BidDispatchExpired as exc:
+            if acquired_at is not None:
+                raise  # 拿锁后等待上一条命令超时，不要误报成等锁失败。
+            expired_wait = True
+            raise BidDispatchExpired("出价等待命令锁超时，未派发", stage='command_lock',
+                                     lock_wait_s=time.monotonic() - started) from exc
+        finally:
+            if command is not None:
+                wait_s = (time.monotonic() if acquired_at is None else acquired_at) - started
+                if expired_wait or wait_s >= SLOW_COMMAND_WAIT or hold_s >= SLOW_COMMAND_COST:
+                    _record_slow_command(self.pid, command, wait_s, hold_s, lock_scope='command_guard')
 
     def close(self) -> None:
         # 会话停止可能只等待工作线程有限时间；必须等所有本地 shared
@@ -1537,10 +1565,13 @@ class XyjzBridge:
         scene = int(scene_address)
         if not 0x10000 <= scene < 0x0000800000000000:
             raise ValueError("交易场景地址无效")
-        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易请求应答",
-                              arguments=(scene, 1 if accept else 0, 20))
+        from tools.live_deal import REQUEST_STATE_ACCEPT, REQUEST_STATE_REFUSE
 
-    def deal_session(self, *, scene_address: int, state: int,
+        state = REQUEST_STATE_ACCEPT if accept else REQUEST_STATE_REFUSE
+        return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易请求应答",
+                              arguments=(scene, state, 20))
+
+    def deal_session(self, *, scene_address: int, state: int, partner_id: int = 0,
                      timeout: float = 5.0) -> str:
         """锁定/解锁/确认/取消交易；state 取 TradeSessionState 数值。"""
         if self.build_id < DEAL_ACTION_BUILD:
@@ -1551,6 +1582,16 @@ class XyjzBridge:
             raise ValueError("交易场景地址无效")
         if not 0 <= value <= 7:
             raise ValueError("交易会话状态无效")
+        from tools.live_deal import SESSION_STATE_LOCK, SESSION_STATE_UNLOCK, SESSION_STATE_CONFIRM
+
+        if value in (SESSION_STATE_LOCK, SESSION_STATE_UNLOCK, SESSION_STATE_CONFIRM):
+            if self.build_id < DEAL_PANEL_BUILD:
+                raise RuntimeError("交易锁定和确认需要新版桥接，请完整重启游戏和助手")
+            partner = int(partner_id)
+            if not 0 < partner <= 0x7fffffffffffffff:
+                raise ValueError("交易对象无效")
+            return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易会话",
+                                  arguments=(scene, value, 21), note=str(partner).encode("ascii"))
         return self._response(CMD_DUNGEON_DOOR, timeout=timeout, label="交易会话",
                               arguments=(scene, value, 21))
 
@@ -2138,10 +2179,10 @@ class XyjzBridge:
         may_dispatch: Callable[[], bool] | None = None,
         dispatch_deadline: float | None = None,
     ) -> str:
-        with self._command_guard(dispatch_deadline):
+        with self._command_guard(dispatch_deadline, command):
             if may_dispatch is not None and not may_dispatch():
                 raise RuntimeError(f"{label}已取消，请求未派发")
-            self._send_locked(command, timeout=timeout, arguments=arguments, note=note,
+            self._send_locked(command, timeout=timeout, arguments=arguments, note=note, track_slow=False,
                               **({'dispatch_deadline': dispatch_deadline} if dispatch_deadline is not None else {}))
             shared = self._shared
             assert shared is not None
@@ -2151,8 +2192,8 @@ class XyjzBridge:
             return bytes(shared.response[:length]).decode("utf-8", errors="replace")
 
     def _send(self, command: int, *, timeout: float) -> None:
-        with self._command_guard():
-            self._send_locked(command, timeout=timeout)
+        with self._command_guard(None, command):
+            self._send_locked(command, timeout=timeout, track_slow=False)
 
     def _check_closing(self) -> None:
         if self._closing.is_set():
@@ -2167,6 +2208,7 @@ class XyjzBridge:
         note: bytes | None = None,
         request_payload: bytes = b"",
         dispatch_deadline: float | None = None,
+        track_slow: bool = True,
     ) -> None:
         self._check_closing()
         if command in UNSAFE_RUNTIME_COMMANDS:
@@ -2278,7 +2320,7 @@ class XyjzBridge:
             if acquired:
                 kernel32.ReleaseMutex(mutex)
             cost = time.monotonic() - command_started
-            if wait_seconds >= SLOW_COMMAND_WAIT or cost >= SLOW_COMMAND_COST:
+            if track_slow and (wait_seconds >= SLOW_COMMAND_WAIT or cost >= SLOW_COMMAND_COST):
                 try:
                     # Credentials are ephemeral command input and must never enter diagnostics.
                     note_text = "" if command == CMD_UI_LOGIN else bytes(shared.note).split(

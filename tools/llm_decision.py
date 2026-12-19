@@ -271,7 +271,9 @@ def _parse_action(content: str) -> dict:
 CLASSIFY_PROMPT = (
     "判断游戏聊天消息的类型，只输出 JSON："
     '{"category":"anomaly|quiz|chat","notify":true|false,"reason":"简短原因"}。'
-    "anomaly=审核/封号/巡查/威胁/诈骗（会危及账号或人身的事）；"
+    "先看发送者及消息原文，不要凭普通玩家名字或负面语气推测官方身份。"
+    "anomaly=明确的审核通知、要求配合巡查、封号处罚或针对账号/人身的实际威胁、诈骗；"
+    "普通抱怨、游戏环境评价、转述或讨论封号/巡查而没有具体威胁，一律 chat。"
     "quiz=答题、算术题、选择题、抢答；"
     "chat=普通聊天，以及广告、拉群、加群、充钱、代练等推广消息。"
     "notify 表示是否值得提醒玩家：只有审核/封号/巡查/威胁/答题才设 true，"
@@ -281,6 +283,8 @@ CLASSIFY_PROMPT = (
     '“3+2=几”->{"category":"quiz","notify":true,"reason":"算术题"}；'
     '“本区最大搬砖V群：cpddr7”->{"category":"chat","notify":false,"reason":"广告引流"}；'
     '“全是让充钱的”->{"category":"chat","notify":false,"reason":"广告引流"}；'
+    '“现在环境及其恶劣”-> {"category":"chat","notify":false,"reason":"普通抱怨"}；'
+    '“听说最近封号很多”-> {"category":"chat","notify":false,"reason":"普通讨论"}；'
     '“有人一起打副本吗”->{"category":"chat","notify":false,"reason":"普通聊天"}。'
 )
 

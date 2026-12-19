@@ -10,8 +10,7 @@
 - +140 State（TradeState）
 
 物品 ``Sining.Item``：Id +16、ConfigId +84、Count +88、IsBind +156。
-枚举成员数值反射读不到，这里按客户端声明顺序取值；实机日志会打印原始值，
-首次交易后据此核对（见 ``REQUEST_STATE_*`` / ``SESSION_STATE_*``）。
+枚举值与客户端程序集的常量一致（见 ``REQUEST_STATE_*`` / ``SESSION_STATE_*``）。
 """
 from __future__ import annotations
 
