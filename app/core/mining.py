@@ -2,7 +2,7 @@
 import math
 from dataclasses import dataclass, field
 
-from tools.line_switch import LineSwitch
+from tools.line_switch import DEFAULT_LINE_MAX, DEFAULT_LINE_MIN, LineSwitch
 from tools.mining_catalog import validate_settings
 from tools.scene_search import SceneSearch
 
@@ -22,6 +22,7 @@ class MiningRun:
     names: tuple[str, ...]
     line_auto: bool = False
     interval_min: float = 120.0
+    line_max: int = DEFAULT_LINE_MAX
     active: bool = True
     stage: str = "选点"
     message: str = "准备巡矿"
@@ -51,9 +52,12 @@ class MiningRun:
     _last_status: tuple | None = None
 
     def __post_init__(self):
-        settings = validate_settings(self.names, self.line_auto, self.interval_min)
+        settings = validate_settings(self.names, self.line_auto, self.interval_min, self.line_max)
         self.names = settings["names"]
         self.interval_min = settings["interval_min"]
+        self.line_max = settings["line_max"]
+        self.line_switch.line_min = DEFAULT_LINE_MIN
+        self.line_switch.line_max = self.line_max
         if not self.names:
             raise ValueError("请至少选择一种矿物")
 
@@ -167,6 +171,10 @@ class MiningRun:
             self.heading = None
             self.last_position = None
             io.invalidate_route()
+            self.next_line_at = now + self.interval_min * 60
+        elif self.line_switch.exhausted:
+            # 本轮随机尝试已全部失败：恢复正常巡矿，等下一轮定时再换线。
+            self.line_switch.reset()
             self.next_line_at = now + self.interval_min * 60
         state, collecting, mine = io.observe(self.target, frame)
         if mine:

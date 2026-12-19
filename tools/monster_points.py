@@ -22,12 +22,60 @@ REPORT_DIR = local_root(ROOT) / "runtime" / "reports"
 NAME_MAP_PATH = REPORT_DIR / "monster_name_configs.json"
 # 运行时看到的怪物位置：离线表没记录的怪（如某些活动怪）靠它固化刷怪点。
 LEARNED_POINTS_PATH = REPORT_DIR / "learned_monster_points.json"
+EXCLUSIONS_PATH = REPORT_DIR / "learned_monster_exclusions.json"
 
 _CACHE: dict[str, dict[int, list[dict[str, Any]]]] = {}
 _NAME_MAP_LOCK = threading.Lock()
 _LEARNED_NAMES: dict[int, str] | None = None
 _LEARNED_POINTS: list[dict[str, Any]] | None = None
 _LEARNED_POINTS_LOCK = threading.Lock()
+_EXCLUSIONS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+
+
+def load_point_exclusions() -> list[dict[str, Any]]:
+    """用户手动排除的刷怪区域，不参与游走轮巡和大地图标注。"""
+    global _EXCLUSIONS_CACHE
+    try:
+        mtime = EXCLUSIONS_PATH.stat().st_mtime
+    except OSError:
+        return []
+    if _EXCLUSIONS_CACHE is not None and _EXCLUSIONS_CACHE[0] == mtime:
+        return _EXCLUSIONS_CACHE[1]
+    try:
+        data = json.loads(EXCLUSIONS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("areas") if isinstance(data, dict) else None
+    areas: list[dict[str, Any]] = []
+    for row in raw or []:
+        if not isinstance(row, dict):
+            continue
+        center = row.get("center") or ()
+        try:
+            if len(center) != 2:
+                continue
+            areas.append({
+                "map_id": int(row.get("map_id") or 0),
+                "config_id": int(row.get("config_id") or 0),
+                "x": float(center[0]),
+                "z": float(center[1]),
+                "radius": float(row.get("radius") or 0.0),
+            })
+        except (TypeError, ValueError):
+            continue
+    _EXCLUSIONS_CACHE = (mtime, areas)
+    return areas
+
+
+def is_point_excluded(map_id: int, config_id: int, x: float, z: float) -> bool:
+    for area in load_point_exclusions():
+        if area["map_id"] and int(area["map_id"]) != int(map_id):
+            continue
+        if area["config_id"] and int(area["config_id"]) != int(config_id):
+            continue
+        if area["radius"] > 0 and math.hypot(x - area["x"], z - area["z"]) <= area["radius"]:
+            return True
+    return False
 
 
 def _map_ids() -> set[int]:
@@ -172,12 +220,28 @@ def _read_learned_points() -> list[dict[str, Any]]:
 
 
 def load_learned_points() -> list[dict[str, Any]]:
-    """返回运行时记录下来的怪物位置（挂机/巡图/副本看到怪时自动写入）。"""
+    """返回运行时记录下来的怪物位置（挂机/巡图/副本看到怪时自动写入）。
+
+    已排除区域内的历史点仍在缓存里继续累积密度（避免重新记录出现重复行），
+    但不会返回给游走轮巡和大地图标注。
+    """
     global _LEARNED_POINTS
     with _LEARNED_POINTS_LOCK:
         if _LEARNED_POINTS is None:
             _LEARNED_POINTS = _read_learned_points()
-        return [dict(row) for row in _LEARNED_POINTS]
+        rows = [dict(row) for row in _LEARNED_POINTS]
+    result = []
+    for row in rows:
+        position = row.get("position") or ()
+        try:
+            if len(position) >= 3 and is_point_excluded(
+                    int(row.get("map_id") or 0), int(row.get("config_id") or 0),
+                    float(position[0]), float(position[2])):
+                continue
+        except (TypeError, ValueError):
+            pass
+        result.append(row)
+    return result
 
 
 def remember_learned_point(map_id: int, config_id: int, name: str, position: Any,
@@ -297,6 +361,9 @@ def wander_clusters(map_id: int, radius: float = 20.0,
             if int(point["map_id"]) != int(map_id) or int(point["is_boss"]):
                 continue
             position = point["position"]
+            if is_point_excluded(int(map_id), int(config_id),
+                                 float(position[0]), float(position[2])):
+                continue
             points.append((float(position[0]), float(position[2])))
             weights.append(1)
     # 运行时记录的点位与离线表合并：离线没有的怪（活动怪/新怪）也能按名称巡图。

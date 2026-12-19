@@ -43,6 +43,7 @@ from app.ui.dungeon_panel import DungeonPanelMixin
 from app.ui.mining_panel import MiningPanelMixin
 from tools.custom_flight_points import delete_flight_point, iter_flight_points
 from tools.daily_tasks import TASKS, GUILD_TYPES, load_settings as load_daily_settings, save_settings as save_daily_settings
+from tools.line_switch import DEFAULT_LINE_MAX
 from tools.trading_bank import QUALITY_NAMES, SORT_TYPES, format_remaining, trading_categories, trading_category_names
 from tools.trading_sweep import (KEYWORD_ITEM_MODE, load_rules, normalize_rule, save_rules, parse_sweep_interval,
                                  load_sweep_interval, load_sweep_lane_gap, parse_sweep_lane_gap, load_bid_lanes, parse_bid_lanes,
@@ -151,6 +152,7 @@ def _load_farm_settings() -> dict[str, Any]:
         "line_auto": False,
         "death_line_switch": True,
         "line_interval_min": 120.0,
+        "line_max": DEFAULT_LINE_MAX,
         "counter_attack": False,
         "counter_hits": 2,
         "loot_drops": False,
@@ -204,6 +206,12 @@ def _load_farm_settings() -> dict[str, Any]:
         heal_threshold = FARM_HEAL_DEFAULT_THRESHOLD
     if not math.isfinite(heal_threshold) or not 1 <= heal_threshold <= 99:
         heal_threshold = FARM_HEAL_DEFAULT_THRESHOLD
+    try:
+        line_max = int(float(data.get("line_max", DEFAULT_LINE_MAX)))
+    except (TypeError, ValueError):
+        line_max = DEFAULT_LINE_MAX
+    if not 2 <= line_max <= 999:
+        line_max = DEFAULT_LINE_MAX
     return {
         "name_filter": str(data.get("name_filter") or "").strip()[:200],
         "elite_mode": mode,
@@ -223,6 +231,7 @@ def _load_farm_settings() -> dict[str, Any]:
         "line_auto": bool(data.get("line_auto", False)),
         "death_line_switch": bool(data.get("death_line_switch", True)),
         "line_interval_min": line_interval_min,
+        "line_max": line_max,
         "counter_attack": bool(data.get("counter_attack", False)),
         "counter_hits": min(5, max(1, int(float(data.get("counter_hits", 2) or 2)))),
         "loot_drops": bool(data.get("loot_drops", False)),
@@ -249,12 +258,14 @@ def _save_farm_settings(
     line_auto: bool = False,
     death_line_switch: bool | None = None,
     line_interval_min: float = 120.0,
+    line_max: int | None = None,
     counter_attack: bool | None = None,
     counter_hits: int | None = None,
     loot_drops: bool | None = None,
 ) -> None:
     """原子写入挂机设置，避免进程退出后丢失。"""
-    if counter_attack is None or counter_hits is None or loot_drops is None or death_line_switch is None:
+    if (counter_attack is None or counter_hits is None or loot_drops is None
+            or death_line_switch is None or line_max is None):
         # 别的卡片保存时没带这些设置：保留文件里的值，别被重置。
         existing = _load_farm_settings()
         if counter_attack is None:
@@ -265,6 +276,8 @@ def _save_farm_settings(
             loot_drops = existing["loot_drops"]
         if death_line_switch is None:
             death_line_switch = existing["death_line_switch"]
+        if line_max is None:
+            line_max = existing["line_max"]
     payload = {
         "name_filter": str(name or "").strip()[:200],
         "elite_mode": str(elite_mode or "ignore"),
@@ -284,6 +297,7 @@ def _save_farm_settings(
         "line_auto": bool(line_auto),
         "death_line_switch": bool(death_line_switch),
         "line_interval_min": round(float(line_interval_min or 120.0), 1),
+        "line_max": min(999, max(2, int(line_max or DEFAULT_LINE_MAX))),
         "counter_attack": bool(counter_attack),
         "counter_hits": min(5, max(1, int(counter_hits or 2))),
         "loot_drops": bool(loot_drops),
@@ -473,6 +487,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self.session.set_farm_death_line_switch(self._farm_death_line_switch_var.get())
         self._line_interval_var = tk.StringVar(
             value=f"{farm_settings['line_interval_min']:g}")
+        self._line_max_var = tk.StringVar(value=str(farm_settings["line_max"]))
         self._farm_meditate_var = tk.BooleanVar(value=bool(farm_settings["auto_meditate"]))
         setter = getattr(self.session, "set_farm_meditation", None)
         if callable(setter):
@@ -2206,6 +2221,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             radius = float(str(self._range_farm_var.get() or "25").strip())
             hate_radius = float(str(self._farm_hate_var.get() or "20").strip())
             elite_mode = FARM_ELITE_CHOICES.get(self._farm_elite_var.get(), "ignore")
+            line_max = self._line_max_value()
             self.session.set_range_farm(
                 enabled,
                 name_filter=str(self._farm_name_var.get() or ""),
@@ -2220,7 +2236,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 interval_min = 120.0
             self.session.set_range_farm_line_auto(
                 bool(self._line_auto_var.get()),
-                interval=min(720.0, max(5.0, interval_min)) * 60.0)
+                interval=min(720.0, max(5.0, interval_min)) * 60.0,
+                line_max=line_max)
         except Exception as exc:  # noqa: BLE001
             return f"范围挂机操作失败：{exc}"
         self._range_farm_enabled = enabled
@@ -4082,6 +4099,12 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         cooldown_entry.pack(side="left", padx=(6, 0))
         cooldown_entry.bind("<FocusOut>", lambda _event: self._apply_farm_line_auto())
         cooldown_entry.bind("<Return>", lambda _event: self._apply_farm_line_auto())
+        ttk.Label(numbers, text="最大线路").pack(side="left", padx=(12, 0))
+        line_max_entry = ttk.Entry(
+            numbers, textvariable=self._line_max_var, width=4, style="Uniform.TEntry")
+        line_max_entry.pack(side="left", padx=(6, 0))
+        line_max_entry.bind("<FocusOut>", lambda _event: self._apply_farm_line_auto())
+        line_max_entry.bind("<Return>", lambda _event: self._apply_farm_line_auto())
         ttk.Label(
             card,
             text="超范围自动走回；攻击距离内的怪也打。",
@@ -4123,6 +4146,11 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         except ValueError:
             line_interval_min = 120.0
         line_interval_min = min(720.0, max(5.0, line_interval_min))
+        try:
+            line_max = int(str(self._line_max_var.get() or str(DEFAULT_LINE_MAX)).strip())
+        except ValueError:
+            line_max = DEFAULT_LINE_MAX
+        line_max = min(999, max(2, line_max))
         place_delay, place_keep = self._guaji_place_settings()
         _save_farm_settings(
             self._farm_name_var.get(),
@@ -4143,6 +4171,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             line_auto=bool(self._line_auto_var.get()),
             death_line_switch=self._farm_death_line_switch_var.get(),
             line_interval_min=line_interval_min,
+            line_max=line_max,
         )
 
     def _apply_farm_elite_mode(self) -> None:
@@ -4181,6 +4210,19 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
         self.session.set_farm_death_line_switch(self._farm_death_line_switch_var.get())
         self._save_farm_current()
 
+    def _line_max_value(self) -> int:
+        raw = str(self._line_max_var.get() or str(DEFAULT_LINE_MAX)).strip()
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            self._line_max_var.set(str(DEFAULT_LINE_MAX))
+            raise ValueError("最大线路请输入 2 到 999 之间的整数") from exc
+        if not 2 <= value <= 999:
+            self._line_max_var.set(str(DEFAULT_LINE_MAX))
+            raise ValueError("最大线路请输入 2 到 999 之间的整数")
+        self._line_max_var.set(str(value))
+        return value
+
     def _apply_farm_line_auto(self) -> None:
         try:
             minutes = float(str(self._line_interval_var.get() or "120").strip())
@@ -4192,8 +4234,13 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         self._line_interval_var.set(f"{minutes:g}")
         try:
+            line_max = self._line_max_value()
+        except ValueError as exc:
+            messagebox.showerror("范围挂机", str(exc))
+            return
+        try:
             self.session.set_range_farm_line_auto(
-                bool(self._line_auto_var.get()), interval=minutes * 60.0)
+                bool(self._line_auto_var.get()), interval=minutes * 60.0, line_max=line_max)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("范围挂机", str(exc))
             return
@@ -4348,6 +4395,7 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
             return
         elite_mode = FARM_ELITE_CHOICES.get(self._farm_elite_var.get(), "ignore")
         try:
+            line_max = self._line_max_value()
             self.session.set_range_farm(
                 enabled,
                 name_filter=str(self._farm_name_var.get() or ""),
@@ -4362,7 +4410,8 @@ class FeaturePanel(MiningPanelMixin, DungeonPanelMixin, tk.Toplevel):
                 interval_min = 120.0
             self.session.set_range_farm_line_auto(
                 bool(self._line_auto_var.get()),
-                interval=min(720.0, max(5.0, interval_min)) * 60.0)
+                interval=min(720.0, max(5.0, interval_min)) * 60.0,
+                line_max=line_max)
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("范围挂机", str(exc))
             return

@@ -13,6 +13,7 @@ class MiningPanelMixin:
         self._mining_widgets = []
         self._mining_line_auto = tk.BooleanVar(value=settings["line_auto"])
         self._mining_interval = tk.StringVar(value=f"{settings['interval_min']:g}")
+        self._mining_line_max = tk.StringVar(value=str(settings["line_max"]))
         self._mining_status = tk.StringVar(value="未开启")
         self._mining_stats = tk.StringVar(value="采集完成 0 · 被占 0 · 空点 0 · 寻路失败 0")
         parent.columnconfigure(0, weight=1)
@@ -43,8 +44,12 @@ class MiningPanelMixin:
         entry = ttk.Entry(line, textvariable=self._mining_interval, width=7)
         entry.pack(side="left")
         entry.bind("<FocusOut>", lambda _e: self._save_mining())
-        ttk.Label(line, text="分钟换线（5～720）；当前这次挖完再切").pack(side="left", padx=4)
-        self._mining_widgets.extend((check, entry))
+        ttk.Label(line, text="分钟，最大线路").pack(side="left", padx=(4, 2))
+        line_max_entry = ttk.Entry(line, textvariable=self._mining_line_max, width=5)
+        line_max_entry.pack(side="left")
+        line_max_entry.bind("<FocusOut>", lambda _e: self._save_mining())
+        ttk.Label(line, text="（5～720 分钟，2～999 线）；当前这次挖完再切").pack(side="left", padx=4)
+        self._mining_widgets.extend((check, entry, line_max_entry))
         self._mining_button = ttk.Button(parent, text="开启野矿", command=self._toggle_mining)
         self._mining_button.grid(row=3, column=0, sticky="w", pady=6)
         ttk.Label(parent, textvariable=self._mining_status, wraplength=650).grid(row=4, column=0, sticky="w", pady=6)
@@ -55,7 +60,8 @@ class MiningPanelMixin:
     def _save_mining(self, *, required=False):
         try:
             return save_settings(tuple(name for name, var in self._mining_names.items() if var.get()),
-                                 self._mining_line_auto.get(), float(self._mining_interval.get()))
+                                 self._mining_line_auto.get(), float(self._mining_interval.get()),
+                                 self._mining_line_max.get())
         except (OSError, ValueError, TypeError) as exc:
             if required:
                 raise ValueError(f"野矿设置未保存：{exc}") from exc

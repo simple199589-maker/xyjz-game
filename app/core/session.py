@@ -36,6 +36,7 @@ from app.core.trading_history import TradingPurchaseHistory, TradingResellHistor
 from app.core.winutil import set_window_title_for_pid
 from tools.live_camera import CameraBinding, read_camera_binding, read_camera_view_at, set_camera_height_only, set_camera_view
 from tools.live_movement import HeroMoveBinding, drift_forward, teleport_to_coordinates
+from tools.line_switch import DEFAULT_LINE_MIN, DEFAULT_LINE_MAX, LineSwitch
 from tools.scene_search import SEARCH_LOOKAHEAD
 from tools.mail_object_reader import (
     _class_instances,
@@ -609,6 +610,7 @@ class FeatureSession:
         # 定时切线：默认两小时一次，到点且手上没目标就切。
         self._range_farm_line_auto = False
         self._range_farm_line_interval = FARM_LINE_SWITCH_INTERVAL
+        self._range_farm_line_max = DEFAULT_LINE_MAX
         self._range_farm_line_next_at = 0.0
         self._farm_death_line_switch = True
         # 同一条线连续死亡 2 次就切线；死亡边沿检测 + 复活后执行。
@@ -622,10 +624,10 @@ class FeatureSession:
         self._farm_line_switch_retry_at = 0.0
         self._farm_line_switch_attempts = 0
         self._farm_line_check_at = 0.0
+        self._farm_line_switch_tried: set[int] = set()
+        self._farm_line_switch_exhausted = False
         self._farm_revive_at = 0.0
         self._farm_revive_recovery_pending = False
-        # 连续切不过去时（例如已经是最后一线，+1 不存在），下次改切 1 线。
-        self._farm_line_wrap_next = False
         # 自动反击：只认记录频道中打到自己的玩家；阈值可配（1~5 次）。
         self._counter_attack = False
         self._counter_hits = 2
@@ -2194,29 +2196,45 @@ class FeatureSession:
                 self._farm_line_death_at = 0.0
                 self._farm_line_switch_pending = False
 
-    def set_range_farm_line_auto(self, enabled: bool, *, interval: float | None = None) -> None:
-        """定时切线：每隔 ``interval`` 秒切到下一线。
+    def set_range_farm_line_auto(self, enabled: bool, *, interval: float | None = None,
+                                 line_max: int | None = None) -> None:
+        """定时切线：每隔 ``interval`` 秒随机切到范围内另一条线。
 
         原来按“整圈无怪”触发，实际巡图簇多、走完一圈很久，几乎不会命中；
         改成按时间切线（默认 2 小时，面板可调）。到点只避开“正在打这只怪”，
         留着打完再切；间隔从本次设置/开启挂机开始重新计时。
+        候选线路为 1~``line_max``，每次随机排除当前线和本轮失败过的线路。
         """
         value = None
         if interval is not None:
             value = float(interval)
             if not math.isfinite(value) or not 300.0 <= value <= 43200.0:
                 raise ValueError("切线间隔必须在 5 到 720 分钟之间")
+        max_line = None
+        if line_max is not None:
+            if isinstance(line_max, bool):
+                raise ValueError("最大线路必须是 2 到 999 之间的整数")
+            try:
+                max_line = int(line_max)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("最大线路必须是 2 到 999 之间的整数") from exc
+            if not 2 <= max_line <= 999:
+                raise ValueError("最大线路必须是 2 到 999 之间的整数")
         with self._state_lock:
             self._range_farm_line_auto = bool(enabled)
             if value is not None:
                 self._range_farm_line_interval = value
+            if max_line is not None:
+                self._range_farm_line_max = max_line
             # 0 = 尚未排期：下一 tick 按当前间隔重新计时，开启后不会立刻切线。
             self._range_farm_line_next_at = 0.0
             interval_note = self._range_farm_line_interval
+            max_line_note = self._range_farm_line_max
         self._log(
             "范围挂机",
             f"定时切线{'开启' if enabled else '关闭'}"
-            f"（每 {interval_note / 60.0:.0f} 分钟一次，正在打的怪会先打完再切）",
+            f"（每 {interval_note / 60.0:.0f} 分钟一次，线路在 1~{max_line_note} 中随机并排除当前线，"
+            f"正在打的怪会先打完再切）",
         )
         self._emit("notice", f"定时切线已{'开启' if enabled else '关闭'}")
 
@@ -2807,11 +2825,12 @@ class FeatureSession:
     # ── 自动任务（正式面板「任务」页）────────────────────────────
 
     def start_mining(self, names: tuple[str, ...], *, line_auto: bool = False,
-                     interval_min: float = 120.0) -> None:
+                     interval_min: float = 120.0, line_max: int = DEFAULT_LINE_MAX) -> None:
         from app.core.mining import MiningRun
         from tools.mining_catalog import mineral_categories
         self._require_usable()
-        candidate = MiningRun(int(self._map_id or 0), names, line_auto, interval_min)
+        candidate = MiningRun(int(self._map_id or 0), names, line_auto, interval_min,
+                              line_max=line_max)
         unknown = set(candidate.names).difference(mineral_categories())
         if unknown:
             raise ValueError(f"未知矿物品类：{'、'.join(sorted(unknown))}")
@@ -6226,7 +6245,7 @@ class FeatureSession:
                     and (self._range_farm or self._auto_farm) and not self._farm_death_active)
 
     def _switch_farm_line(self, reason: str, *, after_death: bool = False) -> bool:
-        """发起切到下一线（当前线 +1）；是否真的切成功要等后续回读确认。
+        """发起随机切线；是否真的切成功要等后续回读确认。
 
         游戏侧的切线是异步的：派发成功不代表切过去了。这里只负责发起，
         并把目标线和确认截止时间记下来，由 ``_check_farm_line_switch``
@@ -6268,14 +6287,16 @@ class FeatureSession:
         return dispatched
 
     def _farm_line_state(self) -> Any:
-        from tools.line_switch import LineSwitch
         with self._state_lock:
             return LineSwitch(target=self._farm_line_switch_target,
                               deadline=self._farm_line_switch_deadline,
                               attempts=self._farm_line_switch_attempts,
                               retry_at=self._farm_line_switch_retry_at,
-                              wrap_next=self._farm_line_wrap_next,
-                              check_at=self._farm_line_check_at)
+                              check_at=self._farm_line_check_at,
+                              line_min=DEFAULT_LINE_MIN,
+                              line_max=int(self._range_farm_line_max or DEFAULT_LINE_MAX),
+                              tried=set(self._farm_line_switch_tried),
+                              exhausted=bool(self._farm_line_switch_exhausted))
 
     def _save_farm_line_state(self, state: Any) -> None:
         with self._state_lock:
@@ -6283,11 +6304,12 @@ class FeatureSession:
             self._farm_line_switch_deadline = state.deadline
             self._farm_line_switch_attempts = state.attempts
             self._farm_line_switch_retry_at = state.retry_at
-            self._farm_line_wrap_next = state.wrap_next
             self._farm_line_check_at = state.check_at
+            self._farm_line_switch_tried = set(state.tried)
+            self._farm_line_switch_exhausted = bool(state.exhausted)
 
     def _check_farm_line_switch(self, now: float) -> None:
-        """与野矿共用换线确认、退避重试和末线回绕；保留巡图死亡策略。"""
+        """与野矿共用换线确认、随机排除和退避重试；保留巡图死亡策略。"""
         state = self._farm_line_state()
         if not state.target or now < state.check_at:
             return
@@ -6305,7 +6327,7 @@ class FeatureSession:
                 self._farm_line_death_at = 0.0
 
     def _auto_switch_line(self, now: float) -> None:
-        """定时切到下一线：默认两小时一次，到点就切。
+        """定时随机切线：默认两小时一次，到点就切。
 
         唯一会让步的是“正在打这只怪”：留着打完再切，免得一顿打一半被切图
         打断；除此之外不再判断附近有没有怪。
@@ -6421,11 +6443,17 @@ class FeatureSession:
             self._log("范围挂机", f"切线确认异常：{exc}", level=logging.WARNING)
         with self._state_lock:
             retry_at = float(self._farm_line_switch_retry_at or 0.0)
-        if retry_at and now_tick >= retry_at and self._may_dispatch_death_line_switch():
+        with self._state_lock:
+            line_auto_enabled = bool(self._range_farm_line_auto)
+        death_due = self._may_dispatch_death_line_switch()
+        if retry_at and now_tick >= retry_at and (death_due or line_auto_enabled):
             with self._state_lock:
                 self._farm_line_switch_retry_at = 0.0
             try:
-                self._switch_farm_line("本线连续死亡 2 次", after_death=True)
+                if death_due:
+                    self._switch_farm_line("本线连续死亡 2 次", after_death=True)
+                else:
+                    self._switch_farm_line("定时切线")
             except Exception as exc:  # noqa: BLE001
                 self._log("范围挂机", f"切线重试异常：{exc}", level=logging.WARNING)
         # 定时切线：默认两小时一次，到点就切（正在打的怪先打完）。
