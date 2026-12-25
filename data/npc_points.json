@@ -1,0 +1,1820 @@
+{
+ "version": 1,
+ "source": "in-game NpcPointConfigData + UnitConfig (UTF-16 direct read)",
+ "coordinate_frame": "local",
+ "maps": {
+  "101": 10,
+  "108": 83,
+  "124": 1,
+  "127": 1,
+  "131": 11,
+  "151": 8,
+  "152": 3,
+  "161": 1,
+  "1711": 7,
+  "1901": 1,
+  "191": 1,
+  "1911": 2,
+  "1921": 2,
+  "1922": 2,
+  "1923": 2,
+  "1924": 2,
+  "5101": 1
+ },
+ "points": [
+  {
+   "point_id": 10101,
+   "config_id": 1160013,
+   "name": "王大锤·装备/修理",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    232.88,
+    1.81,
+    241.67
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10102,
+   "config_id": 1160043,
+   "name": "赵郎中·丹药",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    212.9,
+    1.76,
+    243.83
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10103,
+   "config_id": 1160083,
+   "name": "仓吉",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    221.65,
+    1.76,
+    238.63
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10104,
+   "config_id": 1160073,
+   "name": "货郎高·杂货",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    223.05,
+    1.62,
+    263.71
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10105,
+   "config_id": 1131001,
+   "name": "天机老人",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    242.77,
+    1.84,
+    257.35
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10106,
+   "config_id": 1131002,
+   "name": "隐士陆九翁",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    250.72,
+    1.76,
+    241.88
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10107,
+   "config_id": 1131003,
+   "name": "牧马人霍千里",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    266.48,
+    1.869,
+    270.87
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10108,
+   "config_id": 1131004,
+   "name": "说书人柳忘机",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    232.83,
+    1.839,
+    271.84
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10109,
+   "config_id": 1131005,
+   "name": "船老大",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    200.12,
+    1.839,
+    259.75
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10110,
+   "config_id": 1160085,
+   "name": "仓库车",
+   "map_id": 101,
+   "map_name": "清河村",
+   "position": [
+    224.3,
+    1.878,
+    238.44
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10801,
+   "config_id": 1160062,
+   "name": "万卷书童",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    493.69,
+    7.279,
+    419.62
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10802,
+   "config_id": 1160052,
+   "name": "万卷书商",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    493.845,
+    7.279,
+    423.288
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10803,
+   "config_id": 1160032,
+   "name": "刘炉匠·修理/强化",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    540.112,
+    7.279,
+    414.666
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10804,
+   "config_id": 1150012,
+   "name": "帮会督统使",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    555.6,
+    7.279,
+    397.95
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10805,
+   "config_id": 1110591,
+   "name": "驻地传送使",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    549.47,
+    7.279,
+    400.81
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10806,
+   "config_id": 1110554,
+   "name": "韩府家丁",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    576.053,
+    7.199,
+    373.247
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10807,
+   "config_id": 1110562,
+   "name": "算命先生",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    460.76,
+    7.199,
+    360.82
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10808,
+   "config_id": 1110192,
+   "name": "船夫张三",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    569.8,
+    7.199,
+    421.39
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10809,
+   "config_id": 1110471,
+   "name": "曲林",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    450.328,
+    7.199,
+    421.971
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10810,
+   "config_id": 1110566,
+   "name": "何总管",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    564.6,
+    7.199,
+    347.73
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10811,
+   "config_id": 1160012,
+   "name": "张铁匠·装备/镶嵌",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    534.57,
+    7.279,
+    407.68
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10812,
+   "config_id": 1151032,
+   "name": "门票商人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    489.1,
+    7.279,
+    400.32
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10813,
+   "config_id": 1151022,
+   "name": "通宝杂货商",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    490.57,
+    7.279,
+    393.49
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10814,
+   "config_id": 1150092,
+   "name": "灵兽商人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    500.357,
+    7.279,
+    435.001
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10815,
+   "config_id": 1160022,
+   "name": "铭剑·分解/重铸",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    536.18,
+    7.279,
+    413.16
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10816,
+   "config_id": 1150042,
+   "name": "交易行掌柜",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    494.44,
+    7.279,
+    384.1
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10817,
+   "config_id": 1150032,
+   "name": "钱掌柜",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    518.022,
+    7.279,
+    378.359
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10818,
+   "config_id": 1160072,
+   "name": "杂货赵",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    523.01,
+    7.279,
+    426.63
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10819,
+   "config_id": 1160082,
+   "name": "曹司库",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    533.43,
+    7.279,
+    397.806
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10820,
+   "config_id": 1160085,
+   "name": "仓库车",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    534.705,
+    7.279,
+    400.672
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10821,
+   "config_id": 1160042,
+   "name": "苏景天·丹药",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    527.19,
+    7.279,
+    382.513
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10823,
+   "config_id": 1110231,
+   "name": "贾鸿飞",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    452.534,
+    7.279,
+    399.226
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10824,
+   "config_id": 1160102,
+   "name": "城卫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    514.019,
+    7.279,
+    330.651
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10825,
+   "config_id": 1160102,
+   "name": "城卫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    504.894,
+    7.279,
+    330.955
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10826,
+   "config_id": 1160112,
+   "name": "城卫统领",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    505.236,
+    7.279,
+    333.549
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10827,
+   "config_id": 1110151,
+   "name": "杜子腾",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    556.85,
+    7.279,
+    432.17
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10828,
+   "config_id": 1110567,
+   "name": "少女",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    470.23,
+    7.279,
+    365.415
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10829,
+   "config_id": 1110565,
+   "name": "老和尚",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    451.03,
+    7.279,
+    377.96
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10830,
+   "config_id": 1110563,
+   "name": "小乞丐",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    456.273,
+    7.279,
+    388.645
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10831,
+   "config_id": 1132203,
+   "name": "巡城卫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    548.22,
+    7.49,
+    436.09
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10832,
+   "config_id": 1110557,
+   "name": "赵发财",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    537.35,
+    7.279,
+    361.5
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10833,
+   "config_id": 1110552,
+   "name": "高老丈",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    465.33,
+    8.89,
+    430.47
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10834,
+   "config_id": 1132202,
+   "name": "卦极道人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    516.318,
+    7.279,
+    456.143
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10835,
+   "config_id": 1110544,
+   "name": "青黛",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    492.656,
+    7.279,
+    459.312
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10836,
+   "config_id": 1110542,
+   "name": "店小二",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    554.849,
+    7.279,
+    430.94
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10837,
+   "config_id": 1110541,
+   "name": "武馆弟子",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    469.756,
+    7.279,
+    413.344
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10838,
+   "config_id": 1110504,
+   "name": "千年古墓入口",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    561.98,
+    7.182,
+    375.65
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10839,
+   "config_id": 1110498,
+   "name": "功德碑",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    438.18,
+    7.279,
+    382.95
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10840,
+   "config_id": 1210011,
+   "name": "八哥",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    512.545,
+    7.279,
+    457.672
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10841,
+   "config_id": 1130151,
+   "name": "包大娘",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    578.046,
+    7.279,
+    402.634
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10842,
+   "config_id": 1130111,
+   "name": "许明月",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    474.84,
+    7.279,
+    441.55
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10843,
+   "config_id": 1130101,
+   "name": "九九",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    520.559,
+    7.279,
+    459.656
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10844,
+   "config_id": 1130091,
+   "name": "聂文汐",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    502.595,
+    7.279,
+    457.163
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10845,
+   "config_id": 1110461,
+   "name": "摊贩",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    569.883,
+    7.279,
+    395.202
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10846,
+   "config_id": 1110361,
+   "name": "赵子潭",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    446.6,
+    7.279,
+    415.13
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10847,
+   "config_id": 1110391,
+   "name": "衙役",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    555.85,
+    7.279,
+    375.36
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10848,
+   "config_id": 1110351,
+   "name": "等树和尚",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    487.13,
+    7.279,
+    442.63
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10849,
+   "config_id": 1110341,
+   "name": "等光和尚",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    489.03,
+    7.279,
+    441.74
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10850,
+   "config_id": 1110331,
+   "name": "戒嗔大师",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    474.86,
+    7.279,
+    455.51
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10853,
+   "config_id": 1110321,
+   "name": "何鑫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    461.28,
+    7.279,
+    400.92
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10854,
+   "config_id": 1110311,
+   "name": "陈逸飞",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    441.39,
+    7.199,
+    379.56
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10855,
+   "config_id": 1110281,
+   "name": "冯玉澄",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    481.668,
+    7.279,
+    344.724
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10856,
+   "config_id": 1110271,
+   "name": "孔老先生",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    514.016,
+    7.279,
+    344.113
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10857,
+   "config_id": 1110232,
+   "name": "大力",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    504.769,
+    7.279,
+    344.113
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10858,
+   "config_id": 1110544,
+   "name": "青黛",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    492.75,
+    7.279,
+    331.452
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10859,
+   "config_id": 1110161,
+   "name": "赵旭",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    477.25,
+    7.279,
+    425.47
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10861,
+   "config_id": 1110574,
+   "name": "卫兵",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    555.605,
+    7.354,
+    442.001
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10862,
+   "config_id": 1110575,
+   "name": "守正",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    559.73,
+    7.354,
+    438.0
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10863,
+   "config_id": 1150061,
+   "name": "镇魔禅师·装备材料",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    477.02,
+    7.279,
+    326.55
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10864,
+   "config_id": 1150062,
+   "name": "爬塔冲榜",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    479.55,
+    7.279,
+    324.27
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10866,
+   "config_id": 1110576,
+   "name": "衙役",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    556.75,
+    7.507,
+    344.12
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10867,
+   "config_id": 1151012,
+   "name": "无双城城管",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    532.92,
+    7.362,
+    403.31
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10868,
+   "config_id": 1160132,
+   "name": "点券积分兑换",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    505.12,
+    7.279,
+    379.38
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10869,
+   "config_id": 1160142,
+   "name": "箱和·装备兑换",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    528.36,
+    7.279,
+    418.85
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10871,
+   "config_id": 1160182,
+   "name": "鬼市商人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    489.589,
+    7.208,
+    405.394
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10872,
+   "config_id": 1160192,
+   "name": "赛华佗",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    529.502,
+    7.279,
+    384.549
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10873,
+   "config_id": 1110569,
+   "name": "书生",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    578.365,
+    7.199,
+    382.658
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10875,
+   "config_id": 1151021,
+   "name": "通宝(绑)杂货商",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    489.59,
+    7.199,
+    396.92
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10876,
+   "config_id": 1160131,
+   "name": "宝和·宝石兑换",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    526.09,
+    7.279,
+    420.34
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10883,
+   "config_id": 1132204,
+   "name": "镇魔卫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    481.434,
+    7.279,
+    326.805
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10891,
+   "config_id": 1160261,
+   "name": "红包商人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    512.683,
+    7.362,
+    405.719
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10894,
+   "config_id": 1110503,
+   "name": "神秘洞穴入口",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    568.42,
+    7.199,
+    428.85
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10895,
+   "config_id": 1110201,
+   "name": "丁志敏",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    574.252,
+    7.199,
+    374.445
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10896,
+   "config_id": 1110421,
+   "name": "老村长",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    537.14,
+    7.199,
+    454.998
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10897,
+   "config_id": 1110071,
+   "name": "农夫",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    547.314,
+    7.199,
+    452.505
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10898,
+   "config_id": 1110161,
+   "name": "赵旭",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    543.459,
+    7.199,
+    372.993
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10899,
+   "config_id": 1110362,
+   "name": "赵大",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    548.46,
+    7.199,
+    416.62
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10900,
+   "config_id": 1160202,
+   "name": "军需官",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    509.93,
+    7.362,
+    406.175
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10901,
+   "config_id": 1160271,
+   "name": "奇遇秘宝官",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    509.994,
+    7.362,
+    406.341
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10902,
+   "config_id": 1160291,
+   "name": "霓裳仙子",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    506.906,
+    7.279,
+    424.607
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10903,
+   "config_id": 1160281,
+   "name": "真武道人",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    528.48,
+    7.279,
+    425.559
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10905,
+   "config_id": 1160301,
+   "name": "巅峰尊者",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    526.685,
+    7.279,
+    427.373
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 10909,
+   "config_id": 1160321,
+   "name": "战令使者",
+   "map_id": 108,
+   "map_name": "无双城",
+   "position": [
+    502.704,
+    7.348,
+    380.005
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 12401,
+   "config_id": 1160091,
+   "name": "馆主",
+   "map_id": 124,
+   "map_name": "地图124",
+   "position": [
+    17.65,
+    1.481,
+    7.38
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 12701,
+   "config_id": 1160091,
+   "name": "馆主",
+   "map_id": 127,
+   "map_name": "地图127",
+   "position": [
+    17.65,
+    1.481,
+    7.38
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13101,
+   "config_id": 1131101,
+   "name": "老船夫",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    366.06,
+    0.025,
+    181.71
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13102,
+   "config_id": 1131102,
+   "name": "老里正",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    376.69,
+    0.0,
+    224.41
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13103,
+   "config_id": 1131103,
+   "name": "云游道人",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    391.31,
+    0.0,
+    370.86
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13104,
+   "config_id": 1131104,
+   "name": "阿牛",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    281.132,
+    0.0,
+    312.852
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13105,
+   "config_id": 1131106,
+   "name": "谢大爷",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    325.22,
+    0.0,
+    279.71
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13106,
+   "config_id": 1131105,
+   "name": "小六子",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    239.208,
+    2.874,
+    278.797
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13107,
+   "config_id": 1131107,
+   "name": "赵镖头",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    287.46,
+    0.0,
+    336.92
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13108,
+   "config_id": 1131111,
+   "name": "马车",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    291.61,
+    0.0,
+    337.64
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13109,
+   "config_id": 1131110,
+   "name": "驮马",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    292.87,
+    0.0,
+    334.57
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13110,
+   "config_id": 1131108,
+   "name": "江湖客",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    196.53,
+    0.0,
+    345.74
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 13111,
+   "config_id": 1131109,
+   "name": "林总捕头",
+   "map_id": 131,
+   "map_name": "清河湾",
+   "position": [
+    183.498,
+    0.0,
+    324.236
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15101,
+   "config_id": 1132001,
+   "name": "赵二虎",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    306.343,
+    19.265,
+    286.483
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15102,
+   "config_id": 1132002,
+   "name": "李教头",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    303.619,
+    25.91,
+    423.611
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15103,
+   "config_id": 1132003,
+   "name": "谢长风",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    141.9,
+    34.014,
+    471.421
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15104,
+   "config_id": 1131201,
+   "name": "张大海",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    169.766,
+    23.587,
+    397.948
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15105,
+   "config_id": 1131202,
+   "name": "孙货郎",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    190.9,
+    19.448,
+    362.4
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15106,
+   "config_id": 1131203,
+   "name": "风行灭",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    383.66,
+    19.258,
+    522.88
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15107,
+   "config_id": 1131204,
+   "name": "楚靖远",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    164.423,
+    27.837,
+    535.267
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15108,
+   "config_id": 1131205,
+   "name": "张杏儿",
+   "map_id": 151,
+   "map_name": "落霞山",
+   "position": [
+    275.87,
+    19.258,
+    357.28
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15201,
+   "config_id": 1132011,
+   "name": "谢二娘",
+   "map_id": 152,
+   "map_name": "地图152",
+   "position": [
+    534.21,
+    7.124,
+    273.998
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15202,
+   "config_id": 1132012,
+   "name": "贾元霸",
+   "map_id": 152,
+   "map_name": "地图152",
+   "position": [
+    309.086,
+    7.204,
+    266.94
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 15203,
+   "config_id": 1132013,
+   "name": "巴图",
+   "map_id": 152,
+   "map_name": "地图152",
+   "position": [
+    499.158,
+    1.198,
+    408.859
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 16101,
+   "config_id": 1160151,
+   "name": "霜狼石",
+   "map_id": 161,
+   "map_name": "地图161",
+   "position": [
+    208.103,
+    0.834,
+    199.684
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171102,
+   "config_id": 1120011,
+   "name": "驻地返回使",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    161.46,
+    0.36,
+    190.76
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171103,
+   "config_id": 1120041,
+   "name": "帮会捐献管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    201.6,
+    2.573,
+    176.3
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171104,
+   "config_id": 1120051,
+   "name": "帮会修炼管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    124.47,
+    2.681,
+    134.22
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171105,
+   "config_id": 1120061,
+   "name": "帮会等级管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    161.826,
+    9.352,
+    117.504
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171106,
+   "config_id": 1120071,
+   "name": "领地争夺管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    197.77,
+    2.605,
+    143.84
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171107,
+   "config_id": 1120021,
+   "name": "帮会商店管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    121.38,
+    2.545,
+    171.37
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 171108,
+   "config_id": 1120032,
+   "name": "五人秘境管理员",
+   "map_id": 1711,
+   "map_name": "帮会驻地",
+   "position": [
+    149.04,
+    7.665,
+    124.81
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 190101,
+   "config_id": 1122011,
+   "name": "休息室管理员",
+   "map_id": 1901,
+   "map_name": "地图1901",
+   "position": [
+    38.63,
+    0.01,
+    41.264
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 19101,
+   "config_id": 1131702,
+   "name": "采石矶路引",
+   "map_id": 191,
+   "map_name": "地图191",
+   "position": [
+    264.763,
+    1.618,
+    451.245
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 191101,
+   "config_id": 1122021,
+   "name": "军需官",
+   "map_id": 1911,
+   "map_name": "军需驻地",
+   "position": [
+    111.99,
+    -4.1,
+    316.68
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 191102,
+   "config_id": 1122031,
+   "name": "军需官",
+   "map_id": 1911,
+   "map_name": "军需驻地",
+   "position": [
+    302.48,
+    -3.01,
+    100.17
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192101,
+   "config_id": 1124011,
+   "name": "军需官",
+   "map_id": 1921,
+   "map_name": "军需驻地",
+   "position": [
+    447.115,
+    51.471,
+    417.534
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192102,
+   "config_id": 1124021,
+   "name": "军需官",
+   "map_id": 1921,
+   "map_name": "军需驻地",
+   "position": [
+    491.66,
+    51.57,
+    409.77
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192201,
+   "config_id": 1124012,
+   "name": "军需官",
+   "map_id": 1922,
+   "map_name": "军需驻地",
+   "position": [
+    447.115,
+    51.471,
+    417.534
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192202,
+   "config_id": 1124022,
+   "name": "军需官",
+   "map_id": 1922,
+   "map_name": "军需驻地",
+   "position": [
+    491.66,
+    51.57,
+    409.77
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192301,
+   "config_id": 1124013,
+   "name": "军需官",
+   "map_id": 1923,
+   "map_name": "军需驻地",
+   "position": [
+    447.115,
+    51.471,
+    417.534
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192302,
+   "config_id": 1124023,
+   "name": "军需官",
+   "map_id": 1923,
+   "map_name": "军需驻地",
+   "position": [
+    491.66,
+    51.57,
+    409.77
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192401,
+   "config_id": 1124014,
+   "name": "军需官",
+   "map_id": 1924,
+   "map_name": "军需驻地",
+   "position": [
+    447.115,
+    51.471,
+    417.534
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 192402,
+   "config_id": 1124024,
+   "name": "军需官",
+   "map_id": 1924,
+   "map_name": "军需驻地",
+   "position": [
+    491.66,
+    51.57,
+    409.77
+   ],
+   "coordinate_frame": "local"
+  },
+  {
+   "point_id": 510101,
+   "config_id": 1160171,
+   "name": "五行阴阳使",
+   "map_id": 5101,
+   "map_name": "地图5101",
+   "position": [
+    193.21,
+    114.132,
+    124.426
+   ],
+   "coordinate_frame": "local"
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "source": "客户端 MapConfigData；Single、LvDong 与特殊活动副本",
+  "dungeons": [
+    {"map_id":1121,"name":"梧竹幽居","scene":"LvDong1121","resource":"Fuben_Lvdong2"},
+    {"map_id":1111,"name":"荒山熊窟","scene":"LvDong1111","resource":"Fuben_hsxk"},
+    {"map_id":1131,"name":"神秘古墓","scene":"LvDong1131","resource":"C13_chuzhou"},
+    {"map_id":1141,"name":"烈焰山","scene":"LvDong1141","resource":"Fuben_suijifuben02"},
+    {"map_id":1151,"name":"还施秘穴","scene":"LvDong1151","resource":"Fuben_suijishuben"},
+    {"map_id":1161,"name":"凌霄墟","scene":"LvDong1161","resource":"lingxiaoxu_04_chuzhou"},
+    {"map_id":1011,"name":"剑影草堂","scene":"Single1011","resource":"C06"},
+    {"map_id":2201,"name":"真武殿•单人","scene":"Single2201","resource":"Fuben_suijifuben03"},
+    {"map_id":3011,"map_ids":[3011,3012,3013,3014,3015],"name":"血色巢穴•混战","scene":"CrazyFight","resource":"C02_3","rush_entry":true},
+    {"map_id":1631,"name":"奇遇宝藏","scene":"RandomActivity1","resource":"Fuben_suijifuben04","include_unclassified_points":true}
+  ]
+}

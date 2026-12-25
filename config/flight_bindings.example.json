@@ -1,0 +1,16 @@
+{
+  "verified": false,
+  "pid": null,
+  "module_base": null,
+  "game_assembly_base": null,
+  "bridge_build_id": null,
+  "position": null,
+  "velocity": null,
+  "acceleration": null,
+  "speed": null,
+  "camera_height": null,
+  "camera_fov": null,
+  "view_distance": null,
+  "map_transition": null,
+  "note": "示例模板。实际绑定由当前进程验证后生成，仅存本机。"
+}
