@@ -52,6 +52,7 @@ from app.ui.dungeon_panel import DungeonPanelMixin
 from app.ui.mining_panel import MiningPanelMixin
 from tools.custom_flight_points import delete_flight_point, iter_flight_points
 from tools.daily_tasks import TASKS, GUILD_TYPES, load_settings as load_daily_settings, save_settings as save_daily_settings
+from tools.item_quality import QUALITY_NAMES
 from tools.line_switch import DEFAULT_LINE_MAX
 from common.paths import local_root
 
