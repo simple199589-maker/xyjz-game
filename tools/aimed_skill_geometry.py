@@ -11,8 +11,37 @@ from tools.elite_guard import has_horizontal
 
 FAN_LIANG_FAN = 521162
 FAN_LIANG_RECT = 521163
+FAN_LIANG_BOMB = 521164
 AIMED_SKILLS = {FAN_LIANG_FAN, FAN_LIANG_RECT}
 FAN_ORIGIN_ADVANCE = 3.0
+FAN_LIANG_LEGACY_SKILLS = {"fan": FAN_LIANG_FAN, "rect": FAN_LIANG_RECT, "bomb": FAN_LIANG_BOMB}
+_FAN_LIANG_MARKERS = (("fan", "扇形"), ("rect", "矩形"), ("bomb", "炸弹"))
+
+
+def resolve_fan_liang_skills(catalog: Any) -> dict[str, int]:
+    """按技能表描述定位范亮极的各招编号，游戏改号后无需硬编码。
+
+    返回 ``fan/rect/bomb``；技能表里找不到范亮极时沿用旧编号，保持
+    旧版配置表和离线合成目录可用。
+    """
+    found: dict[str, int] = {}
+    skills = getattr(catalog, "skills", None)
+    if isinstance(skills, dict):
+        for raw_id, skill in sorted(skills.items()):
+            try:
+                skill_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            text = f"{getattr(skill, 'name', '') or ''}{getattr(skill, 'description', '') or ''}"
+            if "范亮极" not in text:
+                continue
+            for key, marker in _FAN_LIANG_MARKERS:
+                if key not in found and marker in text:
+                    found[key] = skill_id
+    if not found:
+        return dict(FAN_LIANG_LEGACY_SKILLS)
+    return {key: found.get(key, -1) for key in ("fan", "rect", "bomb")}
+
 
 
 def world_point(value: Any) -> tuple[float, float, float] | None:
@@ -151,7 +180,7 @@ def refine_cast(zone: dict, cast: dict, origin: Any, facing: Any, player: Any) -
                     player_center=None, targeted=False, axis=None,
                     cast_aim_player=world_point(player), cast_model_axis=facing,
                     cast_origin_source="BOSS 模型施法位置" if origin else "BOSS 单位坐标（兜底）")
-        if zone["skill_id"] == FAN_LIANG_FAN and origin is None:
+        if zone.get("shape") == "fan" and origin is None:
             zone["fan_forward_uncertainty"] = FAN_ORIGIN_ADVANCE
     aim = axis_toward(zone.get("center"), zone.get("cast_aim_player"))
     facing = zone.get("cast_model_axis")
@@ -166,7 +195,7 @@ def refine_cast(zone: dict, cast: dict, origin: Any, facing: Any, player: Any) -
         zone["aim_axis_source"] = "技能消息"
     elif axis and not zone.get("aim_axis_source"):
         zone["aim_axis_source"] = "模型朝向" if facing else "施法初始朝向（估计）"
-    if zone["skill_id"] == FAN_LIANG_FAN and axis:
+    if zone.get("shape") == "fan" and axis:
         angle = float(zone.get("width") or 0)
         if 0 < angle <= 180:
             # These recorded Fan Liangji casts use the table's opening angle.

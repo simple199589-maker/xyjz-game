@@ -578,7 +578,7 @@ def elite_config_ids() -> set[int]:
 
     数据源 ``runtime/reports/version_*/UnitConfigData.bytes``，只读一次并缓存。
     """
-    from common.paths import REPORT_DIR
+    from common.paths import REPORT_DIR, resolve_report_config
 
     raw_dir = REPORT_DIR
     key = str(raw_dir)
@@ -588,11 +588,11 @@ def elite_config_ids() -> set[int]:
     import tools.collection_points as points
 
     ids: set[int] = set()
-    candidates = sorted(path for path in raw_dir.glob("version_*") if path.is_dir())
-    for directory in reversed(candidates):
-        table = directory / "UnitConfigData.bytes"
-        if not table.is_file():
-            continue
+    try:
+        table = resolve_report_config(raw_dir, ("UnitConfigData.bytes",)) / "UnitConfigData.bytes"
+    except FileNotFoundError:
+        table = None
+    if table is not None:
         try:
             for entry in points._entries(table.read_bytes()):
                 record_id = None
@@ -607,8 +607,7 @@ def elite_config_ids() -> set[int]:
                 if "精英" in editor and "召唤挂机怪" not in editor:
                     ids.add(int(record_id))
         except Exception:  # noqa: BLE001
-            continue
-        break
+            pass
     _ELITE_CONFIG_CACHE[key] = ids
     return ids
 

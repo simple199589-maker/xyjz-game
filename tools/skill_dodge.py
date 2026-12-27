@@ -243,6 +243,11 @@ class SkillDodge:
         path_move: Callable[..., Any] | None = None,
     ) -> None:
         self.catalog = catalog
+        self._fan_liang_skills = aimed.resolve_fan_liang_skills(catalog)
+        self._aimed_skills = {
+            skill_id for key in ("fan", "rect")
+            if (skill_id := int(self._fan_liang_skills.get(key) or 0)) > 0
+        }
         self._teleport_escape = teleport_escape
         self._path_move = path_move
         self._log = log or (lambda _message: None)
@@ -881,7 +886,7 @@ class SkillDodge:
         # 特效出现后「读条范围」就过时了：同技能的读条圈一律合并掉，
         # 否则两套圈心一条说已走出、一条说还在里面，角色会一直往前跑。
         matched_aimed_cast = None
-        if self._teleport_escape is None and skill_id in aimed.AIMED_SKILLS and source_address:
+        if self._teleport_escape is None and skill_id in self._aimed_skills and source_address:
             matched_aimed_cast = next((z for z in self._zones.values()
                                        if z.get("cast_zone") and z.get("skill_id") == skill_id
                                        and z.get("source_address") == source_address
@@ -950,7 +955,7 @@ class SkillDodge:
             "generic": generic,
             "recognition_source": "特效",
         }
-        if self._teleport_escape is None and skill_id in aimed.AIMED_SKILLS:
+        if self._teleport_escape is None and skill_id in self._aimed_skills:
             aimed.inherit_effect(self._zones[address], matched_aimed_cast, source_position)
         self.active = True
         try:
@@ -1278,7 +1283,7 @@ class SkillDodge:
             ),
         }
         zone = self._zones[key]
-        if self._teleport_escape is None and skill_id in aimed.AIMED_SKILLS:
+        if self._teleport_escape is None and skill_id in self._aimed_skills:
             origin, facing = self._caster_pose_reader.read(pm, self._bridge, source_address, source_position, now)
             aimed.refine_cast(zone, cast, origin, facing, player)
         self.active = True

@@ -303,7 +303,7 @@ class FarmDodge(SkillDodge):
                         zone['radius'] = float(zone['radius']) + 2.5
                     zone.update(center=anchor, source_position=anchor, player_center=None,
                                 targeted=False, boss_anchored=True, retain_outside=True)
-            elif shape in ('rect', 'fan') or skill_id in aimed.AIMED_SKILLS:
+            elif shape in ('rect', 'fan') or skill_id in self._aimed_skills:
                 origin, facing = self._caster_pose_reader.read(pm, self._bridge, source_address, source_position, now)
                 previous_axis, previous_source = existing.get(key, (None, ''))
                 self._farm_direction(zone, cast, origin, facing, source_position, previous_axis, previous_source)

@@ -199,7 +199,8 @@ class DungeonCaptureRecorder:
             frames.append((2.2, "after_2200ms"))
         # 范亮极的三招读条长度不同，择预计命中前一帧核对红区和真身。
         hit_delays = [float(z.get("hit_at") or now) - now for z in zones
-                      if z.get("skill_id") in (521162, 521163, 521164)]
+                      if z.get("skill_id") in (521162, 521163, 521164, 513132, 513133, 513134)
+                      or "范亮极" in str(z.get("label") or "")]
         if hit_delays and 1.3 <= min(hit_delays) <= 5.0:
             frames.append((min(hit_delays) - 0.15, "before_expected_hit"))
         for delay, name in frames:

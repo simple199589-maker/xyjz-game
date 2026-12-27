@@ -5,9 +5,12 @@ import math
 import time
 from typing import Any
 
-from tools.aimed_skill_geometry import swept_fan_contains, world_point
+from app.core.farm_roll import FarmRoll
+from tools.dodge_routes import Escape, distance_to_leg, read_route
+from tools.aimed_skill_geometry import resolve_fan_liang_skills, swept_fan_contains, world_point
 from tools.skill_dodge import (
-    BOSS_LARGE_CIRCLES, IGNORE_DODGE_SKILLS as SHARED_IGNORE_DODGE_SKILLS, INSIDE_TOLERANCE, MARGIN, SkillDodge, has_horizontal,
+    ArenaWalk, BOSS_LARGE_CIRCLES, EXIT_MARGIN, IGNORE_DODGE_SKILLS as SHARED_IGNORE_DODGE_SKILLS,
+    INSIDE_TOLERANCE, MARGIN, OBSTACLE_CHECK_SECONDS, OBSTACLE_PROGRESS, SkillDodge, has_horizontal,
 )
 
 
@@ -26,6 +29,9 @@ class DungeonDodge(SkillDodge):
     WALK_BRAKE_ALLOWANCE = 0.5
     # 预设点只是同等出口的偏好；炸弹后尽量留出应对下一招的距离。
     POINT_EXIT_EXTRA = 0.15
+    GUMU_MAP = 1131
+    GUMU_RETURN_THRESHOLD = 5.0
+    GUMU_RETURN_STEP = 3.0
     BOMB_CASTER_SPACING = 5.5
     BOMB_LANDING_MARGIN = 0.15
     # 范亮极的单位坐标在两次走近玩家后仍停在台阶上。模型读不到时，
@@ -33,6 +39,9 @@ class DungeonDodge(SkillDodge):
     FAN_LIANG_UNKNOWN_ORIGIN_ADVANCE = 3.0
     # 单位坐标和朝向都是估计值时，扇形边缘需要额外留出误差。
     FAN_LIANG_FAN_FALLBACK_MARGIN = 0.6
+    # 16:44:35 距顶点 4.08m、偏轴 33.5° 仍掉血 16161。表中 45° 的
+    # 含义未完全确认；古墓规划暂按每侧 45° 防守，保留原始角度供复盘。
+    FAN_LIANG_GUARD_HALF_ANGLE = math.radians(45.0)
     # 仅有单位坐标时，施法方向和模型位置可能滞后；两侧各预留经验余量。
     FAN_LIANG_RECT_SIDE_UNCERTAINTY = 0.8
     # 正常从 UTransformComponent 冻结 BOSS 施法位置：6m 技能半径，
@@ -71,20 +80,173 @@ class DungeonDodge(SkillDodge):
     def __init__(self, catalog: Any, run: Any, host: Any) -> None:
         self.run = run
         self.host = host
+        # 游戏改号（52116x → 51313x）后按技能表描述定位范亮极，不再写死编号。
+        cls = type(self)
+        resolved = resolve_fan_liang_skills(catalog)
+        self.FAN_LIANG_FAN = int(resolved.get("fan") or 0)
+        self.FAN_LIANG_RECT = int(resolved.get("rect") or 0)
+        self.FAN_LIANG_BOMB = int(resolved.get("bomb") or 0)
+        self.FAN_LIANG_AIMED_SKILLS = {self.FAN_LIANG_FAN, self.FAN_LIANG_RECT}
+        self.FAN_LIANG_SKILLS = self.FAN_LIANG_AIMED_SKILLS | {self.FAN_LIANG_BOMB}
+        self.BOSS_ANCHORED_SKILLS = {512132, 690122, self.FAN_LIANG_RECT} | BOSS_LARGE_CIRCLES
+        self.BOMB_SKILLS = {512133, 690123, self.FAN_LIANG_BOMB}
+        categories = dict(cls.SKILL_CATEGORIES)
+        for legacy in (cls.FAN_LIANG_FAN, cls.FAN_LIANG_RECT, cls.FAN_LIANG_BOMB):
+            categories.pop(legacy, None)
+        for skill_id, label in (
+            (self.FAN_LIANG_FAN, "Boss来源扇形"),
+            (self.FAN_LIANG_RECT, "Boss来源矩形"),
+            (self.FAN_LIANG_BOMB, "玩家脚下炸弹圆圈"),
+        ):
+            if skill_id > 0:
+                categories[skill_id] = label
+        self.SKILL_CATEGORIES = categories
+        self._roll = FarmRoll(self)
         super().__init__(catalog, lambda message: host._log("副本躲避", message),
                          path_move=self._path_move_hook)
 
+    def reset(self) -> None:
+        super().reset()
+        self._roll.reset()
+        self._return_window: tuple[float, float] | None = None
+        self._return_leg: tuple[float, float, tuple] | None = None
+
+    def _dodge(self, pm: Any, bridge: Any, player: Any, now: float,
+               scene_address: int = 0, hero: int = 0) -> dict:
+        pending = self._roll.pending
+        if not self.read_only and pending and self._roll.observe(pm, scene_address, hero, player, now):
+            return {"handled": True, "reason": "roll_pending", "skill_id": self.FAN_LIANG_FAN}
+        # 新预警即使暂未覆盖脚下，也不能让上一段回点把人带进去。
+        if not self.read_only and self._return_leg and self._zones:
+            self._stop_return(scene_address)
+        owner = self._walk_owner
+        result = super()._dodge(pm, bridge, player, now, scene_address, hero)
+        if result.get("handled"):
+            self._return_window = None
+            return result
+        self._roll.aim = None
+        if (not self.read_only and getattr(self.host, "_map_id", None) == self.GUMU_MAP
+                and getattr(self.run, "active", False) and getattr(self.run, "stage", None) == "clearing"
+                and self.run.boss_fight and scene_address and hero and self._manager):
+            current = getattr(self.host, "_position", None) or player
+            if (owner and owner.get("skill_id") in self.FAN_LIANG_SKILLS
+                    and (owner.get("first_progress_logged") or (pending and pending.get("confirmed"))
+                         or (owner.get("walk_from") and self.distance(current, owner["walk_from"]) > 0.4))):
+                # 警示特效可能提前回收，至少等到预计命中后再考虑向内走。
+                ready = max(now, float(owner.get("hit_at") or now) + 0.3)
+                self._return_window = (ready, now + 2.5)
+            if (self._return_window or self._return_leg) and self._return_to_point(
+                    pm, bridge, current, now, scene_address, hero):
+                return {"handled": True, "reason": "gumu_return"}
+        else:
+            self._return_window = self._return_leg = None
+        return result
+
+    def _stop_return(self, scene: int) -> None:
+        self._return_leg = None
+        self.host._stop_dungeon_travel(scene)
+
+    def _return_to_point(self, pm: Any, bridge: Any, player: Any, now: float,
+                         scene: int, hero: int) -> bool:
+        """古墓仅在一次真实躲避后往预设点收一步；等待期间照常攻击。"""
+        from tools.live_pathing import find_path, move_command_accepted
+        if not self.run.bosses.intersection(self._boss_configs.values()):
+            self._return_window = None
+            if self._return_leg:
+                self._stop_return(scene)
+            return False
+        if self._return_leg:
+            started, length, target = self._return_leg
+            left = self.distance(player, target)
+            if left <= 0.6 or now - started >= 1.25 or (now - started >= 0.5 and left >= length - 0.2):
+                self._stop_return(scene)
+                return False
+            return True
+        ready, until = self._return_window
+        if now > until:
+            self._return_window = None
+            return False
+        if self._zones or now < ready:
+            return False
+        self._return_window = None
+        anchor = world_point(self.run.point.get("position"))
+        if not anchor or self.distance(player, anchor) <= self.GUMU_RETURN_THRESHOLD:
+            return False
+        if self.host._dungeon_nav_blocked():
+            return False
+        gap = self.distance(player, anchor)
+        length = min(self.GUMU_RETURN_STEP, gap - 3.5)
+        start = (player[0], player[2])
+        goal = tuple(player[i] + (anchor[i] - player[i]) * length / gap for i in (0, 2))
+        target = (goal[0], player[1], goal[1])
+        try:
+            data = find_path(pm, bridge, scene, hero, start, goal, timeout=0.12)
+            route = read_route(data, start, goal)
+            if (not route or math.dist(route[-1], goal) > 0.3
+                    or any(distance_to_leg(pt, start, goal) > 0.25 for pt in route)):
+                self._log("古墓回点需要绕障，留在安全位置攻击")
+                return False
+            with self.move_lock:
+                if not self.run.active or self._zones or not self._actions_allowed():
+                    return False
+                bridge.pause_auto_attack(scene_address=scene)
+                response = bridge.hero_start_move_by_point(manager_address=self._manager, target=target)
+            if not move_command_accepted(response):
+                return False
+        except Exception as exc:
+            self._log(f"古墓回点未确认，继续攻击：{exc}")
+            return False
+        self._return_leg = (now, length, target)
+        self.host._dungeon_nav_touch()
+        self._log(f"古墓出险后向预设点回走 {length:.2f}m，距点 {gap:.2f}→{gap-length:.2f}m")
+        return True
+
+    def _update_walk(self, pm: Any, bridge: Any, zone: dict, target: Any, player: Any,
+                     now: float, scene_address: int, hero: int, distance: float | None) -> None:
+        # 只有单个已定向的古墓扇形使用翻滚后备。重叠预警仍交给联合寻路。
+        if (zone.get("skill_id") == self.FAN_LIANG_FAN and self._verified_fan(zone)
+                and len(self._zones) == 1 and target and self._manager and self._scene and self._hero
+                and not self.read_only and not zone.get("arena_planned") and getattr(self.run, "active", False)):
+            start, end = (player[0], player[2]), (target[0], target[2])
+            length = math.dist(start, end)
+            deadline = float(zone["hit_at"])
+            # 只剩收步距离时不为补一小步翻滚 5m。未起步还要算上停攻、转向的时间。
+            speed = float(getattr(self.host, "_speed", None) or 0)
+            reserve = 0.25 if zone.get("first_progress_logged") else 0.55
+            remaining = deadline - now
+            if (length > 1.5 and remaining > 0
+                    and (not speed or remaining <= length / speed + reserve or zone.get("walk_stall"))
+                    and not self.host._dungeon_nav_blocked()):
+                plan = ArenaWalk(Escape((start, end), length, 0), start, now)
+                covering = [(deadline, next(iter(self._zones)), zone, target, distance, length)]
+                reason = "预计步行来不及退出扇形" if speed > 0 and remaining <= length / speed + reserve else None
+                # 每次以当前选中的出口重新校验，禁止沿用换向前的落点。
+                self._roll.aim = None
+                if self._roll.try_roll(pm, bridge, self._manager, player, covering, plan, now,
+                                       urgent_reason=reason):
+                    return
+        super()._update_walk(pm, bridge, zone, target, player, now, scene_address, hero, distance)
+
     def _path_move_hook(self, pm: Any, bridge: Any, before: Any, target_xz: Any,
                         scene_address: int, hero: int) -> Any:
+        # 已验过的短横移直接使用精确出口，不再跑第二次 A* 把终点吸附回框内。
+        goal = (self._walk_owner or {}).get("rect_leg")
+        if goal and len(self._zones) == 1 and math.dist(goal, target_xz) < 0.01 and self._manager:
+            if self.host._dungeon_nav_blocked():
+                return {"moved": False, "reason": "nav-blocked"}
+            target = (goal[0], before[1], goal[1])
+            response = bridge.hero_start_move_by_point(manager_address=self._manager, target=target)
+            self.host._dungeon_nav_touch()
+            return response
         return self.host._dungeon_dodge_step(
             pm, bridge, before, target_xz, scene_address, hero
         )
 
     @classmethod
-    def skill_category(cls, zone: dict[str, Any]) -> str:
+    def skill_category(cls, zone: dict[str, Any], categories: dict[int, str] | None = None) -> str:
         """返回日志和截图共用的可读技能类别。"""
         skill_id = int(zone.get("skill_id") or 0)
-        known = cls.SKILL_CATEGORIES.get(skill_id)
+        known = (categories if categories is not None else cls.SKILL_CATEGORIES).get(skill_id)
         if known:
             return known
         if zone.get("ground_bomb") or zone.get("targeted"):
@@ -98,9 +260,9 @@ class DungeonDodge(SkillDodge):
             return "圆形范围"
         return "未知范围"
 
-    @classmethod
-    def _with_skill_category(cls, zone: dict[str, Any]) -> dict[str, Any]:
-        zone["skill_category"] = cls.skill_category(zone)
+    def _with_skill_category(self, zone: dict[str, Any]) -> dict[str, Any]:
+        # 使用实例映射：改号后旧编号可能已属于其它 BOSS，不能再沿用旧类别。
+        zone["skill_category"] = self.skill_category(zone, self.SKILL_CATEGORIES)
         return zone
 
     def _log_skill_category(self, zone: dict[str, Any], *, source: str) -> None:
@@ -179,11 +341,19 @@ class DungeonDodge(SkillDodge):
             zone["targeted"] = False
             zone["player_center"] = None
             zone["center"] = source_position
-            zone["axis"] = None
             if skill_id == self.FAN_LIANG_RECT:
+                zone["stop_on_effect_gone"] = True
+                zone["axis"] = None
                 zone["rect_uncertain_axis"] = True
             elif cast is None:
                 zone["fan_forward_uncertainty"] = self.FAN_LIANG_UNKNOWN_ORIGIN_ADVANCE
+            else:
+                # 同一扇形：判定用 verified_fan_axis，出口候选用 axis。不能在
+                # 特效接管时只保留前者，否则会从侧移突然改成沿半径直走。
+                zone["axis"] = cast.get("verified_fan_axis")
+                zone["walk_issued"] = bool(cast.get("walk_issued"))
+                zone["hit_at"] = min(zone["hit_at"], cast["hit_at"])
+                zone["expires_at"] = zone["hit_at"] + 0.5
         if int(zone.get("skill_id") or 0) in self.BOSS_ANCHORED_SKILLS:
             zone["boss_anchored"] = True
             zone["targeted"] = False
@@ -225,7 +395,11 @@ class DungeonDodge(SkillDodge):
             self._log_skill_category(zone, source="特效")
             return
         if cast is not None:
-            if skill_id == self.LIMU_RECT_SKILL:
+            if skill_id == self.FAN_LIANG_RECT:
+                for key in ("rect_escape_side", "rect_leg", "rect_probe_done", "rect_progress"):
+                    if key in cast:
+                        zone[key] = cast[key]
+            if skill_id in (self.LIMU_RECT_SKILL, self.FAN_LIANG_RECT):
                 # 读条转特效前后仍是同一击，不能重启计时或丢失出圈余量。
                 zone["hit_at"] = min(zone["hit_at"], cast["hit_at"])
                 zone["expires_at"] = zone["hit_at"] + 0.5
@@ -428,12 +602,38 @@ class DungeonDodge(SkillDodge):
 
     _swept_fan_contains = staticmethod(swept_fan_contains)
 
+    def _verified_fan(self, zone: dict) -> tuple[float, float, float] | None:
+        fan = super()._verified_fan(zone)
+        if fan and zone.get("skill_id") == self.FAN_LIANG_FAN:
+            return fan[0], fan[1], max(fan[2], self.FAN_LIANG_GUARD_HALF_ANGLE)
+        return fan
+
+    def _aimed_contains(self, player: Any, center: Any, zone: dict, margin: float) -> bool:
+        if zone.get("skill_id") == self.FAN_LIANG_FAN and zone.get("fan_forward_uncertainty"):
+            margin += self.FAN_LIANG_FAN_FALLBACK_MARGIN
+        if (zone.get("skill_id") == self.FAN_LIANG_RECT and zone.get("shape") == "rect"
+                and zone.get("axis") and not zone.get("rect_uncertain_axis")):
+            # 贴身施法不能只越过模型原点就停步。起点后方也保留半个框宽，
+            # 前端仍是原来的 8m；新出招和特效接管均按同一投影复核。
+            ax, az = zone["axis"]
+            dx, dz = player[0] - center[0], player[2] - center[2]
+            along, side = dx * ax + dz * az, -dx * az + dz * ax
+            half, length = self._fan_liang_rect_limits(zone)
+            return -half - margin <= along <= length + margin and abs(side) <= half + margin
+        return super()._aimed_contains(player, center, zone, margin)
+
+    def _fan_liang_rect_limits(self, zone: dict) -> tuple[float, float]:
+        advance = float(zone.get("rect_forward_uncertainty") or 0.0)
+        half = float(zone["width"]) / 2 + (self.FAN_LIANG_RECT_SIDE_UNCERTAINTY if advance else 0.0)
+        return half, float(zone.get("length") or zone["radius"]) + advance
+
     def _zone_escape(self, player: Any, center: Any, zone: dict) -> tuple:
         if self._is_boss_large_circle(zone) or self._is_bomb(zone):
             # 预警、出圈判定和寻路步进统一使用修正半径。
             return super()._zone_escape(player, center, {**zone, "radius": self._circle_radius(zone)})
         geometry = {**zone, "shape": "circle"} if zone.get("rect_uncertain_axis") else zone
-        if zone.get("shape") == "rect" and zone.get("rect_forward_uncertainty"):
+        if (zone.get("shape") == "rect" and zone.get("rect_forward_uncertainty")
+                and not zone.get("aimed_geometry")):
             geometry = {**geometry, "length": float(zone.get("length") or zone["radius"])
                         + float(zone["rect_forward_uncertainty"]),
                         "width": float(zone["width"]) + 2 * self.FAN_LIANG_RECT_SIDE_UNCERTAINTY}
@@ -441,6 +641,9 @@ class DungeonDodge(SkillDodge):
             fan = self._verified_fan(zone)
             if fan is None:
                 return super()._zone_escape(player, center, {**zone, "shape": "circle"})
+            if zone.get("skill_id") == self.FAN_LIANG_FAN:
+                # 顶点尚不确定时也要给出可走的出口，不能依赖预设点兜底。
+                return super()._zone_escape(player, center, {**zone, "aimed_geometry": True, "axis": fan[:2]})
             advance = float(zone.get("fan_forward_uncertainty") or 0.0)
             if not advance:
                 return super()._zone_escape(player, center, zone)
@@ -451,10 +654,7 @@ class DungeonDodge(SkillDodge):
             return inside, None, distance
         if (zone.get("skill_id") == self.FAN_LIANG_RECT and zone.get("boss_anchored")
                 and zone.get("axis") and not zone.get("rect_uncertain_axis")):
-            ax, az = zone["axis"]
-            along = (player[0] - center[0])*ax + (player[2] - center[2])*az
-            if along < -INSIDE_TOLERANCE:
-                return False, None, self.distance(player, center)
+            return super()._zone_escape(player, center, {**zone, "aimed_geometry": True})
         result = super()._zone_escape(player, center, geometry)
         if not result[0] and zone.get("shape") == "rect":
             for anchor in self.rect_anchors(zone):
@@ -471,7 +671,7 @@ class DungeonDodge(SkillDodge):
             if fan is None:
                 return detail + "，朝向未知，按圆检查"
             ax, az, half = fan
-            detail += f"，方向({ax:.2f},{az:.2f}) / 角度 {2 * math.degrees(half):g}°"
+            detail += f"，方向({ax:.2f},{az:.2f}) / 防守半角 {math.degrees(half):g}°"
             if zone.get("fan_forward_uncertainty"):
                 detail += f"，单位坐标兜底前移窗口 {zone['fan_forward_uncertainty']:g}m"
             return detail
@@ -542,12 +742,22 @@ class DungeonDodge(SkillDodge):
             return None
         owner = min(covering, key=lambda item: item[5])[2]
         previous = owner.get("point_exit_dir")
+        # 扇形中轴两侧的距离可能只差几厘米。已经起步时，即使速度暂时
+        # 读成 0，也不要为这点差距反向；实际受阻仍由绕障逻辑接管。
+        keep_fan_side = (len(zones) == 1 and owner.get("skill_id") == self.FAN_LIANG_FAN
+                         and owner.get("walk_issued") and previous is not None)
         directions = [previous, self._axis_toward(player, anchor)]
         for _, _, zone, target, *_ in covering:
             directions.append(self._axis_toward(player, target))
             if zone.get("shape") == "rect" and zone.get("axis"):
                 ax, az = zone["axis"]
                 directions.extend([(-az, ax), (az, -ax)])
+            elif zone.get("skill_id") == self.FAN_LIANG_FAN:
+                # 始终比较从施法原点径向后退与左右两条边，不受预设点方向影响。
+                directions.append(self._axis_toward(zone["_center"], player))
+                fan = self._verified_fan(zone)
+                if fan:
+                    directions.extend((-nx, -nz) for nx, nz in self._fan_planes(fan))
         directions.extend((math.cos(i * math.pi / 12), math.sin(i * math.pi / 12)) for i in range(24))
         caster = next((z.get("bomb_caster_position") for z in zones if z.get("bomb_caster_position")), None)
         if not caster and self._boss_positions and any(self._is_bomb(z) for z in zones):
@@ -557,6 +767,14 @@ class DungeonDodge(SkillDodge):
                 for d in directions if d is not None]
         speed = float(getattr(self.host, "_speed", None) or 0)
         remaining = min(item[0] for item in covering) - time.monotonic()
+        extra = self.POINT_EXIT_EXTRA
+        if getattr(self.host, "_map_id", None) == self.GUMU_MAP:
+            if any(z.get("skill_id") == self.FAN_LIANG_RECT and self.distance(player, z["_center"]) < 2.0
+                   for z in zones):
+                # 贴身矩形不能为了回点斜穿施法起点。先取最近出口，回点放在命中之后。
+                extra = 0.0
+            elif not keep_fan_side and self.distance(player, anchor) > self.GUMU_RETURN_THRESHOLD:
+                extra = 0.4
         limit, best = math.inf, math.inf
         selected = None
         for need, direction in sorted(rays, key=lambda ray: ray[0]):
@@ -570,10 +788,11 @@ class DungeonDodge(SkillDodge):
             if any(not self._route_endpoint_safe(end, z["_center"], {**z, "walk_issued": True}) for z in zones):
                 continue
             if selected is None:
-                # 临近命中或速度未知时，只在等距出口中选。
                 limit = need + 1e-6
-                if speed > 0 and remaining > 0.55 + (need + self.POINT_EXIT_EXTRA) / speed:
-                    limit += self.POINT_EXIT_EXTRA
+                if keep_fan_side or (speed > 0 and remaining > 0.55 + (need + extra) / speed):
+                    limit += extra
+            if keep_fan_side and direction == previous:
+                return direction, need
             gap = self.distance(end, anchor)
             score = gap + 2.0 * need
             if caster:
@@ -649,28 +868,127 @@ class DungeonDodge(SkillDodge):
                 self._walk_dir = direction
         return chosen
 
+    def _rect_short_leg(self, player: Any, covering: list[tuple], direction: tuple,
+                        need: float, now: float) -> tuple[tuple, float] | None:
+        """古墓单矩形只在起步时验路。读条转特效、角色沿路线推进都沿用同一出口。"""
+        from tools.live_pathing import find_path
+        zone = covering[0][2]
+        start = (player[0], player[2])
+        center = zone["_center"]
+        goal = zone.get("rect_leg")
+        if goal:
+            left = math.dist(start, goal)
+            remaining, since = zone["rect_progress"]
+            if left <= remaining - 0.08:
+                zone["rect_progress"] = (left, now)
+            elif now - since >= 0.32 and zone.get("walk_issued"):
+                # 看离出口还差多少，沿墙擦动不能算已顺利脱困。
+                zone.pop("rect_leg")
+                self._log(f"古墓矩形：距出口仍有 {left:.2f}m，停止沿用原路，交给绕障")
+                return None
+            end = (goal[0], player[1], goal[1])
+            if left > 0.05 and self._route_endpoint_safe(end, center, zone):
+                return ((goal[0] - start[0]) / left, (goal[1] - start[1]) / left), left
+            zone.pop("rect_leg")
+        if (zone.get("rect_probe_done") or zone.get("walk_issued") or not self._scene or not self._hero
+                or self._pm is None or self._bridge is None or not self._manager or need > 4.0
+                or self.host._dungeon_nav_blocked()):
+            return None
+        zone["rect_probe_done"] = True
+        ax, az = zone["axis"]
+        normal = (-az, ax)
+        dot = direction[0] * normal[0] + direction[1] * normal[1]
+        other = (az, -ax) if dot >= 0 else normal
+        speed = float(getattr(self.host, "_speed", None) or 0)
+        for i, ray in enumerate((direction, other)):
+            length = need if not i else self._exit_distance(player, ray, center, zone)
+            if i and (abs(dot) < 0.7 or length > 4.0 or (length > need + 0.2 and
+                    (speed <= 0 or covering[0][0] - now < 0.55 + length / speed))):
+                break
+            goal = (start[0] + ray[0] * length, start[1] + ray[1] * length)
+            stop = (goal[0] - ray[0] * self.WALK_BRAKE_ALLOWANCE, player[1],
+                    goal[1] - ray[1] * self.WALK_BRAKE_ALLOWANCE)
+            if not self._route_endpoint_safe(stop, center, {**zone, "walk_issued": True}):
+                continue
+            try:
+                data = find_path(self._pm, self._bridge, self._scene, self._hero, start, goal, timeout=0.10)
+                path = read_route(data, start, goal)
+                raw = read_route({"points": data["points"]}, start, goal) if data.get("points") else path
+            except Exception:
+                break
+            if (not path or not raw or math.dist(path[-1], goal) > 0.65
+                    or any(distance_to_leg(pt, start, goal) > 0.55 for pt in (*path, *raw))
+                    or not self._route_endpoint_safe((path[-1][0], player[1], path[-1][1]), center, zone)):
+                continue
+            zone.update(rect_leg=goal, rect_progress=(length, now), point_exit_dir=ray)
+            self._log(f"古墓矩形：{'首选未通过，改走另一侧' if i else '首选直达'}，"
+                      f"锁定出口 ({goal[0]:.2f}, {goal[1]:.2f})，预计走 {length:.2f}m")
+            return ray, length
+        return None
+
+    def _avoid_stalled_direction(self, player: Any, covering: list[tuple], direction: tuple,
+                                 need: float, now: float) -> tuple[tuple[float, float], float]:
+        # 古墓单个矩形：同侧两条斜线都受阻时，最多换一次出口。
+        # 新预警或重叠技能必须重新联合规划，不能沿用单招的选择。
+        owner = self._walk_owner
+        zone = covering[0][2] if len(covering) == 1 else None
+        if (zone and zone.get("skill_id") == self.FAN_LIANG_RECT and zone.get("boss_anchored")
+                and zone.get("axis") and zone.get("_center") and not zone.get("rect_uncertain_axis")
+                and getattr(self.host, "_map_id", None) == self.GUMU_MAP and len(self._zones) == 1):
+            leg = self._rect_short_leg(player, covering, direction, need, now)
+            if leg is not None:
+                return leg
+        elif len(self._zones) > 1:
+            for item in covering:
+                item[2].pop("rect_leg", None)
+        if (not owner or not zone or zone.get("skill_id") != self.FAN_LIANG_RECT
+                or owner.get("skill_id") != self.FAN_LIANG_RECT or not zone.get("axis")
+                or zone.get("rect_uncertain_axis") or not zone.get("_center")):
+            return super()._avoid_stalled_direction(player, covering, direction, need, now)
+        alternative = zone.get("rect_escape_side")
+        if alternative is None:
+            anchor = owner.get("obstacle_anchor")
+            if (int(owner.get("detour_side") or 0) < 2 or not anchor or owner.get("obstacle_since") is None
+                    or now - float(owner["obstacle_since"]) < OBSTACLE_CHECK_SECONDS
+                    or math.dist(anchor, (player[0], player[2])) >= OBSTACLE_PROGRESS):
+                return super()._avoid_stalled_direction(player, covering, direction, need, now)
+            ax, az = zone["axis"]
+            bx, bz = owner.get("detour_base") or direction
+            alternative = (az, -ax) if -az * bx + ax * bz >= 0 else (-az, ax)
+        distance = self._exit_distance(player, alternative, zone["_center"], zone)
+        if not zone.get("rect_escape_side"):
+            speed = float(getattr(self.host, "_speed", None) or 0)
+            if speed <= 0 or covering[0][0] - now <= 0.55 + distance / speed:
+                # 临近命中不能再穿回矩形中心；直走最近边界，停止反复斜切。
+                return direction, need
+        if not self._path_avoids_other_warnings(player, alternative, distance, covering):
+            return direction, need
+        if not zone.get("rect_escape_side"):
+            self._log(f"{zone['label']} 同侧两次绕障仍受阻，换另一侧出口，预计走 {distance:.2f}m")
+            zone["rect_escape_side"] = alternative
+        return alternative, distance
+
     def _exit_distance(self, player: Any, direction: tuple, center: Any, zone: dict) -> float:
         if zone.get("shape") == "rect":
             if not zone.get("rect_uncertain_axis"):
                 axis = self._rect_axis_of(zone, center, player)
                 if axis is not None:
                     if zone.get("skill_id") == self.FAN_LIANG_RECT and zone.get("boss_anchored"):
-                        # 该技能从 Boss 向前延伸。短边和 Boss 身后的端点都是候选出口。
+                        # 只比较两侧和远端，不抄近路穿过 Boss 再停在框的根部。
                         ax, az = axis
                         dx, dz = player[0] - center[0], player[2] - center[2]
                         along, side = dx * ax + dz * az, -dx * az + dz * ax
                         rate_a = direction[0] * ax + direction[1] * az
                         rate_s = -direction[0] * az + direction[1] * ax
-                        margin = INSIDE_TOLERANCE + 0.15
-                        half_width = float(zone["width"]) / 2
-                        if zone.get("rect_forward_uncertainty"):
-                            half_width += self.FAN_LIANG_RECT_SIDE_UNCERTAINTY
-                        limits = ((along, -margin, float(zone.get("length") or zone["radius"])
-                                   + float(zone.get("rect_forward_uncertainty") or 0.0) + margin, rate_a),
-                                  (side, -half_width - margin, half_width + margin, rate_s))
-                        exits = [(high - value) / rate if rate > 0 else (low - value) / rate
-                                 for value, low, high, rate in limits if abs(rate) > 1e-9]
-                        return max(0.0, min(exits)) if exits else math.inf
+                        # 古墓实测：原目标横偏 1.45m，距目标 0.46m 就收步，
+                        # 而移动中要横偏超过 1.60m 才能释放控制。指令须跨过两者。
+                        margin = max(INSIDE_TOLERANCE, float(zone.get("exit_margin", EXIT_MARGIN)))
+                        margin += self.WALK_BRAKE_ALLOWANCE + 0.15
+                        half, length = self._fan_liang_rect_limits(zone)
+                        end = (length + margin - along) / rate_a if rate_a > 1e-9 else math.inf
+                        flank = ((math.copysign(half + margin, rate_s) - side) / rate_s
+                                 if abs(rate_s) > 1e-9 else math.inf)
+                        return max(0.0, min(end, flank))
                     # 矩形只走左右短边：朝长边跑会一路飞出 BOSS 视野。
                     alignment = abs(float(direction[0]) * axis[0]
                                     + float(direction[1]) * axis[1])
@@ -687,6 +1005,12 @@ class DungeonDodge(SkillDodge):
             return super()._exit_distance(player, direction, center, geometry)
         fan = self._verified_fan(zone)
         if fan is not None:
+            if zone.get("skill_id") == self.FAN_LIANG_FAN:
+                # 用同一扇形的侧边/外弧求交。仅延长移动指令，提前收步后
+                # 仍须跨过实际出险线；不扩大首次触发范围。
+                margin = float(zone.get("exit_margin", EXIT_MARGIN)) + self.WALK_BRAKE_ALLOWANCE
+                return super()._exit_distance(player, direction, center, {
+                    **zone, "aimed_geometry": True, "axis": fan[:2], "exit_margin": margin})
             advance = float(zone.get("fan_forward_uncertainty") or 0.0)
             if advance:
                 margin = INSIDE_TOLERANCE + 0.15 + self.FAN_LIANG_FAN_FALLBACK_MARGIN

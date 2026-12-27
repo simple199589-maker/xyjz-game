@@ -77,7 +77,8 @@ class FarmRoll:
 
     def _urgent(self, pm: Any, manager: int, player: Any, covering: list,
                 plan: Any, now: float) -> str | None:
-        if any(not z.get('cast_zone') and not z.get('farm_expires_at') for _, _, z, *_ in covering):
+        if any(not z.get('cast_zone') and not z.get('farm_expires_at') and not z.get('expires_at')
+               for _, _, z, *_ in covering):
             return '仅收到落地特效，走路可能来不及'
         speed = _read_f32(pm, manager + 48)
         if speed is not None and math.isfinite(speed) and 0.2 <= speed <= 30:
@@ -95,7 +96,7 @@ class FarmRoll:
         from tools.live_pathing import find_path
         host = self.host
         start = (float(player[0]), float(player[2]))
-        rectangle = host._priority_rectangle(covering)
+        rectangle = host._priority_rectangle(covering) if any(row[2].get('shape') == 'rect' for row in covering) else None
         prefer_side = (rectangle and plan and host._rectangle_exit_face(plan.escape.path, rectangle) == 'side')
         directions = []
         if plan is not None:
@@ -150,7 +151,7 @@ class FarmRoll:
         return None
 
     def try_roll(self, pm: Any, bridge: Any, manager: int, player: Any,
-                 covering: list, plan: Any, now: float) -> bool:
+                 covering: list, plan: Any, now: float, *, urgent_reason: str | None = None) -> bool:
         """True 表示正在等待翻滚；False 继续原有走路，绝不阻塞等待。"""
         host = self.host
         self._bind(pm, host._scene, host._hero)
@@ -163,13 +164,13 @@ class FarmRoll:
             # 已走动/过期后必须重新验证完整 5m，不能使用旧落点。
             self.aim = None
         if self.aim is not None and plan is not None:
-            rectangle = host._priority_rectangle(covering)
+            rectangle = host._priority_rectangle(covering) if any(row[2].get('shape') == 'rect' for row in covering) else None
             x, _, z = self.aim['landing']
             path = ((player[0], player[2]), (x, z))
             if (rectangle and host._rectangle_exit_face(plan.escape.path, rectangle) == 'side'
                     and host._rectangle_exit_face(path, rectangle) != 'side'):
                 self.aim = None
-        reason = self._urgent(pm, manager, player, covering, plan, now)
+        reason = urgent_reason or self._urgent(pm, manager, player, covering, plan, now)
         if reason is None:
             self.aim = None
             return False
